@@ -14,9 +14,10 @@ let package = Package(
         .target(name: "UpdraftCore"),
         // Low-level modules (Codex)
         .target(name: "RingBuffer"),
-        .target(name: "Capture", dependencies: ["RingBuffer", "UpdraftCore"]),
-        .target(name: "CUA", dependencies: ["UpdraftCore"]),
-        .target(name: "Overlay", dependencies: ["UpdraftCore"]),
+        .target(name: "Geometry"),
+        .target(name: "Capture", dependencies: ["RingBuffer", "UpdraftCore", "Geometry"]),
+        .target(name: "CUA", dependencies: ["UpdraftCore", "Geometry"]),
+        .target(name: "Overlay", dependencies: ["UpdraftCore", "Geometry"]),
         // Upper modules (Claude)
         .target(name: "Realtime", dependencies: ["UpdraftCore"]),
         .target(name: "Executors", dependencies: ["UpdraftCore"]),
@@ -30,6 +31,8 @@ let package = Package(
         .testTarget(name: "UpdraftCoreTests", dependencies: ["UpdraftCore"]),
         .testTarget(name: "RingBufferTests", dependencies: ["RingBuffer"]),
         .testTarget(name: "ExecutorsTests", dependencies: ["Executors", "UpdraftCore"]),
+        .testTarget(name: "CUATests", dependencies: ["CUA", "UpdraftCore", "Geometry"]),
+        .testTarget(name: "GeometryTests", dependencies: ["Geometry"]),
         .testTarget(name: "RealtimeTests", dependencies: ["Realtime", "UpdraftCore"]),
     ]
 )
