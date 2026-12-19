@@ -50,7 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         guard let provider = makeProvider() else {
             overlay.setHUD(.standby)
-            overlay.toast("未配置实时模型：菜单栏 → 设置 MOSS-Live Key")
+            overlay.toast("未配置实时模型：菜单栏 → 设置 MOSS-Live 或 OpenAI Key")
             return
         }
         let ic = InteractionController(provider: provider, hub: hub, overlay: adapter, hud: adapter,
@@ -62,9 +62,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller = ic
     }
 
+    /// Preferred provider first (menu choice), then whichever has a key.
     private func makeProvider() -> (any RealtimeProvider)? {
-        if let key = Keychain.secret("moss-live", env: "MOSS_API_KEY") {
-            return MossLiveProvider(options: .init(apiKey: key))
+        let preferred = UserDefaults.standard.string(forKey: "realtimeProvider") ?? "moss"
+        for id in preferred == "openai" ? ["openai", "moss"] : ["moss", "openai"] {
+            if id == "moss", let key = Keychain.secret("moss-live", env: "MOSS_API_KEY") {
+                return MossLiveProvider(options: .init(apiKey: key))
+            }
+            if id == "openai", let key = Keychain.secret("openai", env: "OPENAI_API_KEY") {
+                return OpenAIRealtimeProvider(options: .init(apiKey: key))
+            }
         }
         return nil
     }
@@ -109,16 +116,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc func setMossKey() {
+    @objc func setMossKey() { askKey(service: "moss-live", title: "MOSS-Live API Key") }
+    @objc func setOpenAIKey() { askKey(service: "openai", title: "OpenAI API Key（Realtime）") }
+
+    @objc func chooseProvider(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        UserDefaults.standard.set(id, forKey: "realtimeProvider")
+        for item in sender.menu?.items ?? [] { item.state = (item.representedObject as? String) == id ? .on : .off }
+        overlay.toast("已切换实时模型，重启 Updraft 生效")
+    }
+
+    private func askKey(service: String, title: String) {
         let alert = NSAlert()
-        alert.messageText = "MOSS-Live API Key"
+        alert.messageText = title
         alert.informativeText = "保存在本机钥匙串（服务名 Updraft）。"
         let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
         alert.accessoryView = field
         alert.addButton(withTitle: "保存"); alert.addButton(withTitle: "取消")
         NSApp.activate(ignoringOtherApps: true)
         if alert.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty {
-            Keychain.set("moss-live", field.stringValue)
+            Keychain.set(service, field.stringValue)
             overlay.toast("已保存，重启 Updraft 生效")
         }
     }
@@ -132,9 +149,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "后台任务", action: #selector(showTasks), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "暂停并清空本地缓冲", action: #selector(pauseBuffer), keyEquivalent: ""))
         menu.addItem(.separator())
+        let pick = NSMenu()
+        let current = UserDefaults.standard.string(forKey: "realtimeProvider") ?? "moss"
+        for (id, name) in [("moss", "MOSS-Live（全双工）"), ("openai", "OpenAI Realtime")] {
+            let item = NSMenuItem(title: name, action: #selector(chooseProvider(_:)), keyEquivalent: "")
+            item.representedObject = id
+            item.target = self
+            item.state = id == current ? .on : .off
+            pick.addItem(item)
+        }
+        let pickItem = NSMenuItem(title: "实时模型", action: nil, keyEquivalent: "")
+        pickItem.submenu = pick
+        menu.addItem(pickItem)
         menu.addItem(NSMenuItem(title: "设置 MOSS-Live Key…", action: #selector(setMossKey), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "设置 OpenAI Key…", action: #selector(setOpenAIKey), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "退出 Updraft", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
-        for item in menu.items where item.action != #selector(NSApplication.terminate(_:)) { item.target = self }
+        for item in menu.items where item.action != nil && item.action != #selector(NSApplication.terminate(_:)) { item.target = self }
         statusItem.menu = menu
     }
 }
