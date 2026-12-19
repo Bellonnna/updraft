@@ -12,6 +12,13 @@ mkdir -p "$ROOT/.collab"
 OUT="$ROOT/.collab/$ROUND.out.md"; EV="$ROOT/.collab/$ROUND.jsonl"
 THREAD_FILE="$ROOT/.collab/thread_id"
 cd "$ROOT"
+# Weekly-quota guard: keep headroom for the user's own Codex use.
+WEEKLY_MAX="${CODEX_WEEKLY_MAX:-85}"
+latest=$(ls -t "$HOME"/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -5)
+weekly=$(for f in ${(f)latest}; do tail -n 300 "$f" | grep -o '"secondary":{"used_percent":[0-9.]*' | tail -1; done | grep -o '[0-9.]*$' | sort -n | tail -1)
+if [[ -n "$weekly" ]] && (( ${weekly%.*} >= WEEKLY_MAX )); then
+  echo "WEEKLY_GUARD: Codex weekly usage ${weekly}% >= ${WEEKLY_MAX}%, not sending."; exit 43
+fi
 common=(-m "$MODEL" -c "model_reasoning_effort=\"$EFFORT\"" --json -o "$OUT" --skip-git-repo-check -c sandbox_mode="workspace-write" -c approval_policy="never")
 if [[ -s "$THREAD_FILE" ]]; then
   "$CODEX" exec resume "$(cat "$THREAD_FILE")" "${common[@]}" - < "$PROMPT_FILE" > "$EV" 2>"$ROOT/.collab/$ROUND.err"
