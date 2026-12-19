@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "Updraft",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v15)],
     products: [
         .executable(name: "Updraft", targets: ["UpdraftApp"]),
         .executable(name: "updraft-cua-mcp", targets: ["UpdraftCUAMCP"]),
@@ -31,6 +31,7 @@ let package = Package(
         // Tests
         .testTarget(name: "UpdraftCoreTests", dependencies: ["UpdraftCore"]),
         .testTarget(name: "RingBufferTests", dependencies: ["RingBuffer"]),
+        .testTarget(name: "CaptureTests", dependencies: ["Capture", "RingBuffer", "UpdraftCore", "Geometry"]),
         .testTarget(name: "ExecutorsTests", dependencies: ["Executors", "UpdraftCore"]),
         .testTarget(name: "CUATests", dependencies: ["CUA", "UpdraftCore", "Geometry"]),
         .testTarget(name: "GeometryTests", dependencies: ["Geometry"]),
