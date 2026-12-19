@@ -89,6 +89,55 @@ public actor LiveAXBackend: AXBackend {
         return result as? [String] ?? []
     }
 
+    private static let treeFields = fields + [kAXVisibleChildrenAttribute, kAXChildrenAttribute]
+
+    /// Share visibility, clipping and child selection between the numbered DFS
+    /// and the bounded probe. A failed children read is not evidence of absence.
+    private func inspect(_ node: AXUIElement, root: Bool, clip: CGRect?, displays: [DisplayInfo],
+                         selector: UISelector?, index: Int, depth: Int) throws
+        -> (title: String?, element: UIElementInfo?, clip: CGRect?, children: [AXUIElement]?) {
+        let values = try attributes(node, Self.treeFields)
+        let title = values[2] as? String
+        if values[10] as? Bool == true || values[11] as? Bool == true { return (title, nil, clip, []) }
+        let role = values[0] as? String ?? ""
+        let rect = frame(values)
+        let visible = !rect.isEmpty && (clip?.intersects(rect) ?? true)
+            && displays.contains { $0.frame.intersects(rect) }
+        var element: UIElementInfo?
+        if visible, !root, !role.isEmpty {
+            if let selector {
+                let candidate = info(values, at: index, actions: [])
+                if selector.matches(candidate) {
+                    if Self.editable.contains(role) || candidate.focused {
+                        element = candidate
+                    } else if try !actionNames(node).isEmpty {
+                        element = candidate
+                    }
+                }
+            } else {
+                let actions = try actionNames(node)
+                if !actions.isEmpty || Self.editable.contains(role) || values[9] as? Bool == true {
+                    element = info(values, at: index, actions: actions, depth: depth)
+                }
+            }
+        }
+        var nextClip = clip
+        if !rect.isEmpty && (root || role == "AXScrollArea") {
+            guard visible else { return (title, element, clip, []) }
+            nextClip = clip?.intersection(rect) ?? rect
+        }
+        if let children = values[12] as? [AXUIElement] ?? values[13] as? [AXUIElement] {
+            return (title, element, nextClip, children)
+        }
+        var error = AXError.success
+        if CFGetTypeID(values[13]) == AXValueGetTypeID(),
+           AXValueGetValue(values[13] as! AXValue, .axError, &error),
+           error != .attributeUnsupported && error != .noValue {
+            return (title, element, nextClip, nil)
+        }
+        return (title, element, nextClip, [])
+    }
+
     public func read(_ app: AppSummary, maxElements: Int) throws -> AppState {
         let start = ContinuousClock.now
         guard AXIsProcessTrusted() else { throw CUAError.failure("未授予辅助功能权限") }
@@ -100,34 +149,20 @@ public actor LiveAXBackend: AXBackend {
         var stack: [(AXUIElement, CGRect?, Int)] = root.map { [($0, nil, 0)] } ?? []
         var visited = Set<AXUIElement>()
         var incomplete = false
-        let keys = Self.fields + [kAXVisibleChildrenAttribute, kAXChildrenAttribute]
         while let (node, clip, depth) = stack.popLast() {
             try Task.checkCancellation()
             guard visited.count < 3000, elements.count < maxElements else { incomplete = true; break }
             guard visited.insert(node).inserted else { continue }
-            let values = try attributes(node, keys)
-            let role = values[0] as? String ?? ""
-            if visited.count == 1 { title = values[2] as? String }
-            if values[10] as? Bool == true || values[11] as? Bool == true { continue }
-            let rect = frame(values)
-            let visible = !rect.isEmpty && (clip?.intersects(rect) ?? true)
-                && displays.contains { $0.frame.intersects(rect) }
-            var childDepth = depth
-            if visible, visited.count != 1, !role.isEmpty {
-                let actions = try actionNames(node)
-                if !actions.isEmpty || Self.editable.contains(role) || values[9] as? Bool == true {
-                    elements.append(info(values, at: handles.count, actions: actions, depth: depth))
-                    handles.append(node)
-                    childDepth += 1
-                }
+            let item = try inspect(node, root: visited.count == 1, clip: clip, displays: displays,
+                                   selector: nil, index: handles.count, depth: depth)
+            if visited.count == 1 { title = item.title }
+            if let element = item.element {
+                elements.append(element)
+                handles.append(node)
             }
-            var nextClip = clip
-            if !rect.isEmpty && (visited.count == 1 || role == "AXScrollArea") {
-                guard visible else { continue }
-                nextClip = clip?.intersection(rect) ?? rect
-            }
-            let children = values[12] as? [AXUIElement] ?? values[13] as? [AXUIElement] ?? []
-            for child in children.reversed() { stack.append((child, nextClip, childDepth)) }
+            guard let children = item.children else { incomplete = true; continue }
+            let childDepth = item.element == nil ? depth : depth + 1
+            for child in children.reversed() { stack.append((child, item.clip, childDepth)) }
         }
         // Stable only while numbered handles still denote the same controls in the same window.
         // Expanding a capped read leaves all previously issued indices valid.
@@ -149,6 +184,92 @@ public actor LiveAXBackend: AXBackend {
         guard let snapshot, snapshot.state.pid == pid, snapshot.state.stateVersion == ref.stateVersion,
               snapshot.handles.indices.contains(ref.index) else { throw CUAError.stale }
         return (snapshot.handles[ref.index], snapshot.state.elements[ref.index])
+    }
+
+    private func focused(_ attribute: String, pid: pid_t) throws -> AXUIElement? {
+        let value = try attributes(AXUIElementCreateApplication(pid), [attribute])[0]
+        guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        return (value as! AXUIElement)
+    }
+
+    public func probe(_ e: Expectation, pid: pid_t, hint: ElementRef?) async throws -> Bool? {
+        try Task.checkCancellation()
+        do {
+            switch e {
+            case .none: return true
+            case .focused(let selector):
+                guard let node = try focused(kAXFocusedUIElementAttribute, pid: pid) else { return nil }
+                return try selector.matches(info(attributes(node, Self.fields), at: -1, actions: []))
+            case .windowTitleContains(let part):
+                guard let root = try focused(kAXFocusedWindowAttribute, pid: pid) else { return nil }
+                let title = try attributes(root, [kAXTitleAttribute])[0] as? String
+                return title?.localizedCaseInsensitiveContains(part)
+            case .valueEquals(let selector, let text), .selectedTextEquals(let selector, let text):
+                guard let hint else { return nil }
+                let (node, prior) = try lookup(hint, pid: pid)
+                guard prior.subrole != "AXSecureTextField" else { return nil }
+                let selected: Bool
+                if case .selectedTextEquals = e { selected = true } else { selected = false }
+                let fields = selected ? Self.fields + [kAXSelectedTextAttribute] : Self.fields
+                let values = try attributes(node, fields)
+                let current = info(values, at: hint.index, actions: [])
+                guard current.subrole != "AXSecureTextField", selector.matches(current),
+                      values[10] as? Bool != true else { return nil }
+                let full = values[selected ? Self.fields.count : 3]
+                guard let value = full as? String ?? (full as? NSNumber)?.stringValue else { return nil }
+                return value == text
+            case .exists(let selector), .gone(let selector):
+                guard let root = try focused(kAXFocusedWindowAttribute, pid: pid) else { return nil }
+                guard let found = try search(root, selector: selector) else { return nil }
+                if case .gone = e { return !found }
+                return found
+            }
+        } catch CUAError.stale {
+            // A disappearing hint says nothing about the selector's new location.
+            return nil
+        }
+    }
+
+    /// Bound both the queue and the number of AX node reads. A match is
+    /// conclusive even when this level has more children than fit in the queue.
+    private func search(_ root: AXUIElement, selector: UISelector) throws -> Bool? {
+        let displays = try DisplayLayout.current().displays
+        var queue: [(AXUIElement, CGRect?)] = [(root, nil)]
+        var seen: Set<AXUIElement> = [root]
+        var index = 0
+        var truncated = false
+        while index < queue.count {
+            try Task.checkCancellation()
+            let (node, clip) = queue[index]
+            let item = try inspect(node, root: index == 0, clip: clip, displays: displays,
+                                   selector: selector, index: -1, depth: 0)
+            if item.element != nil { return true }
+            index += 1
+            guard let children = item.children else { truncated = true; continue }
+            for child in children where !seen.contains(child) {
+                guard queue.count < 150 else { truncated = true; break }
+                seen.insert(child)
+                queue.append((child, item.clip))
+            }
+        }
+        return truncated ? nil : false
+    }
+
+    public func canReuse(_ ref: ElementRef, after hint: ElementRef, pid: pid_t) async throws -> Bool {
+        guard let snapshot, let root = snapshot.window, try window(pid) == root else { return false }
+        for candidate in Set([hint, ref]) {
+            guard let (node, old) = try? lookup(candidate, pid: pid),
+                  let fields = try? attributes(node, Self.fields + [kAXWindowAttribute]),
+                  CFEqual(fields[Self.fields.count], root), fields[10] as? Bool != true else { return false }
+            let now = info(fields, at: candidate.index, actions: old.actions, depth: old.depth)
+            guard old.role == now.role, old.subrole == now.subrole, old.identifier == now.identifier,
+                  old.title == now.title, old.desc == now.desc else { return false }
+            // dispatch performs the final value/frame check against this snapshot.
+            if candidate == ref && (now.enabled != old.enabled || now.frame != old.frame || now.value != old.value) {
+                return false
+            }
+        }
+        return true
     }
 
     public func hitTest(_ point: CGPoint, pid: pid_t) throws -> UIElementInfo? {

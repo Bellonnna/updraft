@@ -5,16 +5,28 @@ import UpdraftCore
 
 @MainActor
 enum DemoCommands {
-    static func cuaBench(_: [String]) async {
+    static func cuaBench(_ args: [String]) async {
         guard AXIsProcessTrusted() else {
             print("请在「系统设置 → 隐私与安全性 → 辅助功能」允许当前终端或 updraft-demo，重新启动后再运行 cua-bench。")
             return
         }
         print("首次运行可能需要在「隐私与安全性 → 自动化」允许控制 TextEdit。")
         let started = ContinuousClock.now
-        defer { print(String(format: "总耗时 %.2f ms", milliseconds(started, .now))) }
+        let runs = args.firstIndex(of: "--runs").flatMap { index in
+            args.dropFirst(index + 1).first.flatMap(Int.init)
+        } ?? 20
+        guard (1...100).contains(runs) else { print("--runs 应为 1 至 100"); return }
+        let labels = ["写入并校验全文", "全选并读回选区"]
+        var samples = [[StepTiming]](repeating: [], count: labels.count)
+        defer {
+            print(String(format: "总耗时 %.2f ms", milliseconds(started, .now)))
+            for (label, timings) in zip(labels, samples) where !timings.isEmpty {
+                printPercentiles(label, timings)
+            }
+        }
         let marker = "Updraft-\(UUID().uuidString)"
-        let sample = "\(marker) CUA readback"
+        var sample = marker
+        var previous = marker
         let target = AppTarget.bundleID("com.apple.TextEdit")
         let engine = CUAEngine { descriptor in
             descriptor.appBundleID == "com.apple.TextEdit" && SafetyGate().check(descriptor) == .allow
@@ -29,22 +41,26 @@ enum DemoCommands {
                 return name of benchDoc
                 """)
             guard !name.isEmpty else { throw CUAError.failure("无法识别新文档，已停止操作。") }
-            defer { closeDocument(name: name, marker: marker, sample: sample) }
+            defer { closeDocument(name: name, previous: previous, sample: sample) }
             try textEdit("activate")
             let dispatched = ContinuousClock.now
             try await waitForEditor(engine, target, marker)
             log("新建文档", since: create, dispatched: dispatched)
 
             let editor = UISelector(role: "AXTextArea", valueContains: marker)
-            let report = await engine.act([
-                ActStep(.setValue(.selector(editor), sample), expect: .valueEquals(editor, sample)),
-                ActStep(.pressKey("cmd+a"), expect: .selectedTextEquals(editor, sample))
-            ], in: target)
-            for (label, timing) in zip(["写入并校验全文", "全选并读回选区"], report.timings) {
-                log(label, timing.dispatchMs, timing.effectMs)
-            }
-            guard report.completed == 2 else {
-                throw CUAError.failure(report.reason ?? "仅完成 \(report.completed)/2 步")
+            for run in 1...runs {
+                try Task.checkCancellation()
+                previous = sample
+                sample = "\(marker) CUA readback \(run)"
+                let report = await engine.act([
+                    ActStep(.setValue(.selector(editor), sample), expect: .valueEquals(editor, sample)),
+                    ActStep(.pressKey("cmd+a"), expect: .selectedTextEquals(editor, sample))
+                ], in: target)
+                print("第 \(run)/\(runs) 轮 \(CUAToolSchema.reportText(report, total: labels.count))")
+                for index in 0..<report.completed { samples[index].append(report.timings[index]) }
+                guard report.completed == labels.count else {
+                    throw CUAError.failure(report.reason ?? "仅完成 \(report.completed)/2 步")
+                }
             }
 
             let read = ContinuousClock.now
@@ -57,6 +73,15 @@ enum DemoCommands {
         } catch {
             print("cua-bench 失败：\(error)")
         }
+    }
+
+    private static func printPercentiles(_ label: String, _ samples: [StepTiming]) {
+        func summary(_ field: KeyPath<StepTiming, Double>) -> String {
+            let sorted = samples.map { $0[keyPath: field] }.sorted()
+            func rank(_ q: Double) -> Double { sorted[Int(ceil(q * Double(sorted.count))) - 1] }
+            return String(format: "p50=%.2fms p95=%.2fms", rank(0.50), rank(0.95))
+        }
+        print("\(label) n=\(samples.count) dispatch \(summary(\.dispatchMs)) verify \(summary(\.verifyMs))")
     }
 
     private static func waitForEditor(_ engine: CUAEngine, _ target: AppTarget, _ marker: String) async throws {
@@ -72,7 +97,7 @@ enum DemoCommands {
     }
 
     // Scope cleanup to this run even if the user switches windows or edits the document.
-    private static func closeDocument(name: String, marker: String, sample: String) {
+    private static func closeDocument(name: String, previous: String, sample: String) {
         let start = ContinuousClock.now
         defer { log("清理文档", since: start) }
         let escaped = name.replacingOccurrences(of: "\\", with: "\\\\")
@@ -83,7 +108,7 @@ enum DemoCommands {
                     repeat with candidate in documents
                         if name of candidate is "\(escaped)" then
                             set contentsNow to text of candidate as text
-                            if contentsNow is "\(marker)" or contentsNow is "\(sample)" then
+                            if contentsNow is "\(previous)" or contentsNow is "\(sample)" then
                                 close candidate saving no
                                 return "closed"
                             end if

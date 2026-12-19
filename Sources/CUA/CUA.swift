@@ -136,6 +136,11 @@ public struct ActStep: Codable, Sendable {
 public struct StepTiming: Codable, Sendable {
     public var dispatchMs: Double = 0
     public var effectMs: Double = 0
+    public var probeCount = 0
+    /// Full reads after dispatch, including refreshes for diff or the following step.
+    public var fullReads = 0
+    /// Time spent checking postconditions, excluding sleeps and report generation.
+    public var verifyMs: Double = 0
 }
 
 public struct StateDiff: Codable, Sendable {
@@ -169,11 +174,20 @@ public enum CUAError: Error, CustomStringConvertible, Sendable {
 public protocol AXBackend: Sendable {
     func listApps() -> [AppSummary]
     func read(_ app: AppSummary, maxElements: Int) async throws -> AppState
+    /// nil means that this observation requires a full read.
+    func probe(_ e: Expectation, pid: pid_t, hint: ElementRef?) async throws -> Bool?
+    /// Reuse is opt-in. Both handles must still belong to the same window and version.
+    func canReuse(_ ref: ElementRef, after hint: ElementRef, pid: pid_t) async throws -> Bool
     func observe(pid: pid_t, ref: ElementRef?, notify: @escaping @Sendable () -> Void)
         async -> @Sendable () async -> Void
     func dispatch(_ action: CUAAction, pid: pid_t) async throws
     func hitTest(_ point: CGPoint, pid: pid_t) async throws -> UIElementInfo?
     func textEquals(_ ref: ElementRef, pid: pid_t, text: String, selected: Bool) async throws -> Bool
+}
+
+public extension AXBackend {
+    func probe(_ e: Expectation, pid: pid_t, hint: ElementRef?) async throws -> Bool? { nil }
+    func canReuse(_ ref: ElementRef, after hint: ElementRef, pid: pid_t) async throws -> Bool { false }
 }
 
 extension Duration {

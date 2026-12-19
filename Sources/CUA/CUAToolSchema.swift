@@ -147,7 +147,8 @@ public enum CUAToolSchema {
         var lines = ["完成 \(r.completed)/\(total) 步"]
         if let i = r.failedIndex { lines.append("第 \(i + 1) 步失败：\(r.reason ?? "未知原因")") }
         for (i, t) in r.timings.enumerated() {
-            lines.append(String(format: "  步骤%d dispatch=%.0fms effect=%.0fms", i + 1, t.dispatchMs, t.effectMs))
+            lines.append(String(format: "  步骤%d dispatch=%.2fms effect=%.2fms verifyMs=%.2f probeCount=%d fullReads=%d",
+                                i + 1, t.dispatchMs, t.effectMs, t.verifyMs, t.probeCount, t.fullReads))
         }
         if !r.diff.added.isEmpty { lines.append("新增：" + r.diff.added.joined(separator: "；")) }
         if !r.diff.removed.isEmpty { lines.append("消失：" + r.diff.removed.joined(separator: "；")) }

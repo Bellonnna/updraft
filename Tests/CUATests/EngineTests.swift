@@ -7,6 +7,10 @@ private actor MockAX: AXBackend {
 
     private let effect: Effect
     private let allowCount: Int
+    private let probeResult: Bool?
+    private let invalidateAfterWrite: Bool
+    private(set) var reads = 0
+    private(set) var probes: [ElementRef?] = []
     private var version: UInt64 = 1
     private var text = ""
     private var moved = false
@@ -17,9 +21,12 @@ private actor MockAX: AXBackend {
     private(set) var checks: [Bool] = []
     private(set) var observedAtDispatch = false
 
-    init(_ effect: Effect = .immediate, allowCount: Int = .max) {
+    init(_ effect: Effect = .immediate, allowCount: Int = .max,
+         probeResult: Bool? = nil, invalidateAfterWrite: Bool = false) {
         self.effect = effect
         self.allowCount = allowCount
+        self.probeResult = probeResult
+        self.invalidateAfterWrite = invalidateAfterWrite
     }
 
     nonisolated func engine() -> CUAEngine {
@@ -45,11 +52,26 @@ private actor MockAX: AXBackend {
     func truncate() { truncated = true }
 
     func read(_ app: AppSummary, maxElements: Int) -> AppState {
+        reads += 1
         let editor = UIElementInfo(index: 0, role: "AXTextArea", value: String(text.prefix(8)),
                                    identifier: "body", frame: CGRect(x: 0, y: 100, width: 200, height: 200),
                                    focused: true)
         return AppState(app: app, windowTitle: "Draft", stateVersion: version,
                         elements: Array([editor, button].prefix(maxElements)), truncated: truncated || maxElements < 2)
+    }
+
+    func probe(_ e: Expectation, pid: pid_t, hint: ElementRef?) async throws -> Bool? {
+        probes.append(hint)
+        if case .gone = e, truncated { return nil }
+        if effect == .notification, probes.count <= 2, probeResult != nil {
+            notify?()
+            return false
+        }
+        return probeResult
+    }
+
+    func canReuse(_ ref: ElementRef, after hint: ElementRef, pid: pid_t) async throws -> Bool {
+        hint.stateVersion == version && ref.stateVersion == version
     }
 
     func observe(pid: pid_t, ref: ElementRef?, notify: @escaping @Sendable () -> Void)
@@ -72,6 +94,7 @@ private actor MockAX: AXBackend {
         case .setValue(.ref(let ref), let value):
             guard ref == ElementRef(index: 0, stateVersion: version) else { throw CUAError.stale }
             text = value
+            if invalidateAfterWrite { version += 1 }
         case .click, .press(.ref), .pressKey: break
         default: throw CUAError.failure("Unexpected or unresolved mock action")
         }
@@ -218,15 +241,81 @@ final class EngineTests: XCTestCase {
     }
 
     func testTruncatedTreeCannotProveAbsenceOrUniqueness() async {
-        let ax = MockAX()
+        let ax = MockAX(probeResult: true)
         await ax.truncate()
         let report = await ax.engine().act([ActStep(send)], in: app)
         XCTAssertEqual(report.failedIndex, 0)
         let step = ActStep(.pressKey("cmd+a"), expect: .gone(UISelector(identifier: "missing")), timeoutMs: 0)
         let second = await ax.engine().act([step], in: app)
         XCTAssertEqual(second.failedIndex, 0)
+        XCTAssertEqual(second.timings.first?.probeCount, 1)
+        XCTAssertEqual(second.timings.first?.fullReads, 1)
+        let reads = await ax.reads
+        XCTAssertEqual(reads, 3)
         let writes = await ax.writes
         XCTAssertEqual(writes.count, 1)
+    }
+
+    func testSuccessfulProbeNeedsOnlyInitialSnapshot() async {
+        let ax = MockAX(probeResult: true)
+        let report = await ax.engine().act([write()], in: app)
+        XCTAssertEqual(report.completed, 1)
+        let reads = await ax.reads
+        let probes = await ax.probes
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(probes, [ElementRef(index: 0, stateVersion: 1)])
+        XCTAssertEqual(report.timings.first?.fullReads, 0)
+        let text = CUAToolSchema.reportText(report, total: 1)
+        XCTAssertTrue(text.contains("probeCount=1"))
+        XCTAssertTrue(text.contains("fullReads=0"))
+        XCTAssertTrue(text.contains("verifyMs="))
+    }
+
+    func testNegativeProbeWaitsWithoutWalkingTree() async {
+        let ax = MockAX(.notification, probeResult: true)
+        let report = await ax.engine().act([write()], in: app)
+        let reads = await ax.reads
+        let probes = await ax.probes
+        XCTAssertEqual(report.completed, 1)
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(probes.count, 3)
+        XCTAssertEqual(report.timings.first?.probeCount, 3)
+    }
+
+    func testUnknownProbeReadsOnceAndReusesForDiff() async {
+        let ax = MockAX()
+        let report = await ax.engine().act([write()], in: app, includeDiff: true)
+        let reads = await ax.reads
+        let probes = await ax.probes
+        XCTAssertEqual(report.completed, 1)
+        XCTAssertEqual(probes.count, 1)
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(report.timings.first?.fullReads, 1)
+        XCTAssertFalse(report.diff.changed.isEmpty)
+    }
+
+    func testRefReuseRequiresCurrentMapping() async {
+        for invalidated in [false, true] {
+            let ax = MockAX(probeResult: true, invalidateAfterWrite: invalidated)
+            let next = ActStep(.press(.ref(.init(index: 1, stateVersion: 1))))
+            let report = await ax.engine().act([write(), next], in: app)
+            let reads = await ax.reads
+            let writes = await ax.writes
+            XCTAssertEqual(reads, invalidated ? 2 : 1)
+            XCTAssertEqual(writes.count, invalidated ? 1 : 2)
+            XCTAssertEqual(report.completed, invalidated ? 1 : 2)
+            if invalidated { XCTAssertTrue(report.reason?.contains("selector") == true) }
+        }
+    }
+
+    func testProbeOnlyFailureReadsOnceForDiagnostics() async {
+        let ax = MockAX(probeResult: false)
+        let report = await ax.engine().act([write(timeout: 0)], in: app)
+        let reads = await ax.reads
+        XCTAssertEqual(report.completed, 0)
+        XCTAssertEqual(reads, 2)
+        XCTAssertEqual(report.timings.first?.fullReads, 1)
+        XCTAssertFalse(report.diff.changed.isEmpty)
     }
 
     func testCancellationDuringPreflightPreventsDispatch() async {

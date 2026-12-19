@@ -54,7 +54,9 @@ public actor CUAEngine {
         await act([ActStep(action)], in: target)
     }
 
-    public func act(_ steps: [ActStep], in target: AppTarget) async -> ActReport {
+    /// Successful probe-only batches skip the final tree walk unless explicitly requested.
+    /// Failures still return a best-effort diff, without redispatching any action.
+    public func act(_ steps: [ActStep], in target: AppTarget, includeDiff: Bool = false) async -> ActReport {
         var report = ActReport()
         guard !steps.isEmpty else { return report }
         guard !acting else {
@@ -65,18 +67,38 @@ public actor CUAEngine {
         acting = true
         defer { acting = false }
 
-        var first: AppState?
-        var latest: AppState?
+        let app: AppSummary
+        let first: AppState
+        let limit: Int
         do {
-            let app = try resolve(target)
-            let limit = lastRead.flatMap { $0.pid == app.pid ? max(300, $0.limit) : nil } ?? 300
+            app = try resolve(target)
+            limit = lastRead.flatMap { $0.pid == app.pid ? max(300, $0.limit) : nil } ?? 300
             try Task.checkCancellation()
             first = try await backend.read(app, maxElements: limit)
-            latest = first
+        } catch {
+            report.failedIndex = 0
+            report.reason = String(describing: error)
+            return report
+        }
+        var latest = first
+        var dirty = false
+        var hint: ElementRef?
+        do {
             for step in steps {
                 try Task.checkCancellation()
-                guard let before = latest, step.timeoutMs >= 0 else { throw CUAError.failure("无效的超时") }
-                let plan = try await prepare(step.action, state: before)
+                guard step.timeoutMs >= 0 else { throw CUAError.failure("无效的超时") }
+                if dirty {
+                    var reusable = false
+                    if let ref = step.action.explicitRef, let hint, ref.stateVersion == latest.stateVersion {
+                        reusable = try await backend.canReuse(ref, after: hint, pid: app.pid)
+                    }
+                    if !reusable {
+                        report.timings[report.completed - 1].fullReads += 1
+                        latest = try await backend.read(app, maxElements: limit)
+                        dirty = false
+                    }
+                }
+                let plan = try await prepare(step.action, state: latest)
                 let (signals, sink) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
                 let stop = await backend.observe(pid: app.pid, ref: plan.ref) { sink.yield(()) }
                 var timing = StepTiming()
@@ -90,6 +112,8 @@ public actor CUAEngine {
                     }
                     let sent = ContinuousClock.now
                     timing.dispatchMs = start.duration(to: sent).millisecondsDouble
+                    hint = plan.ref
+                    dirty = true
                     defer { timing.effectMs = sent.duration(to: .now).millisecondsDouble }
                     let deadline = sent.advanced(by: .milliseconds(step.timeoutMs))
                     // A buffered signal covers changes arriving during dispatch or the first read.
@@ -105,9 +129,21 @@ public actor CUAEngine {
                     var changes = signals.makeAsyncIterator()
                     while true {
                         try Task.checkCancellation()
-                        let after = try await backend.read(app, maxElements: limit)
-                        latest = after
-                        if try await satisfied(step.expect, in: after) { break }
+                        if case .none = step.expect { break }
+                        let checking = ContinuousClock.now
+                        do {
+                            defer { timing.verifyMs += checking.duration(to: .now).millisecondsDouble }
+                            timing.probeCount += 1
+                            if let result = try await backend.probe(step.expect, pid: app.pid, hint: hint) {
+                                dirty = true
+                                if result { break }
+                            } else {
+                                timing.fullReads += 1
+                                latest = try await backend.read(app, maxElements: limit)
+                                dirty = false
+                                if try await satisfied(step.expect, in: latest) { break }
+                            }
+                        }
                         guard ContinuousClock.now < deadline else { throw CUAError.failure("等待后置条件超时") }
                         _ = await changes.next()
                     }
@@ -125,7 +161,14 @@ public actor CUAEngine {
             report.failedIndex = report.completed
             report.reason = String(describing: error)
         }
-        if let first, let latest { report.diff = StateDiff.between(first, latest) }
+        if dirty, (includeDiff || report.failedIndex != nil), !Task.isCancelled, !report.timings.isEmpty {
+            report.timings[report.timings.count - 1].fullReads += 1
+            if let final = try? await backend.read(app, maxElements: limit) {
+                latest = final
+                dirty = false
+            }
+        }
+        if !dirty { report.diff = StateDiff.between(first, latest) }
         return report
     }
 
@@ -244,6 +287,16 @@ public actor CUAEngine {
             var descriptor = plan.descriptor
             descriptor.kind = "click"
             try await authorizedDispatch(.click(point), descriptor)
+        }
+    }
+}
+
+private extension CUAAction {
+    var explicitRef: ElementRef? {
+        switch self {
+        case .press(.ref(let ref)), .focus(.ref(let ref)), .setValue(.ref(let ref), _), .axAction(let ref, _):
+            return ref
+        default: return nil
         }
     }
 }
