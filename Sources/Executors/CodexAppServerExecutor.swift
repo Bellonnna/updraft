@@ -329,7 +329,7 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
         }
     }
 
-    static func answer(method: String, approved: Bool) -> JSONValue {
+    public static func answer(method: String, approved: Bool) -> JSONValue {
         switch method {
         case "mcpServer/elicitation/request":
             return ["action": .string(approved ? "accept" : "decline"), "content": .null, "_meta": .null]

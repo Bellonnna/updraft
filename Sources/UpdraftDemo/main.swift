@@ -5,6 +5,7 @@ import UpdraftCore
 //   cua-bench   — CUA latency benchmark (implemented in CUABench.swift by Codex)
 let args = CommandLine.arguments.dropFirst()
 switch args.first {
+case "rt-smoke": await RealtimeSmoke.run()
 case "cua-bench":
     await DemoCommands.cuaBench(Array(args.dropFirst()))
 case "overlay":

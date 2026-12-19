@@ -1,6 +1,6 @@
 # Updraft 夜间进展（2026-12-20 00:44 → 早上）
 
-> 一句话：骨架、底层四大模块、交互总控、两种执行器、MOSS-Live 与 OpenAI Realtime 两个实时适配器、CUA 的 MCP 服务、菜单栏 `Updraft.app` 都已完成。Codex 交叉评审出的 8 个问题已全部修复，77 个单元测试全绿。
+> 一句话：骨架、底层四大模块、交互总控、两种执行器、MOSS-Live 与 OpenAI Realtime 两个实时适配器、CUA 的 MCP 服务、菜单栏 `Updraft.app` 都已完成。Codex 交叉评审出的 8 个问题已全部修复，83 个单元测试全绿。
 > 还没跑通的是**需要系统权限的真机部分**，等你授权。
 
 ## 你早上需要做的（约 2 分钟）
@@ -46,4 +46,5 @@
 ## 下一步（M1）
 - CUA 的“重读整棵树”问题第 6 轮已经解决（Codex 写的）。动作执行后先用廉价探针确认效果，只读焦点元素、提示元素，或者在焦点窗口内最多搜 150 个节点；探针判断不了才整棵重读。下一步也能安全复用编号。`cua-bench` 默认跑 20 轮，输出每步 dispatch 和 verify 的 p50、p95，**有权限后跑一下，就能看到真实延迟**。Codex 判断剩下最大的开销是首次整棵读取和跨进程通信。
 - `Updraft.app` 已经装配好，包括快捷键唤醒、音频播放和确认弹窗。还需要做：本地"是不是在跟我说话"检测，以及在 UI 里切换 Provider（目前只接了 MOSS）。
-- OpenAI Realtime 适配器已写好，带单测（16k→24k 重采样、打断、工具调用去重），但**字段名还没在真实 API 上验证**。Codex `thread/realtime` 适配器待做。
+- OpenAI Realtime 适配器已写好，带单测（16k→24k 重采样、打断、工具调用去重），但**字段名还没在真实 API 上验证**。Codex `thread/realtime` 适配器已经写好（Codex 第 7 轮），也跑了真机冒烟测试 `updraft-demo rt-smoke`，结果是**ChatGPT 订阅登录不能用**：服务端返回 "realtime conversation requires API key auth"（必须用 API key 登录）。所以"实时语音走 Plus 订阅"这条路目前不通，用订阅的部分只能放在执行层，也就是 Codex app-server 执行器，已经验证可用。实时层目前的选择是：MOSS-Live（12-21 前免费），或者 OpenAI Realtime（API key）。
+- Codex 提到一个对我们有用的字段 `clientManagedHandoffs`：打开后，后台结果什么时候播报由我们的 TaskHub 决定，不会自动打断用户。

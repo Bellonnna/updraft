@@ -19,7 +19,7 @@ let package = Package(
         .target(name: "CUA", dependencies: ["UpdraftCore", "Geometry"]),
         .target(name: "Overlay", dependencies: ["UpdraftCore", "Geometry"]),
         // Upper modules (Claude)
-        .target(name: "Realtime", dependencies: ["UpdraftCore"]),
+        .target(name: "Realtime", dependencies: ["UpdraftCore", "Executors"]),
         .target(name: "Executors", dependencies: ["UpdraftCore"]),
         .target(name: "Interaction", dependencies: ["UpdraftCore"]),
         // Executables
