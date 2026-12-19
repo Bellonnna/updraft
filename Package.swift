@@ -1,0 +1,34 @@
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+    name: "Updraft",
+    platforms: [.macOS(.v14)],
+    products: [
+        .executable(name: "Updraft", targets: ["UpdraftApp"]),
+        .executable(name: "updraft-cua-mcp", targets: ["UpdraftCUAMCP"]),
+        .executable(name: "updraft-demo", targets: ["UpdraftDemo"]),
+    ],
+    targets: [
+        // Shared types, protocols, TaskHub (Claude)
+        .target(name: "UpdraftCore"),
+        // Low-level modules (Codex)
+        .target(name: "RingBuffer"),
+        .target(name: "Capture", dependencies: ["RingBuffer", "UpdraftCore"]),
+        .target(name: "CUA", dependencies: ["UpdraftCore"]),
+        .target(name: "Overlay", dependencies: ["UpdraftCore"]),
+        // Upper modules (Claude)
+        .target(name: "Realtime", dependencies: ["UpdraftCore"]),
+        .target(name: "Executors", dependencies: ["UpdraftCore"]),
+        // Executables
+        .executableTarget(name: "UpdraftApp",
+                          dependencies: ["UpdraftCore", "Capture", "CUA", "Overlay", "Realtime", "Executors"]),
+        .executableTarget(name: "UpdraftCUAMCP", dependencies: ["CUA", "UpdraftCore"]),
+        .executableTarget(name: "UpdraftDemo",
+                          dependencies: ["UpdraftCore", "RingBuffer", "Capture", "CUA", "Overlay", "Executors"]),
+        // Tests
+        .testTarget(name: "UpdraftCoreTests", dependencies: ["UpdraftCore"]),
+        .testTarget(name: "RingBufferTests", dependencies: ["RingBuffer"]),
+        .testTarget(name: "ExecutorsTests", dependencies: ["Executors", "UpdraftCore"]),
+    ]
+)

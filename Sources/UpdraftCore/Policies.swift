@@ -1,0 +1,104 @@
+import Foundation
+
+// MARK: - Notice policy: when should task news reach the user?
+
+public struct InteractionSnapshot: Sendable {
+    public var mode: InteractionMode
+    public var userSpeaking: Bool
+    public var assistantSpeaking: Bool
+    public var allowTaskWake: Bool
+    public init(mode: InteractionMode, userSpeaking: Bool = false, assistantSpeaking: Bool = false, allowTaskWake: Bool = true) {
+        self.mode = mode; self.userSpeaking = userSpeaking; self.assistantSpeaking = assistantSpeaking; self.allowTaskWake = allowTaskWake
+    }
+}
+
+public enum NoticeDecision: Equatable, Sendable {
+    case hudOnly
+    case speakWhenIdle
+    case speakNow
+    case wakeAndSpeak
+}
+
+public enum NoticePolicy {
+    public static func priority(of event: HubEvent) -> NoticePriority {
+        switch event {
+        case .needsConfirmation: return .urgent
+        case .progress: return .ambient
+        case .taskChanged(let s):
+            switch s.state {
+            case .failed, .waitingConfirmation: return .urgent
+            case .succeeded: return .normal
+            default: return .ambient
+            }
+        }
+    }
+
+    public static func decide(_ priority: NoticePriority, _ ui: InteractionSnapshot) -> NoticeDecision {
+        switch (priority, ui.mode) {
+        case (.ambient, _): return .hudOnly
+        case (_, .off): return .hudOnly
+        case (.normal, .standby): return .hudOnly
+        case (.urgent, .standby): return ui.allowTaskWake ? .wakeAndSpeak : .hudOnly
+        case (.normal, .active): return (ui.userSpeaking || ui.assistantSpeaking) ? .speakWhenIdle : .speakNow
+        case (.urgent, .active): return ui.userSpeaking ? .speakWhenIdle : .speakNow
+        }
+    }
+}
+
+// MARK: - Safety gate: enforced in code, never left to the model
+
+public struct ActionDescriptor: Sendable {
+    public var kind: String          // e.g. "click", "type", "press_key", "shell"
+    public var appBundleID: String?
+    public var targetLabel: String?  // AX title / button text near the action
+    public var text: String?         // typed text or key combo
+    public init(kind: String, appBundleID: String? = nil, targetLabel: String? = nil, text: String? = nil) {
+        self.kind = kind; self.appBundleID = appBundleID; self.targetLabel = targetLabel; self.text = text
+    }
+}
+
+public enum SafetyVerdict: Equatable, Sendable {
+    case allow
+    case confirm(reason: String)
+    case deny(reason: String)
+}
+
+public struct SafetyGate: Sendable {
+    public var deniedApps: Set<String>
+    public var consequentialWords: [String]
+
+    public static let defaultConsequentialWords = [
+        "send", "delete", "remove", "pay", "purchase", "buy", "checkout", "submit", "publish", "post",
+        "transfer", "quit", "erase", "empty trash", "sign out", "log out", "uninstall", "confirm order",
+        "发送", "删除", "移除", "支付", "付款", "购买", "下单", "提交", "发布", "转账", "退出", "清空", "卸载", "确认订单",
+    ]
+
+    public init(deniedApps: Set<String> = ["com.1password.1password", "com.apple.keychainaccess", "com.bitwarden.desktop"],
+                consequentialWords: [String] = SafetyGate.defaultConsequentialWords) {
+        self.deniedApps = deniedApps; self.consequentialWords = consequentialWords
+    }
+
+    public func check(_ a: ActionDescriptor) -> SafetyVerdict {
+        if let app = a.appBundleID, deniedApps.contains(app) {
+            return .deny(reason: "\(app) 在敏感应用名单中")
+        }
+        let label = (a.targetLabel ?? "").lowercased()
+        if let w = consequentialWords.first(where: { !label.isEmpty && label.contains($0) }) {
+            return .confirm(reason: "目标「\(a.targetLabel ?? "")」包含高风险操作“\(w)”")
+        }
+        if a.kind == "press_key", let combo = a.text?.lowercased() {
+            let risky = ["cmd+q", "cmd+delete", "cmd+backspace", "cmd+shift+delete", "cmd+option+esc"]
+            if risky.contains(combo) { return .confirm(reason: "快捷键 \(combo) 可能造成不可逆影响") }
+            // Return in a chat composer usually means "send".
+            if combo == "return" || combo == "enter", let app = a.appBundleID, Self.messagingApps.contains(app) {
+                return .confirm(reason: "在聊天应用中按回车会发送消息")
+            }
+        }
+        return .allow
+    }
+
+    public static let messagingApps: Set<String> = [
+        "com.tencent.xinWeChat", "com.apple.MobileSMS", "com.tinyspeck.slackmacgap", "ru.keepcoder.Telegram",
+        "com.microsoft.teams2", "com.apple.mail", "com.electron.lark", "com.alibaba.DingTalkMac", "com.hnc.Discord",
+    ]
+}
