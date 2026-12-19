@@ -87,7 +87,7 @@ final class MCPServer: @unchecked Sendable {
         case "ping":
             reply(id, result: [:])
         case "tools/list":
-            reply(id, result: ["tools": ToolSchema.tools])
+            reply(id, result: ["tools": CUAToolSchema.tools])
         case "tools/call":
             let name = params["name"] as? String ?? ""
             let args = params["arguments"] as? [String: Any] ?? [:]
@@ -110,13 +110,13 @@ final class MCPServer: @unchecked Sendable {
             case "get_app_state":
                 guard let app = a["app"] as? String else { return ("缺少 app", true) }
                 let max = (a["max_elements"] as? NSNumber)?.intValue ?? 300
-                let s = try await engine.state(of: ToolSchema.app(app), maxElements: max)
+                let s = try await engine.state(of: CUAToolSchema.app(app), maxElements: max)
                 return ("version=\(s.stateVersion) readMs=\(Int(s.readMs))\n" + engine.describe(s), false)
             case "act":
                 guard let app = a["app"] as? String else { return ("缺少 app", true) }
-                let steps = try ToolSchema.steps(a["steps"])
-                let r = await engine.act(steps, in: ToolSchema.app(app))
-                return (ToolSchema.reportText(r, total: steps.count), r.failedIndex != nil)
+                let steps = try CUAToolSchema.steps(a["steps"])
+                let r = await engine.act(steps, in: CUAToolSchema.app(app))
+                return (CUAToolSchema.reportText(r, total: steps.count), r.failedIndex != nil)
             default:
                 return ("未知工具 \(name)", true)
             }

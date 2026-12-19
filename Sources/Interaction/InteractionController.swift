@@ -242,7 +242,7 @@ public actor InteractionController {
         }
     }
 
-    static func describe(_ s: TaskState) -> String {
+    public static func describe(_ s: TaskState) -> String {
         switch s {
         case .queued: "排队中"
         case .running: "进行中"

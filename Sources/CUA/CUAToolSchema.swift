@@ -1,10 +1,9 @@
 import Foundation
 import CoreGraphics
-import CUA
 
-/// Model-friendly flat JSON <-> CUA types.
-enum ToolSchema {
-    static var selectorSchema: [String: Any] { [
+/// Model-friendly flat JSON <-> CUA types. Shared by updraft-cua-mcp and the app's quick path.
+public enum CUAToolSchema {
+    public static var selectorSchema: [String: Any] { [
         "type": "object",
         "description": "语义选择器：按角色/标题/标识/值/描述匹配元素（不含坐标）",
         "properties": [
@@ -14,7 +13,7 @@ enum ToolSchema {
         ],
     ] }
 
-    static var tools: [[String: Any]] {
+    public static var tools: [[String: Any]] {
         [
             ["name": "list_apps", "description": "列出正在运行的应用（pid、bundle_id、名称）。",
              "inputSchema": ["type": "object", "properties": [String: Any]()]],
@@ -57,22 +56,22 @@ enum ToolSchema {
         ]
     }
 
-    struct BadArgs: Error, CustomStringConvertible { let description: String }
+    public struct BadArgs: Error, CustomStringConvertible { public let description: String }
 
-    static func app(_ s: String) -> AppTarget {
+    public static func app(_ s: String) -> AppTarget {
         if let pid = Int32(s) { return .pid(pid) }
         if s.contains(".") && !s.contains(" ") { return .bundleID(s) }
         return .name(s)
     }
 
-    static func selector(_ o: Any?) -> UISelector? {
+    public static func selector(_ o: Any?) -> UISelector? {
         guard let d = o as? [String: Any] else { return nil }
         return UISelector(role: d["role"] as? String, titleContains: d["title_contains"] as? String,
                           identifier: d["identifier"] as? String, valueContains: d["value_contains"] as? String,
                           descriptionContains: d["description_contains"] as? String)
     }
 
-    static func target(_ a: [String: Any]) throws -> ElementTarget {
+    public static func target(_ a: [String: Any]) throws -> ElementTarget {
         if let i = (a["index"] as? NSNumber)?.intValue {
             guard let v = (a["version"] as? NSNumber)?.uint64Value else { throw BadArgs(description: "index 需要同时给 version") }
             return .ref(ElementRef(index: i, stateVersion: v))
@@ -81,14 +80,14 @@ enum ToolSchema {
         throw BadArgs(description: "需要 index+version 或 selector")
     }
 
-    static func point(_ a: [String: Any], _ kx: String = "x", _ ky: String = "y") throws -> CGPoint {
+    public static func point(_ a: [String: Any], _ kx: String = "x", _ ky: String = "y") throws -> CGPoint {
         guard let x = (a[kx] as? NSNumber)?.doubleValue, let y = (a[ky] as? NSNumber)?.doubleValue else {
             throw BadArgs(description: "缺少坐标 \(kx)/\(ky)")
         }
         return CGPoint(x: x, y: y)
     }
 
-    static func action(_ a: [String: Any]) throws -> CUAAction {
+    public static func action(_ a: [String: Any]) throws -> CUAAction {
         let value = a["value"] as? String
         switch a["type"] as? String {
         case "press": return .press(try target(a))
@@ -119,7 +118,7 @@ enum ToolSchema {
         }
     }
 
-    static func expectation(_ o: Any?) throws -> Expectation {
+    public static func expectation(_ o: Any?) throws -> Expectation {
         guard let e = o as? [String: Any], let t = e["type"] as? String, t != "none" else { return .none }
         let sel = selector(e["selector"]), value = e["value"] as? String
         func needSel() throws -> UISelector { guard let sel else { throw BadArgs(description: "expect.\(t) 需要 selector") }; return sel }
@@ -135,7 +134,7 @@ enum ToolSchema {
         }
     }
 
-    static func steps(_ o: Any?) throws -> [ActStep] {
+    public static func steps(_ o: Any?) throws -> [ActStep] {
         guard let arr = o as? [[String: Any]], !arr.isEmpty else { throw BadArgs(description: "steps 不能为空") }
         return try arr.map { s in
             guard let a = s["action"] as? [String: Any] else { throw BadArgs(description: "step 缺少 action") }
@@ -144,7 +143,7 @@ enum ToolSchema {
         }
     }
 
-    static func reportText(_ r: ActReport, total: Int) -> String {
+    public static func reportText(_ r: ActReport, total: Int) -> String {
         var lines = ["完成 \(r.completed)/\(total) 步"]
         if let i = r.failedIndex { lines.append("第 \(i + 1) 步失败：\(r.reason ?? "未知原因")") }
         for (i, t) in r.timings.enumerated() {
