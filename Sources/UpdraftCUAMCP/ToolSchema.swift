@@ -1,0 +1,158 @@
+import Foundation
+import CoreGraphics
+import CUA
+
+/// Model-friendly flat JSON <-> CUA types.
+enum ToolSchema {
+    static var selectorSchema: [String: Any] { [
+        "type": "object",
+        "description": "语义选择器：按角色/标题/标识/值/描述匹配元素（不含坐标）",
+        "properties": [
+            "role": ["type": "string", "description": "如 AXButton、AXTextField、AXTextArea"],
+            "title_contains": ["type": "string"], "identifier": ["type": "string"],
+            "value_contains": ["type": "string"], "description_contains": ["type": "string"],
+        ],
+    ] }
+
+    static var tools: [[String: Any]] {
+        [
+            ["name": "list_apps", "description": "列出正在运行的应用（pid、bundle_id、名称）。",
+             "inputSchema": ["type": "object", "properties": [String: Any]()]],
+            ["name": "get_app_state",
+             "description": "读取应用前台窗口的可交互元素树（紧凑文本，每个元素带 [index]）。index 只在返回的 version 下有效。",
+             "inputSchema": ["type": "object", "required": ["app"], "properties": [
+                "app": ["type": "string", "description": "bundle id（推荐）、应用名或 pid"],
+                "max_elements": ["type": "integer", "default": 300],
+             ]]],
+            ["name": "act",
+             "description": """
+             在一个应用里按顺序执行一批动作，每步执行后在本地校验 expect，偏离即停止并返回已完成步数和界面差异。\
+             尽量一次提交多步并写上 expect，这比逐步调用快得多。优先用 press/set_value（辅助功能直达，不动鼠标），click 坐标仅作兜底。
+             """,
+             "inputSchema": ["type": "object", "required": ["app", "steps"], "properties": [
+                "app": ["type": "string"],
+                "steps": ["type": "array", "items": ["type": "object", "required": ["action"], "properties": [
+                    "action": ["type": "object", "required": ["type"], "properties": [
+                        "type": ["type": "string", "enum": ["press", "set_value", "focus", "click", "type_text",
+                                                           "press_key", "scroll", "drag", "ax_action"]],
+                        "index": ["type": "integer", "description": "元素 index（需同时给 version）"],
+                        "version": ["type": "integer"],
+                        "selector": selectorSchema,
+                        "value": ["type": "string", "description": "set_value 的值 / type_text 的文本 / press_key 的组合键如 cmd+s"],
+                        "x": ["type": "number"], "y": ["type": "number"],
+                        "to_x": ["type": "number"], "to_y": ["type": "number"],
+                        "button": ["type": "string", "enum": ["left", "right", "middle"]],
+                        "count": ["type": "integer"], "dx": ["type": "integer"], "dy": ["type": "integer"],
+                        "name": ["type": "string", "description": "ax_action 的动作名，如 AXShowMenu"],
+                    ]],
+                    "expect": ["type": "object", "properties": [
+                        "type": ["type": "string", "enum": ["none", "exists", "gone", "value_equals",
+                                                           "selected_text_equals", "window_title_contains", "focused"]],
+                        "selector": selectorSchema,
+                        "value": ["type": "string"],
+                    ]],
+                    "timeout_ms": ["type": "integer", "default": 1500],
+                ]]],
+             ]]],
+        ]
+    }
+
+    struct BadArgs: Error, CustomStringConvertible { let description: String }
+
+    static func app(_ s: String) -> AppTarget {
+        if let pid = Int32(s) { return .pid(pid) }
+        if s.contains(".") && !s.contains(" ") { return .bundleID(s) }
+        return .name(s)
+    }
+
+    static func selector(_ o: Any?) -> UISelector? {
+        guard let d = o as? [String: Any] else { return nil }
+        return UISelector(role: d["role"] as? String, titleContains: d["title_contains"] as? String,
+                          identifier: d["identifier"] as? String, valueContains: d["value_contains"] as? String,
+                          descriptionContains: d["description_contains"] as? String)
+    }
+
+    static func target(_ a: [String: Any]) throws -> ElementTarget {
+        if let i = (a["index"] as? NSNumber)?.intValue {
+            guard let v = (a["version"] as? NSNumber)?.uint64Value else { throw BadArgs(description: "index 需要同时给 version") }
+            return .ref(ElementRef(index: i, stateVersion: v))
+        }
+        if let s = selector(a["selector"]) { return .selector(s) }
+        throw BadArgs(description: "需要 index+version 或 selector")
+    }
+
+    static func point(_ a: [String: Any], _ kx: String = "x", _ ky: String = "y") throws -> CGPoint {
+        guard let x = (a[kx] as? NSNumber)?.doubleValue, let y = (a[ky] as? NSNumber)?.doubleValue else {
+            throw BadArgs(description: "缺少坐标 \(kx)/\(ky)")
+        }
+        return CGPoint(x: x, y: y)
+    }
+
+    static func action(_ a: [String: Any]) throws -> CUAAction {
+        let value = a["value"] as? String
+        switch a["type"] as? String {
+        case "press": return .press(try target(a))
+        case "focus": return .focus(try target(a))
+        case "set_value":
+            guard let value else { throw BadArgs(description: "set_value 需要 value") }
+            return .setValue(try target(a), value)
+        case "click":
+            let b = MouseButton(rawValue: a["button"] as? String ?? "left") ?? .left
+            return .click(try point(a), button: b, count: (a["count"] as? NSNumber)?.intValue ?? 1)
+        case "type_text":
+            guard let value else { throw BadArgs(description: "type_text 需要 value") }
+            return .typeText(value)
+        case "press_key":
+            guard let value else { throw BadArgs(description: "press_key 需要 value，如 cmd+s") }
+            return .pressKey(value)
+        case "scroll":
+            return .scroll(dx: Int32((a["dx"] as? NSNumber)?.intValue ?? 0), dy: Int32((a["dy"] as? NSNumber)?.intValue ?? 0))
+        case "drag":
+            return .drag(from: try point(a), to: try point(a, "to_x", "to_y"))
+        case "ax_action":
+            guard case .ref(let r) = try target(a), let name = a["name"] as? String else {
+                throw BadArgs(description: "ax_action 需要 index+version 和 name")
+            }
+            return .axAction(r, name: name)
+        default:
+            throw BadArgs(description: "未知动作类型 \(a["type"] ?? "nil")")
+        }
+    }
+
+    static func expectation(_ o: Any?) throws -> Expectation {
+        guard let e = o as? [String: Any], let t = e["type"] as? String, t != "none" else { return .none }
+        let sel = selector(e["selector"]), value = e["value"] as? String
+        func needSel() throws -> UISelector { guard let sel else { throw BadArgs(description: "expect.\(t) 需要 selector") }; return sel }
+        func needVal() throws -> String { guard let value else { throw BadArgs(description: "expect.\(t) 需要 value") }; return value }
+        switch t {
+        case "exists": return .exists(try needSel())
+        case "gone": return .gone(try needSel())
+        case "focused": return .focused(try needSel())
+        case "value_equals": return .valueEquals(try needSel(), try needVal())
+        case "selected_text_equals": return .selectedTextEquals(try needSel(), try needVal())
+        case "window_title_contains": return .windowTitleContains(try needVal())
+        default: throw BadArgs(description: "未知 expect 类型 \(t)")
+        }
+    }
+
+    static func steps(_ o: Any?) throws -> [ActStep] {
+        guard let arr = o as? [[String: Any]], !arr.isEmpty else { throw BadArgs(description: "steps 不能为空") }
+        return try arr.map { s in
+            guard let a = s["action"] as? [String: Any] else { throw BadArgs(description: "step 缺少 action") }
+            return ActStep(try action(a), expect: try expectation(s["expect"]),
+                           timeoutMs: (s["timeout_ms"] as? NSNumber)?.intValue ?? 1500)
+        }
+    }
+
+    static func reportText(_ r: ActReport, total: Int) -> String {
+        var lines = ["完成 \(r.completed)/\(total) 步"]
+        if let i = r.failedIndex { lines.append("第 \(i + 1) 步失败：\(r.reason ?? "未知原因")") }
+        for (i, t) in r.timings.enumerated() {
+            lines.append(String(format: "  步骤%d dispatch=%.0fms effect=%.0fms", i + 1, t.dispatchMs, t.effectMs))
+        }
+        if !r.diff.added.isEmpty { lines.append("新增：" + r.diff.added.joined(separator: "；")) }
+        if !r.diff.removed.isEmpty { lines.append("消失：" + r.diff.removed.joined(separator: "；")) }
+        if !r.diff.changed.isEmpty { lines.append("变化：" + r.diff.changed.joined(separator: "；")) }
+        return lines.joined(separator: "\n")
+    }
+}

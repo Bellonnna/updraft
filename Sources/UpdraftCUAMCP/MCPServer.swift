@@ -1,0 +1,158 @@
+import Foundation
+import CoreGraphics
+import ApplicationServices
+import CUA
+import UpdraftCore
+
+/// Minimal MCP (2025-06-18) stdio server exposing Updraft's CUA engine to any agent harness.
+final class MCPServer: @unchecked Sendable {
+    private let out = FileHandle.standardOutput
+    private let writeLock = NSLock()
+    private let lock = NSLock()
+    private var nextID = 1
+    private var pending: [Int: CheckedContinuation<String, Never>] = [:]
+    private var clientSupportsElicitation = false
+    private let gate = SafetyGate()
+    /// Refuse to act if the user touched mouse/keyboard this recently (user always wins).
+    var userGraceSeconds: Double = 1.5
+    private lazy var engine = CUAEngine(preflight: { [weak self] d in await self?.preflight(d) ?? false })
+
+    func write(_ obj: [String: Any]) {
+        guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) else { return }
+        writeLock.withLock {
+            out.write(d)
+            out.write(Data([0x0A]))
+        }
+    }
+
+    func log(_ s: String) { FileHandle.standardError.write(Data("[updraft-cua-mcp] \(s)\n".utf8)) }
+
+    // MARK: Loop
+
+    func run() async {
+        for await line in Self.stdinLines() {
+            guard let msg = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
+            if msg["method"] is String {
+                if msg["id"] == nil { continue } // notifications need no reply
+                Task { await self.handleLine(line) }
+            } else if let id = (msg["id"] as? NSNumber)?.intValue {
+                let c = lock.withLock { pending.removeValue(forKey: id) }
+                c?.resume(returning: line)
+            }
+        }
+    }
+
+    private func handleLine(_ line: String) async {
+        guard let msg = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any],
+              let method = msg["method"] as? String, let id = msg["id"] else { return }
+        await handle(id: id, method: method, params: msg["params"] as? [String: Any] ?? [:])
+    }
+
+    static func stdinLines() -> AsyncStream<String> {
+        AsyncStream { cont in
+            Thread.detachNewThread {
+                while let l = readLine(strippingNewline: true) { if !l.isEmpty { cont.yield(l) } }
+                cont.finish()
+            }
+        }
+    }
+
+    private func reply(_ id: Any, result: [String: Any]) { write(["jsonrpc": "2.0", "id": id, "result": result]) }
+    private func replyError(_ id: Any, _ code: Int, _ msg: String) {
+        write(["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": msg]])
+    }
+
+    private func request(_ method: String, _ params: [String: Any]) async -> [String: Any] {
+        let id: Int = lock.withLock { defer { nextID += 1 }; return nextID }
+        let line: String = await withCheckedContinuation { c in
+            lock.withLock { pending[id] = c }
+            write(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
+        }
+        return (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] ?? [:]
+    }
+
+    // MARK: Requests
+
+    func handle(id: Any, method: String, params: [String: Any]) async {
+        switch method {
+        case "initialize":
+            let caps = params["capabilities"] as? [String: Any] ?? [:]
+            clientSupportsElicitation = caps["elicitation"] != nil
+            reply(id, result: [
+                "protocolVersion": params["protocolVersion"] as? String ?? "2025-06-18",
+                "capabilities": ["tools": ["listChanged": false]],
+                "serverInfo": ["name": "updraft-cua", "version": "0.1.0"],
+                "instructions": "Updraft 的电脑操作引擎。先 get_app_state 看元素，再用 act 一次提交多步并写 expect。",
+            ])
+        case "ping":
+            reply(id, result: [:])
+        case "tools/list":
+            reply(id, result: ["tools": ToolSchema.tools])
+        case "tools/call":
+            let name = params["name"] as? String ?? ""
+            let args = params["arguments"] as? [String: Any] ?? [:]
+            let (text, isError) = await call(name, args)
+            reply(id, result: ["content": [["type": "text", "text": text]], "isError": isError])
+        default:
+            replyError(id, -32601, "method not found: \(method)")
+        }
+    }
+
+    func call(_ name: String, _ a: [String: Any]) async -> (String, Bool) {
+        guard AXIsProcessTrusted() else {
+            return ("updraft-cua-mcp 没有辅助功能权限：请在 系统设置 → 隐私与安全性 → 辅助功能 中允许启动它的程序。", true)
+        }
+        do {
+            switch name {
+            case "list_apps":
+                let apps = engine.listApps().map { "\($0.pid)\t\($0.bundleID ?? "-")\t\($0.name)" }
+                return (apps.joined(separator: "\n"), false)
+            case "get_app_state":
+                guard let app = a["app"] as? String else { return ("缺少 app", true) }
+                let max = (a["max_elements"] as? NSNumber)?.intValue ?? 300
+                let s = try await engine.state(of: ToolSchema.app(app), maxElements: max)
+                return ("version=\(s.stateVersion) readMs=\(Int(s.readMs))\n" + engine.describe(s), false)
+            case "act":
+                guard let app = a["app"] as? String else { return ("缺少 app", true) }
+                let steps = try ToolSchema.steps(a["steps"])
+                let r = await engine.act(steps, in: ToolSchema.app(app))
+                return (ToolSchema.reportText(r, total: steps.count), r.failedIndex != nil)
+            default:
+                return ("未知工具 \(name)", true)
+            }
+        } catch {
+            return ("\(error)", true)
+        }
+    }
+
+    // MARK: Safety
+
+    static func secondsSinceUserInput() -> Double {
+        let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel, .leftMouseDragged]
+        return types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
+    }
+
+    func preflight(_ d: ActionDescriptor) async -> Bool {
+        if Self.secondsSinceUserInput() < userGraceSeconds {
+            log("refused \(d.kind): user is using the computer")
+            return false
+        }
+        switch gate.check(d) {
+        case .allow:
+            return true
+        case .deny(let reason):
+            log("denied \(d.kind): \(reason)")
+            return false
+        case .confirm(let reason):
+            guard clientSupportsElicitation else {
+                log("needs confirmation but client has no elicitation: \(reason)")
+                return false
+            }
+            let r = await request("elicitation/create", [
+                "message": "Updraft 将执行：\(d.kind) \(d.targetLabel ?? "")\(d.text.map { "「\($0)」" } ?? "")。\(reason)。是否允许？",
+                "requestedSchema": ["type": "object", "properties": [String: Any]()],
+            ])
+            return ((r["result"] as? [String: Any])?["action"] as? String) == "accept"
+        }
+    }
+}
