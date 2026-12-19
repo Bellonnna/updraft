@@ -7,9 +7,15 @@ let args = CommandLine.arguments.dropFirst()
 switch args.first {
 case "cua-bench":
     await DemoCommands.cuaBench(Array(args.dropFirst()))
+case "overlay":
+    await OverlayDemo.run(Array(args.dropFirst()))
+    exit(0)
+case "preroll":
+    await PreRollDemo.run(Array(args.dropFirst()))
+    exit(0)
 case "exec-smoke":
     await ExecSmoke.run(Array(args.dropFirst()))
     exit(0)
 default:
-    print("usage: updraft-demo cua-bench [options]")
+    print("usage: updraft-demo cua-bench | overlay | preroll | exec-smoke [codex|claude] [goal]")
 }

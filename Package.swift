@@ -35,6 +35,7 @@ let package = Package(
         .testTarget(name: "ExecutorsTests", dependencies: ["Executors", "UpdraftCore"]),
         .testTarget(name: "CUATests", dependencies: ["CUA", "UpdraftCore", "Geometry"]),
         .testTarget(name: "GeometryTests", dependencies: ["Geometry"]),
+        .testTarget(name: "OverlayTests", dependencies: ["Overlay"]),
         .testTarget(name: "InteractionTests", dependencies: ["Interaction", "UpdraftCore"]),
         .testTarget(name: "RealtimeTests", dependencies: ["Realtime", "UpdraftCore"]),
     ]
