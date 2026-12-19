@@ -1,0 +1,244 @@
+import XCTest
+import CUA
+import UpdraftCore
+
+private actor MockAX: AXBackend {
+    enum Effect { case immediate, notification, silent, never, unsupportedPress }
+
+    private let effect: Effect
+    private let allowCount: Int
+    private var version: UInt64 = 1
+    private var text = ""
+    private var moved = false
+    private var truncated = false
+    private var notify: (@Sendable () -> Void)?
+    private(set) var approvals: [ActionDescriptor] = []
+    private(set) var writes: [CUAAction] = []
+    private(set) var checks: [Bool] = []
+    private(set) var observedAtDispatch = false
+
+    init(_ effect: Effect = .immediate, allowCount: Int = .max) {
+        self.effect = effect
+        self.allowCount = allowCount
+    }
+
+    nonisolated func engine() -> CUAEngine {
+        CUAEngine(backend: self) { await self.approve($0) }
+    }
+
+    private func approve(_ action: ActionDescriptor) -> Bool {
+        approvals.append(action)
+        return approvals.count <= allowCount
+    }
+
+    nonisolated func listApps() -> [AppSummary] {
+        [.init(pid: 42, bundleID: "test.editor", name: "Editor")]
+    }
+
+    private var button: UIElementInfo {
+        .init(index: 1, role: "AXButton", title: "Send", identifier: "send",
+              frame: CGRect(x: 50, y: 10, width: 40, height: 20), actions: ["AXPress"])
+    }
+
+    func replaceElements() { version += 1 }
+    func moveButton() { moved = true }
+    func truncate() { truncated = true }
+
+    func read(_ app: AppSummary, maxElements: Int) -> AppState {
+        let editor = UIElementInfo(index: 0, role: "AXTextArea", value: String(text.prefix(8)),
+                                   identifier: "body", frame: CGRect(x: 0, y: 100, width: 200, height: 200),
+                                   focused: true)
+        return AppState(app: app, windowTitle: "Draft", stateVersion: version,
+                        elements: Array([editor, button].prefix(maxElements)), truncated: truncated || maxElements < 2)
+    }
+
+    func observe(pid: pid_t, ref: ElementRef?, notify: @escaping @Sendable () -> Void)
+        -> @Sendable () async -> Void {
+        self.notify = notify
+        return { await self.removeObserver() }
+    }
+
+    private func removeObserver() { notify = nil }
+
+    func hitTest(_ point: CGPoint, pid: pid_t) -> UIElementInfo? {
+        !moved && button.frame.contains(point) ? button : nil
+    }
+
+    func dispatch(_ action: CUAAction, pid: pid_t) throws {
+        observedAtDispatch = notify != nil
+        writes.append(action)
+        switch action {
+        case .press(.ref) where effect == .unsupportedPress: throw CUAError.unsupportedPress
+        case .setValue(.ref(let ref), let value):
+            guard ref == ElementRef(index: 0, stateVersion: version) else { throw CUAError.stale }
+            text = value
+        case .click, .press(.ref), .pressKey: break
+        default: throw CUAError.failure("Unexpected or unresolved mock action")
+        }
+    }
+
+    func textEquals(_ ref: ElementRef, pid: pid_t, text: String, selected: Bool) -> Bool {
+        checks.append(selected)
+        switch effect {
+        case .notification where checks.count <= 2:
+            // A change during the check must be retained until the next wait.
+            notify?()
+            return false
+        case .silent where checks.count == 1: return false
+        case .never: return false
+        default: return ref.index == 0 && text == self.text
+        }
+    }
+}
+
+@MainActor
+final class EngineTests: XCTestCase {
+    private let app = AppTarget.pid(42)
+    private let editor = UISelector(role: "AXTextArea", identifier: "body")
+    private let send = CUAAction.press(.selector(.init(role: "AXButton", titleContains: "send")))
+    private let sample = "Longer than the preview"
+
+    private func write(timeout: Int = 500) -> ActStep {
+        ActStep(.setValue(.selector(editor), sample), expect: .valueEquals(editor, sample), timeoutMs: timeout)
+    }
+
+    func testDeniedActionNeverDispatched() async throws {
+        let ax = MockAX(allowCount: 0)
+        let report = try await ax.engine().perform(send, in: app)
+        XCTAssertEqual(report.completed, 0)
+        XCTAssertEqual(report.failedIndex, 0)
+        XCTAssertNotNil(report.reason)
+        let approvals = await ax.approvals
+        XCTAssertEqual(approvals.first?.appBundleID, "test.editor")
+        XCTAssertTrue(approvals.first?.targetLabel?.contains("Send") == true)
+        let writes = await ax.writes
+        XCTAssertTrue(writes.isEmpty)
+    }
+
+    func testBatchStopsOnDeniedStepAndKeepsDiff() async {
+        let ax = MockAX(allowCount: 1)
+        let report = await ax.engine().act([write(), ActStep(send), write()], in: .name("Editor"))
+        XCTAssertEqual(report.completed, 1)
+        XCTAssertEqual(report.failedIndex, 1)
+        XCTAssertFalse(report.diff.changed.isEmpty)
+        let approvals = await ax.approvals
+        let writes = await ax.writes
+        XCTAssertEqual(approvals.count, 2)
+        XCTAssertEqual(writes.count, 1)
+    }
+
+    func testStaleRefDoesNotRedirectToNewElementAtSameIndex() async throws {
+        let ax = MockAX()
+        let engine = ax.engine()
+        let first = try await engine.state(of: .bundleID("test.editor"))
+        await ax.replaceElements()
+        let report = await engine.act([ActStep(.press(.ref(first.ref(1))))], in: app)
+        XCTAssertEqual(report.failedIndex, 0)
+        XCTAssertTrue(report.reason?.contains("selector") == true)
+        let writes = await ax.writes
+        XCTAssertTrue(writes.isEmpty)
+    }
+
+    func testImmediateCheckUsesFullTextAndSelectedText() async {
+        let ax = MockAX()
+        let select = ActStep(.pressKey("cmd+a"), expect: .selectedTextEquals(editor, sample))
+        let report = await ax.engine().act([write(), select], in: app)
+        XCTAssertEqual(report.completed, 2)
+        XCTAssertEqual(report.timings.count, 2)
+        let checks = await ax.checks
+        XCTAssertEqual(checks, [false, true])
+    }
+
+    func testObserverIsReadyBeforeDispatchAndWakesRecheck() async {
+        let ax = MockAX(.notification)
+        // Two changes before the 150 ms polling interval. A deadline-only
+        // recheck cannot satisfy the third check.
+        let report = await ax.engine().act([write(timeout: 100)], in: app)
+        let observing = await ax.observedAtDispatch
+        XCTAssertTrue(observing)
+        XCTAssertEqual(report.completed, 1)
+        let checks = await ax.checks
+        XCTAssertEqual(checks.count, 3)
+    }
+
+    func testMissedNotificationFallsBackToPolling() async {
+        let ax = MockAX(.silent)
+        let report = await ax.engine().act([write()], in: app)
+        XCTAssertEqual(report.completed, 1)
+        let checks = await ax.checks
+        XCTAssertEqual(checks.count, 2)
+    }
+
+    func testTimeoutDoesNotRedispatchOrContinue() async {
+        let ax = MockAX(.never)
+        let report = await ax.engine().act([write(timeout: 20), ActStep(send)], in: app)
+        XCTAssertEqual(report.completed, 0)
+        XCTAssertEqual(report.failedIndex, 0)
+        XCTAssertNotNil(report.reason)
+        let writes = await ax.writes
+        XCTAssertEqual(writes.count, 1)
+    }
+
+    func testAXPressFallbackRequiresSeparateApproval() async {
+        for allowed in [1, 2] {
+            let ax = MockAX(.unsupportedPress, allowCount: allowed)
+            let report = await ax.engine().act([ActStep(send)], in: app)
+            let approvals = await ax.approvals
+            XCTAssertEqual(approvals.count, 2)
+            XCTAssertEqual(approvals.last?.kind, "click")
+            let writes = await ax.writes
+            XCTAssertEqual(writes.count, allowed)
+            XCTAssertEqual(report.completed, allowed - 1)
+            if allowed == 2 {
+                guard case let .click(point, .left, 1) = writes.last else { return XCTFail("Expected fallback click") }
+                XCTAssertEqual(point, CGPoint(x: 70, y: 20))
+            }
+        }
+    }
+
+    func testSingleClickPrefersAX() async throws {
+        let ax = MockAX()
+        let report = try await ax.engine().perform(.click(CGPoint(x: 70, y: 20)), in: app)
+        XCTAssertEqual(report.completed, 1)
+        let writes = await ax.writes
+        guard case .press(.ref(let ref)) = writes.first else { return XCTFail("Expected AXPress") }
+        XCTAssertEqual(ref.index, 1)
+    }
+
+    func testTargetMovesDuringConfirmation() async throws {
+        let ax = MockAX()
+        let engine = CUAEngine(backend: ax) { _ in
+            await ax.moveButton()
+            return true
+        }
+        let report = try await engine.perform(.click(CGPoint(x: 70, y: 20), button: .right), in: app)
+        XCTAssertEqual(report.failedIndex, 0)
+        let writes = await ax.writes
+        XCTAssertTrue(writes.isEmpty)
+    }
+
+    func testTruncatedTreeCannotProveAbsenceOrUniqueness() async {
+        let ax = MockAX()
+        await ax.truncate()
+        let report = await ax.engine().act([ActStep(send)], in: app)
+        XCTAssertEqual(report.failedIndex, 0)
+        let step = ActStep(.pressKey("cmd+a"), expect: .gone(UISelector(identifier: "missing")), timeoutMs: 0)
+        let second = await ax.engine().act([step], in: app)
+        XCTAssertEqual(second.failedIndex, 0)
+        let writes = await ax.writes
+        XCTAssertEqual(writes.count, 1)
+    }
+
+    func testCancellationDuringPreflightPreventsDispatch() async {
+        let ax = MockAX()
+        let engine = CUAEngine(backend: ax) { _ in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return true
+        }
+        let task = Task { await engine.act([ActStep(send)], in: app) }
+        let report = await task.value
+        XCTAssertEqual(report.failedIndex, 0)
+        let writes = await ax.writes
+        XCTAssertTrue(writes.isEmpty)
+    }
+}

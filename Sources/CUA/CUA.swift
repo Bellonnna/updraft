@@ -1,2 +1,184 @@
-// CUA module — placeholder, see docs/DESIGN.md
-public enum CUAModule { public static let name = "CUA" }
+import Foundation
+import CoreGraphics
+
+public enum AppTarget: Codable, Sendable {
+    case bundleID(String), pid(pid_t), name(String)
+}
+
+public struct AppSummary: Codable, Sendable {
+    public let pid: pid_t
+    public let bundleID: String?
+    public let name: String
+    public init(pid: pid_t, bundleID: String?, name: String) {
+        self.pid = pid
+        self.bundleID = bundleID
+        self.name = name
+    }
+}
+
+public struct UISelector: Codable, Sendable {
+    public var role, titleContains, identifier, valueContains, descriptionContains: String?
+
+    public init(role: String? = nil, titleContains: String? = nil, identifier: String? = nil,
+                valueContains: String? = nil, descriptionContains: String? = nil) {
+        self.role = role
+        self.titleContains = titleContains
+        self.identifier = identifier
+        self.valueContains = valueContains
+        self.descriptionContains = descriptionContains
+    }
+
+    func matches(_ e: UIElementInfo) -> Bool {
+        func contains(_ source: String?, _ part: String?) -> Bool {
+            guard let part else { return true }
+            return source?.localizedCaseInsensitiveContains(part) == true
+        }
+        return (role == nil || role == e.role) && (identifier == nil || identifier == e.identifier)
+            && contains(e.title, titleContains) && contains(e.value, valueContains)
+            && contains(e.desc, descriptionContains)
+    }
+}
+
+public struct ElementRef: Hashable, Codable, Sendable {
+    public let index: Int
+    public let stateVersion: UInt64
+    public init(index: Int, stateVersion: UInt64) {
+        self.index = index
+        self.stateVersion = stateVersion
+    }
+}
+
+public enum ElementTarget: Codable, Sendable {
+    case ref(ElementRef), selector(UISelector)
+}
+
+public struct UIElementInfo: Codable, Sendable, Equatable {
+    public let index: Int
+    /// Nesting among included controls. Non-interactive containers are flattened.
+    public let depth: Int
+    public let role: String
+    public let subrole, title, value, desc, identifier: String?
+    public let frame: CGRect
+    public let enabled, focused: Bool
+    public let actions: [String]
+
+    public init(index: Int, role: String, subrole: String? = nil, title: String? = nil,
+                value: String? = nil, desc: String? = nil, identifier: String? = nil,
+                frame: CGRect = .zero, enabled: Bool = true, focused: Bool = false, actions: [String] = [],
+                depth: Int = 0) {
+        self.index = index
+        self.depth = depth
+        self.role = role
+        self.subrole = subrole
+        self.title = title
+        self.value = value
+        self.desc = desc
+        self.identifier = identifier
+        self.frame = frame
+        self.enabled = enabled
+        self.focused = focused
+        self.actions = actions
+    }
+
+    var label: String { [title, desc, identifier].compactMap { $0 }.joined(separator: " ") }
+}
+
+public struct AppState: Codable, Sendable {
+    public let pid: pid_t
+    public let bundleID: String?
+    public let name: String
+    public let windowTitle: String?
+    public let stateVersion: UInt64
+    public let elements: [UIElementInfo]
+    public let readMs: Double
+    public let truncated: Bool
+
+    public init(app: AppSummary, windowTitle: String?, stateVersion: UInt64,
+                elements: [UIElementInfo], readMs: Double = 0, truncated: Bool = false) {
+        pid = app.pid
+        bundleID = app.bundleID
+        name = app.name
+        self.windowTitle = windowTitle
+        self.stateVersion = stateVersion
+        self.elements = elements
+        self.readMs = readMs
+        self.truncated = truncated
+    }
+
+    public func ref(_ index: Int) -> ElementRef { .init(index: index, stateVersion: stateVersion) }
+}
+
+public enum MouseButton: String, Codable, Sendable { case left, right, middle }
+
+public enum CUAAction: Codable, Sendable {
+    case press(ElementTarget), setValue(ElementTarget, String), focus(ElementTarget)
+    case click(CGPoint, button: MouseButton = .left, count: Int = 1)
+    case typeText(String), pressKey(String), scroll(dx: Int32, dy: Int32)
+    case drag(from: CGPoint, to: CGPoint), axAction(ElementRef, name: String)
+}
+
+public enum Expectation: Codable, Sendable {
+    case exists(UISelector), gone(UISelector), valueEquals(UISelector, String)
+    case selectedTextEquals(UISelector, String), windowTitleContains(String), focused(UISelector), none
+}
+
+public struct ActStep: Codable, Sendable {
+    public let action: CUAAction
+    public let expect: Expectation
+    public let timeoutMs: Int
+    public init(_ action: CUAAction, expect: Expectation = .none, timeoutMs: Int = 1500) {
+        self.action = action
+        self.expect = expect
+        self.timeoutMs = timeoutMs
+    }
+}
+
+public struct StepTiming: Codable, Sendable {
+    public var dispatchMs: Double = 0
+    public var effectMs: Double = 0
+}
+
+public struct StateDiff: Codable, Sendable {
+    public var added: [String] = []
+    public var removed: [String] = []
+    public var changed: [String] = []
+}
+
+public struct ActReport: Codable, Sendable {
+    public internal(set) var completed = 0
+    public internal(set) var failedIndex: Int?
+    public internal(set) var reason: String?
+    public internal(set) var diff = StateDiff()
+    public internal(set) var timings: [StepTiming] = []
+}
+
+public enum CUAError: Error, CustomStringConvertible, Sendable {
+    case stale, unsupportedPress, failure(String)
+
+    public var description: String {
+        switch self {
+        case .stale: "元素编号已过期，请刷新 state 或使用 selector 重新定位"
+        case .unsupportedPress: "目标不支持 AXPress"
+        case .failure(let message): message
+        }
+    }
+}
+
+/// Versions must identify a particular mapping of indices to live elements.
+/// dispatch receives resolved references only and must reject invalidated targets.
+public protocol AXBackend: Sendable {
+    func listApps() -> [AppSummary]
+    func read(_ app: AppSummary, maxElements: Int) async throws -> AppState
+    func observe(pid: pid_t, ref: ElementRef?, notify: @escaping @Sendable () -> Void)
+        async -> @Sendable () async -> Void
+    func dispatch(_ action: CUAAction, pid: pid_t) async throws
+    func hitTest(_ point: CGPoint, pid: pid_t) async throws -> UIElementInfo?
+    func textEquals(_ ref: ElementRef, pid: pid_t, text: String, selected: Bool) async throws -> Bool
+}
+
+extension Duration {
+    var millisecondsDouble: Double {
+        let parts = components
+        return Double(parts.seconds) * 1e3 + Double(parts.attoseconds) / 1e15
+    }
+}

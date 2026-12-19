@@ -1,0 +1,280 @@
+import Foundation
+import UpdraftCore
+
+public actor CUAEngine {
+    private let backend: any AXBackend
+    private let preflight: @Sendable (ActionDescriptor) async -> Bool
+    private var acting = false
+    private var lastRead: (pid: pid_t, limit: Int)?
+
+    public init(backend: any AXBackend = LiveAXBackend(),
+                preflight: @escaping @Sendable (ActionDescriptor) async -> Bool) {
+        self.backend = backend
+        self.preflight = preflight
+    }
+
+    public nonisolated func listApps() -> [AppSummary] { backend.listApps() }
+
+    private func resolve(_ target: AppTarget) throws -> AppSummary {
+        let apps = listApps().filter { app in
+            switch target {
+            case .pid(let pid): app.pid == pid
+            case .name(let name): app.name.caseInsensitiveCompare(name) == .orderedSame
+            case .bundleID(let id): app.bundleID == id
+            }
+        }
+        guard apps.count == 1 else {
+            throw CUAError.failure(apps.isEmpty ? "找不到目标应用" : "应用不唯一，请指定 pid")
+        }
+        return apps[0]
+    }
+
+    public func state(of target: AppTarget, maxElements: Int = 300) async throws -> AppState {
+        guard maxElements > 0 else { throw CUAError.failure("maxElements 必须大于 0") }
+        let app = try resolve(target)
+        let result = try await backend.read(app, maxElements: maxElements)
+        lastRead = (app.pid, maxElements)
+        return result
+    }
+
+    public nonisolated func describe(_ s: AppState) -> String {
+        var lines = ["\(s.name) pid=\(s.pid) v=\(s.stateVersion) \(s.windowTitle ?? "")"]
+        for e in s.elements {
+            let fields = [e.title, e.desc, e.identifier, e.value].compactMap { $0 }
+                .filter { !$0.isEmpty }.map { String($0.prefix(100)).debugDescription }
+            let flags = (e.focused ? " *" : "") + (e.enabled ? "" : " disabled")
+            let indent = String(repeating: "  ", count: min(12, max(0, e.depth)))
+            lines.append("\(indent)[\(e.index)] \(e.role) \(fields.joined(separator: " "))\(flags)")
+        }
+        if s.truncated { lines.append("…") }
+        return lines.joined(separator: "\n")
+    }
+
+    public func perform(_ action: CUAAction, in target: AppTarget) async throws -> ActReport {
+        await act([ActStep(action)], in: target)
+    }
+
+    public func act(_ steps: [ActStep], in target: AppTarget) async -> ActReport {
+        var report = ActReport()
+        guard !steps.isEmpty else { return report }
+        guard !acting else {
+            report.failedIndex = 0
+            report.reason = "另一批操作尚未结束"
+            return report
+        }
+        acting = true
+        defer { acting = false }
+
+        var first: AppState?
+        var latest: AppState?
+        do {
+            let app = try resolve(target)
+            let limit = lastRead.flatMap { $0.pid == app.pid ? max(300, $0.limit) : nil } ?? 300
+            try Task.checkCancellation()
+            first = try await backend.read(app, maxElements: limit)
+            latest = first
+            for step in steps {
+                try Task.checkCancellation()
+                guard let before = latest, step.timeoutMs >= 0 else { throw CUAError.failure("无效的超时") }
+                let plan = try await prepare(step.action, state: before)
+                let (signals, sink) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+                let stop = await backend.observe(pid: app.pid, ref: plan.ref) { sink.yield(()) }
+                var timing = StepTiming()
+                do {
+                    let start = ContinuousClock.now
+                    do {
+                        try await send(plan, app: app)
+                    } catch {
+                        timing.dispatchMs = start.duration(to: .now).millisecondsDouble
+                        throw error
+                    }
+                    let sent = ContinuousClock.now
+                    timing.dispatchMs = start.duration(to: sent).millisecondsDouble
+                    defer { timing.effectMs = sent.duration(to: .now).millisecondsDouble }
+                    let deadline = sent.advanced(by: .milliseconds(step.timeoutMs))
+                    // A buffered signal covers changes arriving during dispatch or the first read.
+                    let poller = Task {
+                        while !Task.isCancelled {
+                            let next = min(deadline, ContinuousClock.now.advanced(by: .milliseconds(150)))
+                            do { try await Task.sleep(until: next, clock: .continuous) } catch { return }
+                            sink.yield(())
+                            if next == deadline { return }
+                        }
+                    }
+                    defer { poller.cancel() }
+                    var changes = signals.makeAsyncIterator()
+                    while true {
+                        try Task.checkCancellation()
+                        let after = try await backend.read(app, maxElements: limit)
+                        latest = after
+                        if try await satisfied(step.expect, in: after) { break }
+                        guard ContinuousClock.now < deadline else { throw CUAError.failure("等待后置条件超时") }
+                        _ = await changes.next()
+                    }
+                    report.completed += 1
+                } catch {
+                    report.failedIndex = report.completed
+                    report.reason = String(describing: error)
+                }
+                sink.finish()
+                await stop()
+                report.timings.append(timing)
+                if report.failedIndex != nil { break }
+            }
+        } catch {
+            report.failedIndex = report.completed
+            report.reason = String(describing: error)
+        }
+        if let first, let latest { report.diff = StateDiff.between(first, latest) }
+        return report
+    }
+
+    private func satisfied(_ expectation: Expectation, in s: AppState) async throws -> Bool {
+        switch expectation {
+        case .none: return true
+        case .windowTitleContains(let part): return s.windowTitle?.localizedCaseInsensitiveContains(part) == true
+        case .exists(let sel): return s.elements.contains(where: sel.matches)
+        case .gone(let sel): return !s.truncated && !s.elements.contains(where: sel.matches)
+        case .focused(let sel): return s.elements.contains { sel.matches($0) && $0.focused }
+        case .valueEquals(let sel, let text), .selectedTextEquals(let sel, let text):
+            let selected: Bool
+            if case .selectedTextEquals = expectation { selected = true } else { selected = false }
+            for e in s.elements where sel.matches(e) {
+                if try await backend.textEquals(s.ref(e.index), pid: s.pid, text: text, selected: selected) {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    private struct Plan {
+        let action: CUAAction
+        let descriptor: ActionDescriptor
+        let element: UIElementInfo?
+        let ref: ElementRef?
+        var destination: UIElementInfo?
+    }
+
+    private func prepare(_ action: CUAAction, state s: AppState) async throws -> Plan {
+        func resolveElement(_ target: ElementTarget) throws -> UIElementInfo {
+            let element: UIElementInfo
+            switch target {
+            case .ref(let ref):
+                guard ref.stateVersion == s.stateVersion,
+                      let match = s.elements.first(where: { $0.index == ref.index }) else { throw CUAError.stale }
+                element = match
+            case .selector(let sel):
+                guard !s.truncated else {
+                    throw CUAError.failure("状态树已截断，无法确认 selector 唯一性，请提高 maxElements 或使用 ref")
+                }
+                let matches = s.elements.filter(sel.matches)
+                guard matches.count == 1 else {
+                    throw CUAError.failure(matches.isEmpty ? "selector 未命中" : "selector 不唯一，请缩小范围")
+                }
+                element = matches[0]
+            }
+            guard element.enabled else { throw CUAError.failure("目标不可用") }
+            return element
+        }
+        func plan(_ kind: String, _ resolved: CUAAction, _ e: UIElementInfo? = nil,
+                  text: String? = nil, label: String? = nil) -> Plan {
+            Plan(action: resolved, descriptor: ActionDescriptor(kind: kind, appBundleID: s.bundleID,
+                 targetLabel: label ?? e?.label, text: text), element: e, ref: e.map { s.ref($0.index) })
+        }
+        switch action {
+        case .press(let t):
+            let e = try resolveElement(t)
+            return plan("press", .press(.ref(s.ref(e.index))), e)
+        case .setValue(let t, let value):
+            let e = try resolveElement(t)
+            return plan("set_value", .setValue(.ref(s.ref(e.index)), value), e, text: value)
+        case .focus(let t):
+            let e = try resolveElement(t)
+            return plan("focus", .focus(.ref(s.ref(e.index))), e)
+        case .axAction(let ref, let name):
+            let e = try resolveElement(.ref(ref))
+            return plan("ax_action", action, e, text: name, label: "\(e.label) \(name)")
+        case .click(let point, let button, let count):
+            let hit = try await backend.hitTest(point, pid: s.pid)
+            if let hit, button == .left, count == 1, hit.actions.contains("AXPress"),
+               s.elements.contains(hit) {
+                return try await prepare(.press(.ref(s.ref(hit.index))), state: s)
+            }
+            return plan("click", action, hit)
+        case .pressKey(let combo):
+            let canonical = try InputEvents.canonicalCombo(combo)
+            return plan("press_key", .pressKey(canonical), s.elements.first(where: \.focused), text: canonical)
+        case .typeText(let value): return plan("type", action, s.elements.first(where: \.focused), text: value)
+        case .scroll: return plan("scroll", action)
+        case .drag(let from, let to):
+            let start = try await backend.hitTest(from, pid: s.pid)
+            let end = try await backend.hitTest(to, pid: s.pid)
+            var drag = plan("drag", action, start, label: "\(start?.label ?? "") \(end?.label ?? "")")
+            drag.destination = end
+            return drag
+        }
+    }
+
+    private func send(_ plan: Plan, app: AppSummary) async throws {
+        func authorizedDispatch(_ action: CUAAction, _ descriptor: ActionDescriptor) async throws {
+            try Task.checkCancellation()
+            guard await preflight(descriptor) else { throw CUAError.failure("preflight 拒绝派发 \(descriptor.kind)") }
+            try Task.checkCancellation()
+            // A confirmation can outlive the UI it referred to, even within one window.
+            switch action {
+            case .click(let point, _, _):
+                guard try await backend.hitTest(point, pid: app.pid) == plan.element else { throw CUAError.stale }
+            case .drag(let from, let to):
+                guard try await backend.hitTest(from, pid: app.pid) == plan.element,
+                      try await backend.hitTest(to, pid: app.pid) == plan.destination else { throw CUAError.stale }
+            default: break
+            }
+            try Task.checkCancellation()
+            try await backend.dispatch(action, pid: app.pid)
+        }
+        do {
+            try await authorizedDispatch(plan.action, plan.descriptor)
+        } catch CUAError.unsupportedPress {
+            // Never retry an ambiguous timeout. Only a definitive unsupported action is safe to replace.
+            guard case .press = plan.action, let e = plan.element, !e.frame.isEmpty else {
+                throw CUAError.unsupportedPress
+            }
+            let point = CGPoint(x: e.frame.midX, y: e.frame.midY)
+            var descriptor = plan.descriptor
+            descriptor.kind = "click"
+            try await authorizedDispatch(.click(point), descriptor)
+        }
+    }
+}
+
+extension StateDiff {
+    static func between(_ before: AppState, _ after: AppState) -> StateDiff {
+        func keyed(_ s: AppState) -> [String: UIElementInfo] {
+            var counts = [String: Int]()
+            var entries = [String: UIElementInfo]()
+            for e in s.elements {
+                let base = "\(e.role) \(e.identifier ?? e.title ?? e.desc ?? "")"
+                counts[base, default: 0] += 1
+                entries["\(base)#\(counts[base]!)"] = e
+            }
+            return entries
+        }
+        let old = keyed(before), new = keyed(after)
+        var diff = StateDiff()
+        diff.added = Array(new.keys.filter { old[$0] == nil }.sorted().prefix(12))
+        diff.removed = Array(old.keys.filter { new[$0] == nil }.sorted().prefix(12))
+        if before.windowTitle != after.windowTitle { diff.changed.append("windowTitle") }
+        for key in new.keys.sorted() where diff.changed.count < 12 {
+            guard let a = old[key], let b = new[key] else { continue }
+            var fields = [String]()
+            if a.value != b.value { fields.append("value") }
+            if a.focused != b.focused { fields.append("focused") }
+            if a.enabled != b.enabled { fields.append("enabled") }
+            if a.title != b.title { fields.append("title") }
+            if a.frame != b.frame { fields.append("frame") }
+            if !fields.isEmpty { diff.changed.append("\(key) \(fields.joined(separator: ","))") }
+        }
+        return diff
+    }
+}

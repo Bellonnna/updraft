@@ -17,6 +17,8 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
         public var sandbox: String            // read-only | workspace-write | danger-full-access
         public var approvalPolicy: String     // untrusted | on-request | never
         public var developerInstructions: String
+        /// Extra config overrides sent with thread/start (e.g. ["model_reasoning_effort": "low"]).
+        public var extraConfig: [String: JSONValue] = [:]
         public init(codexPath: String? = nil,
                     cwd: URL = FileManager.default.homeDirectoryForCurrentUser,
                     model: String? = nil,
@@ -144,6 +146,7 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
                         "developerInstructions": .string(self.config.developerInstructions),
                     ]
                     if let m = self.config.model { params["model"] = .string(m) }
+                    if !self.config.extraConfig.isEmpty { params["config"] = .object(self.config.extraConfig) }
                     let r = try await c.request("thread/start", .object(params))
                     guard let threadID = r["thread"]?["id"]?.string else { throw ExecutorError("thread/start 没有返回 thread.id") }
                     self.lock.withLock {
