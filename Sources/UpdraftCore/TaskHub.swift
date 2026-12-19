@@ -92,12 +92,11 @@ public actor TaskHub {
                     update(id) { $0.state = .waitingConfirmation(prompt: prompt) }
                     events.yield(.needsConfirmation(id, prompt: prompt))
                     let ok = await withCheckedContinuation { cont in confirmations[id] = cont }
+                    try await executor.resolveConfirmation(id, approved: ok)
                     if !ok {
-                        await executor.cancel(id)
                         update(id) { $0.state = .cancelled }
                         return
                     }
-                    try await executor.steer(id, "用户已确认，继续执行。")
                     update(id) { $0.state = .running }
                 case .artifact(let name, let path):
                     events.yield(.progress(id, "产物：\(name) → \(path)"))

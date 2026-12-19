@@ -10,6 +10,15 @@ public protocol Executor: Sendable {
     func start(_ taskID: TaskID, _ spec: TaskSpec) -> AsyncThrowingStream<ExecEvent, Error>
     func steer(_ taskID: TaskID, _ message: String) async throws
     func cancel(_ taskID: TaskID) async
+    /// Answer the most recent `.needsConfirmation` for this task.
+    func resolveConfirmation(_ taskID: TaskID, approved: Bool) async throws
+}
+
+public extension Executor {
+    /// Default: treat approval as a steering message; rejection cancels the task.
+    func resolveConfirmation(_ taskID: TaskID, approved: Bool) async throws {
+        if approved { try await steer(taskID, "用户已确认，继续执行。") } else { await cancel(taskID) }
+    }
 }
 
 // MARK: - Realtime interaction layer

@@ -1,0 +1,130 @@
+import XCTest
+@testable import Executors
+import UpdraftCore
+
+/// In-memory fake of `codex app-server`.
+final class FakeAppServer: LineTransport, @unchecked Sendable {
+    let incoming: AsyncStream<String>
+    private let cont: AsyncStream<String>.Continuation
+    private let lock = NSLock()
+    private(set) var received: [JSONValue] = []
+    /// When true, the first turn asks for command approval before finishing.
+    var askApproval = false
+    var turnSucceeds = true
+
+    init() { (incoming, cont) = AsyncStream.makeStream(of: String.self) }
+
+    func emit(_ v: JSONValue) { cont.yield(v.encodedLine()) }
+    func close() { cont.finish() }
+
+    func send(_ line: String) throws {
+        guard let msg = JSONValue.parse(line) else { return }
+        lock.withLock { received.append(msg) }
+        let id = msg["id"] ?? .null
+        switch msg["method"]?.string {
+        case "initialize":
+            emit(["id": id, "result": ["userAgent": "fake"]])
+        case "thread/start":
+            emit(["id": id, "result": ["thread": ["id": "th_1"]]])
+        case "turn/start":
+            emit(["id": id, "result": ["turn": ["id": "tu_1", "status": "inProgress"]]])
+            emit(["method": "turn/started", "params": ["threadId": "th_1", "turn": ["id": "tu_1"]]])
+            emit(["method": "item/started", "params": ["threadId": "th_1", "turnId": "tu_1",
+                                                       "item": ["type": "commandExecution", "id": "i1", "command": "ls"]]])
+            if askApproval {
+                emit(["id": 900, "method": "item/commandExecution/requestApproval",
+                      "params": ["threadId": "th_1", "turnId": "tu_1", "itemId": "i2", "command": "rm -rf build", "reason": "清理"]])
+            } else {
+                finishTurn()
+            }
+        case "turn/interrupt":
+            emit(["id": id, "result": [:]])
+            emit(["method": "turn/completed", "params": ["threadId": "th_1", "turn": ["id": "tu_1", "status": "interrupted"]]])
+        case "turn/steer":
+            emit(["id": id, "result": ["turnId": "tu_1"]])
+        case nil:
+            // response to our approval request
+            if msg["id"] == .number(900) {
+                if msg["result"]?["decision"]?.string == "accept" { finishTurn() }
+            }
+        default:
+            emit(["id": id, "error": ["code": -32601, "message": "nope"]])
+        }
+    }
+
+    private func finishTurn() {
+        emit(["method": "item/completed", "params": ["threadId": "th_1", "turnId": "tu_1", "completedAtMs": 1,
+                                                     "item": ["type": "agentMessage", "id": "m1", "text": "已整理好下载文件夹。"]]])
+        emit(["method": "turn/completed", "params": ["threadId": "th_1",
+              "turn": turnSucceeds ? ["id": "tu_1", "status": "completed"]
+                                   : ["id": "tu_1", "status": "failed", "error": ["message": "boom"]]]])
+    }
+}
+
+final class CodexExecutorTests: XCTestCase {
+    func collect(_ s: AsyncThrowingStream<ExecEvent, Error>) async -> ([ExecEvent], Error?) {
+        var out: [ExecEvent] = []
+        do { for try await e in s { out.append(e) } ; return (out, nil) } catch { return (out, error) }
+    }
+
+    func testHappyPath() async {
+        let fake = FakeAppServer()
+        let ex = CodexAppServerExecutor(transportFactory: { fake })
+        let (events, err) = await collect(ex.start(TaskID("t"), TaskSpec(goal: "整理下载文件夹", context: "用户刚才在看 Finder")))
+        XCTAssertNil(err)
+        XCTAssertEqual(events, [.started(sessionRef: "th_1"), .progress("执行命令：ls"),
+                                .progress("已整理好下载文件夹。"), .done(summary: "已整理好下载文件夹。")])
+        let turnStart = fake.received.first { $0["method"]?.string == "turn/start" }
+        let text = turnStart?["params"]?["input"]?.array?.first?["text"]?.string ?? ""
+        XCTAssertTrue(text.contains("整理下载文件夹") && text.contains("用户刚才在看 Finder"))
+        let initNotified = fake.received.contains { $0["method"]?.string == "initialized" }
+        XCTAssertTrue(initNotified)
+    }
+
+    func testFailureSurfacesError() async {
+        let fake = FakeAppServer(); fake.turnSucceeds = false
+        let ex = CodexAppServerExecutor(transportFactory: { fake })
+        let (_, err) = await collect(ex.start(TaskID("t"), TaskSpec(goal: "x")))
+        XCTAssertEqual((err as? ExecutorError)?.description, "boom")
+    }
+
+    func testApprovalThroughTaskHub() async throws {
+        let fake = FakeAppServer(); fake.askApproval = true
+        let hub = TaskHub()
+        await hub.register(CodexAppServerExecutor(transportFactory: { fake }))
+        let id = try await hub.delegate(TaskSpec(goal: "清理构建目录"))
+        var waiting = false
+        for _ in 0..<200 {
+            if case .waitingConfirmation(let p) = await hub.snapshot(id)?.state { waiting = p.contains("rm -rf build"); break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(waiting)
+        try await hub.confirm(id, approved: true)
+        var done = false
+        for _ in 0..<200 {
+            if case .succeeded = await hub.snapshot(id)?.state { done = true; break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(done)
+        let answered = fake.received.contains { $0["id"] == .number(900) && $0["result"]?["decision"]?.string == "accept" }
+        XCTAssertTrue(answered)
+    }
+
+    func testRejectDeclinesAndInterrupts() async throws {
+        let fake = FakeAppServer(); fake.askApproval = true
+        let hub = TaskHub()
+        await hub.register(CodexAppServerExecutor(transportFactory: { fake }))
+        let id = try await hub.delegate(TaskSpec(goal: "清理"))
+        for _ in 0..<200 {
+            if case .waitingConfirmation = await hub.snapshot(id)?.state { break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try await hub.confirm(id, approved: false)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let state = await hub.snapshot(id)?.state
+        XCTAssertEqual(state, .cancelled)
+        let declined = fake.received.contains { $0["id"] == .number(900) && $0["result"]?["decision"]?.string == "decline" }
+        let interrupted = fake.received.contains { $0["method"]?.string == "turn/interrupt" }
+        XCTAssertTrue(declined); XCTAssertTrue(interrupted)
+    }
+}
