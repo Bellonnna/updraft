@@ -126,18 +126,31 @@ final class SpeakerAndMic: AudioIO, @unchecked Sendable {
 
 // MARK: - CUA quick path
 
-/// Single-shot GUI actions the realtime model may run directly. Every write goes through
-/// SafetyGate + the input lease; anything needing confirmation is refused here and should be delegated.
+/// Holds the lease for the duration of one quick action batch.
+final class LeaseBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lease: Lease?
+    func set(_ l: Lease?) { lock.withLock { lease = l } }
+    func get() -> Lease? { lock.withLock { lease } }
+}
+
+/// Single-shot GUI actions the realtime model may run directly. Every write goes through SafetyGate and
+/// requires the quick-path lease to still be valid (user input revokes it); confirm-level actions are refused.
+/// Reads of denylisted apps are refused too, so their AX text never reaches the model.
 final class CUAQuickActions: QuickActions, @unchecked Sendable {
     private let engine: CUAEngine
+    private let leases: InputLeaseManager
+    private let gate: SafetyGate
+    private let box = LeaseBox()
     let tools: [ToolSpec]
 
     init(leases: InputLeaseManager, gate: SafetyGate = SafetyGate()) {
+        self.leases = leases
+        self.gate = gate
+        let box = self.box
         engine = CUAEngine(preflight: { d in
-            guard case .allow = gate.check(d) else { return false }
-            guard let lease = await leases.acquire(.quickPath) else { return false }
-            await leases.release(lease)
-            return true
+            guard case .allow = gate.check(d), let lease = box.get() else { return false }
+            return await leases.isValid(lease)
         })
         func schema(_ name: String) -> String {
             let t = CUAToolSchema.tools.first { ($0["name"] as? String) == name }?["inputSchema"] ?? [:]
@@ -151,6 +164,18 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
         ]
     }
 
+    func deniedReason(_ target: AppTarget) -> String? {
+        let apps = engine.listApps()
+        let match: AppSummary?
+        switch target {
+        case .bundleID(let b): match = apps.first { $0.bundleID == b } ?? AppSummary(pid: 0, bundleID: b, name: b)
+        case .pid(let p): match = apps.first { $0.pid == p }
+        case .name(let n): match = apps.first { $0.name.caseInsensitiveCompare(n) == .orderedSame }
+        }
+        if let b = match?.bundleID, gate.deniedApps.contains(b) { return "\(b) 在敏感应用名单中，不读取也不操作" }
+        return nil
+    }
+
     func perform(name: String, argumentsJSON: String) async -> String {
         let a = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8))) as? [String: Any] ?? [:]
         func out(_ text: String, _ error: Bool = false) -> String {
@@ -158,14 +183,22 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
         }
         guard AXIsProcessTrusted() else { return out("没有辅助功能权限，无法操作界面", true) }
         guard let app = a["app"] as? String else { return out("缺少 app", true) }
+        let target = CUAToolSchema.app(app)
+        if let why = deniedReason(target) { return out(why, true) }
         do {
             switch name {
             case "quick_state":
-                let s = try await engine.state(of: CUAToolSchema.app(app), maxElements: (a["max_elements"] as? NSNumber)?.intValue ?? 200)
+                let s = try await engine.state(of: target, maxElements: (a["max_elements"] as? NSNumber)?.intValue ?? 200)
+                if let b = s.bundleID, gate.deniedApps.contains(b) { return out("\(b) 在敏感应用名单中", true) }
                 return out("version=\(s.stateVersion)\n" + engine.describe(s))
             case "quick_act":
                 let steps = try CUAToolSchema.steps(a["steps"])
-                let r = await engine.act(Array(steps.prefix(5)), in: CUAToolSchema.app(app))
+                guard let lease = await leases.acquire(.quickPath) else {
+                    return out("用户正在使用鼠标键盘（或输入被占用），已让出控制权，稍后再试", true)
+                }
+                box.set(lease)
+                defer { box.set(nil); Task { await leases.release(lease) } }
+                let r = await engine.act(Array(steps.prefix(5)), in: target)
                 return out(CUAToolSchema.reportText(r, total: min(5, steps.count)), r.failedIndex != nil)
             default:
                 return out("未知工具 \(name)", true)
@@ -173,5 +206,23 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
         } catch {
             return out("\(error)", true)
         }
+    }
+}
+
+// MARK: - Trusted approval
+
+/// The only path that can approve a consequential step: a real click on a local system dialog.
+@MainActor
+final class AlertConfirmationUI: ConfirmationUI {
+    func requestApproval(taskID: TaskID, prompt: String) async -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Updraft 需要你的确认"
+        alert.informativeText = "后台任务 \(taskID)：\(prompt)"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "允许")
+        alert.addButton(withTitle: "拒绝")
+        alert.window.level = .floating
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal() == .alertFirstButtonReturn
     }
 }

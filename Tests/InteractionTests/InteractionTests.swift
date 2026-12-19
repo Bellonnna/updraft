@@ -107,3 +107,65 @@ final class InteractionTests: XCTestCase {
         XCTAssertTrue(r3.contains("无法派发"), "no executors registered")
     }
 }
+
+final class ApprovingUI: ConfirmationUI, @unchecked Sendable {
+    let answer: Bool
+    private(set) var asked: [String] = []
+    init(_ answer: Bool) { self.answer = answer }
+    func requestApproval(taskID: TaskID, prompt: String) async -> Bool { asked.append(prompt); return answer }
+}
+
+final class ConfirmExecutor: Executor, @unchecked Sendable {
+    let id = "c"; let capabilities: ExecutorCaps = [.shell]
+    private(set) var resolved: [Bool] = []
+    func isAvailable() async -> Bool { true }
+    func start(_ taskID: TaskID, _ spec: TaskSpec) -> AsyncThrowingStream<ExecEvent, Error> {
+        AsyncThrowingStream { c in
+            Task {
+                c.yield(.needsConfirmation(prompt: "发送消息给 Dana"))
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                c.yield(.done(summary: "ok")); c.finish()
+            }
+        }
+    }
+    func steer(_ taskID: TaskID, _ message: String) async throws {}
+    func cancel(_ taskID: TaskID) async {}
+    func resolveConfirmation(_ taskID: TaskID, approved: Bool) async throws { resolved.append(approved) }
+}
+
+final class SecurityTests: XCTestCase {
+    func testModelCannotApprove() async throws {
+        let hub = TaskHub(); let ex = ConfirmExecutor(); await hub.register(ex)
+        let ic = InteractionController(provider: FakeProvider(), hub: hub)
+        let id = try await hub.delegate(TaskSpec(goal: "send"))
+        let waiting = await eventually { if case .waitingConfirmation = await hub.snapshot(id)?.state { return true }; return false }
+        XCTAssertTrue(waiting)
+        let r = await ic.handleTool(name: "confirm_task", argumentsJSON: #"{"task_id":"\#(id.raw)","approved":true}"#)
+        XCTAssertTrue(r.contains("批准只能由用户"))
+        XCTAssertTrue(ex.resolved.isEmpty, "model approval must not reach the executor")
+        let state = await hub.snapshot(id)?.state
+        if case .waitingConfirmation = state {} else { XCTFail("still waiting for a human") }
+        // rejecting is allowed
+        _ = await ic.handleTool(name: "confirm_task", argumentsJSON: #"{"task_id":"\#(id.raw)","approved":false}"#)
+        let rejected = await eventually { ex.resolved == [false] }
+        XCTAssertTrue(rejected)
+    }
+
+    func testTrustedUIApproves() async throws {
+        let hub = TaskHub(); let ex = ConfirmExecutor(); await hub.register(ex)
+        let ui = ApprovingUI(true)
+        let ic = InteractionController(provider: FakeProvider(), hub: hub, confirmUI: ui)
+        await ic.start()
+        _ = try await hub.delegate(TaskSpec(goal: "send"))
+        let ok = await eventually { ex.resolved == [true] }
+        XCTAssertTrue(ok)
+        XCTAssertEqual(ui.asked, ["发送消息给 Dana"])
+    }
+
+    func testToolCallIgnoredInStandby() async {
+        let p = FakeProvider()
+        let ic = InteractionController(provider: p, hub: TaskHub())
+        await ic.onProvider(.toolCall(callID: "late", name: "delegate_task", argumentsJSON: #"{"goal":"x"}"#))
+        XCTAssertTrue(p.log.contains { $0.hasPrefix("result:late:") && $0.contains("已待机") })
+    }
+}

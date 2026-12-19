@@ -94,16 +94,30 @@ public final class JSONRPCLineClient: @unchecked Sendable {
 
     deinit { readTask?.cancel() }
 
-    public func request(_ method: String, _ params: JSONValue = .object([:])) async throws -> JSONValue {
+    /// Times out (and frees the slot) so a wedged server can never block callers such as an emergency stop.
+    public func request(_ method: String, _ params: JSONValue = .object([:]), timeout: TimeInterval = 30) async throws -> JSONValue {
         let id: Int = lock.withLock { defer { nextID += 1 }; return nextID }
         let msg: JSONValue = ["id": .number(Double(id)), "method": .string(method), "params": params]
-        return try await withCheckedThrowingContinuation { cont in
-            lock.withLock { pending[id] = cont }
-            do { try transport.send(msg.encodedLine()) }
-            catch {
-                let c = lock.withLock { pending.removeValue(forKey: id) }
-                c?.resume(throwing: error)
+        let timer = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            let c = self.lock.withLock { self.pending.removeValue(forKey: id) }
+            c?.resume(throwing: JSONRPCError(code: -32001, message: "\(method) timed out after \(Int(timeout))s"))
+        }
+        defer { timer.cancel() }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.withLock { pending[id] = cont }
+                do { try transport.send(msg.encodedLine()) }
+                catch {
+                    let c = lock.withLock { pending.removeValue(forKey: id) }
+                    c?.resume(throwing: error)
+                }
             }
+        } onCancel: { [weak self] in
+            guard let self else { return }
+            let c = self.lock.withLock { self.pending.removeValue(forKey: id) }
+            c?.resume(throwing: CancellationError())
         }
     }
 

@@ -56,7 +56,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ic = InteractionController(provider: provider, hub: hub, overlay: adapter, hud: adapter,
                                        quick: CUAQuickActions(leases: leases),
                                        context: RecorderContext(recorder: recorder),
-                                       audio: SpeakerAndMic(recorder: recorder))
+                                       audio: SpeakerAndMic(recorder: recorder),
+                                       confirmUI: AlertConfirmationUI())
         await ic.start()
         controller = ic
     }

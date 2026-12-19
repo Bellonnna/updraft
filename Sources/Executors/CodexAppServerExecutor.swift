@@ -52,7 +52,8 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
         var threadID: String
         var turnID: String?
         var lastMessage: String?
-        var pending: (id: JSONValue, method: String)?
+        /// FIFO: answered in the order Codex asked, matching TaskHub's one-at-a-time confirmations.
+        var pending: [(id: JSONValue, method: String)] = []
         var cancelled = false
         var cont: AsyncThrowingStream<ExecEvent, Error>.Continuation
     }
@@ -136,9 +137,12 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
 
     public func start(_ taskID: TaskID, _ spec: TaskSpec) -> AsyncThrowingStream<ExecEvent, Error> {
         AsyncThrowingStream { cont in
+            // Register before any await so an early cancel (emergency stop) is never lost.
+            self.lock.withLock { self.tasks[taskID] = TaskState(threadID: "", cont: cont) }
             let work = Task {
                 do {
                     let c = try await self.connected()
+                    if self.isCancelled(taskID) { return }
                     var params: [String: JSONValue] = [
                         "cwd": .string(self.config.cwd.path),
                         "approvalPolicy": .string(self.config.approvalPolicy),
@@ -149,10 +153,13 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
                     if !self.config.extraConfig.isEmpty { params["config"] = .object(self.config.extraConfig) }
                     let r = try await c.request("thread/start", .object(params))
                     guard let threadID = r["thread"]?["id"]?.string else { throw ExecutorError("thread/start 没有返回 thread.id") }
-                    self.lock.withLock {
-                        self.tasks[taskID] = TaskState(threadID: threadID, cont: cont)
+                    let alive = self.lock.withLock { () -> Bool in
+                        guard self.tasks[taskID] != nil, self.tasks[taskID]?.cancelled == false else { return false }
+                        self.tasks[taskID]?.threadID = threadID
                         self.byThread[threadID] = taskID
+                        return true
                     }
+                    if !alive { return }
                     cont.yield(.started(sessionRef: threadID))
                     let t = try await c.request("turn/start", [
                         "threadId": .string(threadID),
@@ -160,8 +167,15 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
                     ])
                     if let turnID = t["turn"]?["id"]?.string {
                         self.lock.withLock { self.tasks[taskID]?.turnID = turnID }
+                        // Cancelled while turn/start was in flight: stop the turn we just created.
+                        if self.isCancelled(taskID) {
+                            _ = try? await c.request("turn/interrupt", ["threadId": .string(threadID), "turnId": .string(turnID)])
+                        }
                     }
                 } catch {
+                    self.lock.withLock { () -> Void in
+                        if let st = self.tasks.removeValue(forKey: taskID), !st.threadID.isEmpty { self.byThread[st.threadID] = nil }
+                    }
                     cont.finish(throwing: error)
                 }
             }
@@ -182,12 +196,18 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
         }
     }
 
+    func isCancelled(_ taskID: TaskID) -> Bool { lock.withLock { tasks[taskID]?.cancelled ?? true } }
+
     public func cancel(_ taskID: TaskID) async {
-        guard let st = lock.withLock({ () -> TaskState? in tasks[taskID]?.cancelled = true; return tasks[taskID] }) else { return }
-        if let p = st.pending, let c = lock.withLock({ client }) {
-            try? c.respond(to: p.id, result: Self.answer(method: p.method, approved: false))
+        guard let st = lock.withLock({ () -> TaskState? in
+            tasks[taskID]?.cancelled = true
+            let st = tasks[taskID]; tasks[taskID]?.pending = []
+            return st
+        }) else { return }
+        if let c = lock.withLock({ client }) {
+            for p in st.pending { try? c.respond(to: p.id, result: Self.answer(method: p.method, approved: false)) }
         }
-        if let turnID = st.turnID, let c = lock.withLock({ client }) {
+        if let turnID = st.turnID, !st.threadID.isEmpty, let c = lock.withLock({ client }) {
             _ = try? await c.request("turn/interrupt", ["threadId": .string(st.threadID), "turnId": .string(turnID)])
         }
         finish(taskID, nil)
@@ -195,8 +215,8 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
 
     public func resolveConfirmation(_ taskID: TaskID, approved: Bool) async throws {
         guard let (p, c) = lock.withLock({ () -> ((id: JSONValue, method: String), JSONRPCLineClient)? in
-            guard let p = tasks[taskID]?.pending, let c = client else { return nil }
-            tasks[taskID]?.pending = nil
+            guard let c = client, let p = tasks[taskID]?.pending.first else { return nil }
+            tasks[taskID]?.pending.removeFirst()
             return (p, c)
         }) else { throw ExecutorError("任务 \(taskID) 没有待确认的请求") }
         try c.respond(to: p.id, result: Self.answer(method: p.method, approved: approved))
@@ -222,7 +242,7 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
                 return
             }
             let cont = lock.withLock { () -> AsyncThrowingStream<ExecEvent, Error>.Continuation? in
-                tasks[taskID]?.pending = (id, method)
+                tasks[taskID]?.pending.append((id, method))
                 return tasks[taskID]?.cont
             }
             cont?.yield(.needsConfirmation(prompt: prompt))
@@ -268,7 +288,7 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
     private func finish(_ taskID: TaskID, _ error: Error?) {
         guard let st = lock.withLock({ () -> TaskState? in
             guard let st = tasks.removeValue(forKey: taskID) else { return nil }
-            byThread[st.threadID] = nil
+            if !st.threadID.isEmpty { byThread[st.threadID] = nil }
             return st
         }) else { return }
         if let error { st.cont.finish(throwing: error) } else { st.cont.finish() }

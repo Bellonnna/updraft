@@ -128,3 +128,40 @@ final class CodexExecutorTests: XCTestCase {
         XCTAssertTrue(declined); XCTAssertTrue(interrupted)
     }
 }
+
+/// Server that never answers thread/start until released.
+final class SlowStartServer: LineTransport, @unchecked Sendable {
+    let incoming: AsyncStream<String>
+    private let cont: AsyncStream<String>.Continuation
+    private(set) var received: [JSONValue] = []
+    var heldThreadStartID: JSONValue?
+    init() { (incoming, cont) = AsyncStream.makeStream(of: String.self) }
+    func emit(_ v: JSONValue) { cont.yield(v.encodedLine()) }
+    func close() { cont.finish() }
+    func send(_ line: String) throws {
+        guard let msg = JSONValue.parse(line) else { return }
+        received.append(msg)
+        switch msg["method"]?.string {
+        case "initialize": emit(["id": msg["id"] ?? .null, "result": [:]])
+        case "thread/start": heldThreadStartID = msg["id"]
+        default: if let id = msg["id"] { emit(["id": id, "result": ["turn": ["id": "tu"]]]) }
+        }
+    }
+    func release() { if let id = heldThreadStartID { emit(["id": id, "result": ["thread": ["id": "th"]]]) } }
+}
+
+final class CodexEarlyCancelTests: XCTestCase {
+    func testCancelDuringThreadStartNeverStartsTurn() async throws {
+        let server = SlowStartServer()
+        let ex = CodexAppServerExecutor(transportFactory: { server })
+        let stream = ex.start(TaskID("t"), TaskSpec(goal: "x"))
+        let consumer = Task { var n = 0; do { for try await _ in stream { n += 1 } } catch {}; return n }
+        for _ in 0..<100 where server.heldThreadStartID == nil { try await Task.sleep(nanoseconds: 5_000_000) }
+        XCTAssertNotNil(server.heldThreadStartID)
+        await ex.cancel(TaskID("t"))         // emergency stop while thread/start is in flight
+        server.release()
+        _ = await consumer.value
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(server.received.contains { $0["method"]?.string == "turn/start" }, "no turn after cancel")
+    }
+}

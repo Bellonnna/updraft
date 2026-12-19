@@ -109,11 +109,14 @@ final class MCPServer: @unchecked Sendable {
                 return (apps.joined(separator: "\n"), false)
             case "get_app_state":
                 guard let app = a["app"] as? String else { return ("缺少 app", true) }
+                if let why = deniedReason(CUAToolSchema.app(app)) { return (why, true) }
                 let max = (a["max_elements"] as? NSNumber)?.intValue ?? 300
                 let s = try await engine.state(of: CUAToolSchema.app(app), maxElements: max)
+                if let b = s.bundleID, gate.deniedApps.contains(b) { return ("\(b) 在敏感应用名单中", true) }
                 return ("version=\(s.stateVersion) readMs=\(Int(s.readMs))\n" + engine.describe(s), false)
             case "act":
                 guard let app = a["app"] as? String else { return ("缺少 app", true) }
+                if let why = deniedReason(CUAToolSchema.app(app)) { return (why, true) }
                 let steps = try CUAToolSchema.steps(a["steps"])
                 let r = await engine.act(steps, in: CUAToolSchema.app(app))
                 return (CUAToolSchema.reportText(r, total: steps.count), r.failedIndex != nil)
@@ -126,6 +129,28 @@ final class MCPServer: @unchecked Sendable {
     }
 
     // MARK: Safety
+
+    func deniedReason(_ target: AppTarget) -> String? {
+        let apps = engine.listApps()
+        let bundle: String?
+        switch target {
+        case .bundleID(let b): bundle = b
+        case .pid(let p): bundle = apps.first { $0.pid == p }?.bundleID
+        case .name(let n): bundle = apps.first { $0.name.caseInsensitiveCompare(n) == .orderedSame }?.bundleID
+        }
+        if let b = bundle, gate.deniedApps.contains(b) { return "\(b) 在敏感应用名单中，不读取也不操作" }
+        return nil
+    }
+
+    /// After a human approves via a click, wait until they stop touching the mouse/keyboard before acting.
+    func waitForUserIdle(idle: Double = 0.8, timeout: Double = 3) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if Self.secondsSinceUserInput() >= idle { return true }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return false
+    }
 
     static func secondsSinceUserInput() -> Double {
         let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel, .leftMouseDragged]
@@ -152,7 +177,10 @@ final class MCPServer: @unchecked Sendable {
                 "message": "Updraft 将执行：\(d.kind) \(d.targetLabel ?? "")\(d.text.map { "「\($0)」" } ?? "")。\(reason)。是否允许？",
                 "requestedSchema": ["type": "object", "properties": [String: Any]()],
             ])
-            return ((r["result"] as? [String: Any])?["action"] as? String) == "accept"
+            guard ((r["result"] as? [String: Any])?["action"] as? String) == "accept" else { return false }
+            // The approval click is itself user input; proceed only once the user has let go.
+            guard await waitForUserIdle() else { log("approved but user kept using the computer; refused"); return false }
+            return true
         }
     }
 }

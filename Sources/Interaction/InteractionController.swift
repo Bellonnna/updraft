@@ -18,7 +18,7 @@ public actor InteractionController {
     - 只有一步、目标明确的操作（点某个按钮、滚动）：用 quick_* 工具立即执行。
     - 多步任务、需要写代码、需要查资料、或者会跑很久的事：调用 delegate_task 交给后台执行器，然后告诉用户"已经交给后台在做"，可以继续陪用户聊天。
     - 后台任务的进展会以系统消息出现，用一两句话转述就行，不要念细节。
-    - 遇到 confirm 类请求，必须得到用户明确的口头同意才能调用 confirm_task(approved: true)。
+    - 后台任务需要确认时，屏幕上会弹出本地确认框，只有用户亲手点"允许"才会执行。你只需提醒用户去点；用户明确说不要时可以调用 confirm_task(approved: false) 拒绝。
     - 用户说"先这样""没事了""你休息吧"时调用 go_standby。
     说话要短，像一个坐在旁边的同事。
     """
@@ -30,6 +30,7 @@ public actor InteractionController {
     private let quick: (any QuickActions)?
     private let context: (any ContextSource)?
     private let audio: (any AudioIO)?
+    private let confirmUI: (any ConfirmationUI)?
     private var settings: Settings
 
     public private(set) var mode: InteractionMode = .standby
@@ -42,9 +43,9 @@ public actor InteractionController {
 
     public init(provider: any RealtimeProvider, hub: TaskHub, overlay: (any OverlaySink)? = nil,
                 hud: (any HUDSink)? = nil, quick: (any QuickActions)? = nil, context: (any ContextSource)? = nil,
-                audio: (any AudioIO)? = nil, settings: Settings = Settings()) {
+                audio: (any AudioIO)? = nil, confirmUI: (any ConfirmationUI)? = nil, settings: Settings = Settings()) {
         self.provider = provider; self.hub = hub; self.overlay = overlay; self.hud = hud
-        self.quick = quick; self.context = context; self.audio = audio; self.settings = settings
+        self.quick = quick; self.context = context; self.audio = audio; self.confirmUI = confirmUI; self.settings = settings
     }
 
     // MARK: Tools exposed to the realtime model
@@ -58,7 +59,7 @@ public actor InteractionController {
                  parametersJSON: #"{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]}"#),
         ToolSpec(name: "list_tasks", description: "列出后台任务及其状态。",
                  parametersJSON: #"{"type":"object","properties":{}}"#),
-        ToolSpec(name: "confirm_task", description: "在用户明确口头同意或拒绝后，回复后台任务的确认请求。",
+        ToolSpec(name: "confirm_task", description: "拒绝后台任务的确认请求（approved 只能为 false）。批准必须由用户在本地确认框里亲手点击。",
                  parametersJSON: #"{"type":"object","properties":{"task_id":{"type":"string"},"approved":{"type":"boolean"}},"required":["task_id","approved"]}"#),
         ToolSpec(name: "overlay_point", description: "在屏幕坐标（全局逻辑点）处显示指示光标，可带标签。",
                  parametersJSON: #"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"label":{"type":"string"}},"required":["x","y"]}"#),
@@ -170,6 +171,11 @@ public actor InteractionController {
             await hud?.setState(.listening)
             await flushNotices()
         case .toolCall(let callID, let name, let args):
+            // Late events after going to standby must not touch the computer.
+            guard mode == .active else {
+                await provider.sendToolResult(callID: callID, outputJSON: #"{"error":"助手已待机，已忽略此调用"}"#)
+                return
+            }
             lastActivity = Date()
             let out = await handleTool(name: name, argumentsJSON: args)
             await provider.sendToolResult(callID: callID, outputJSON: out)
@@ -217,7 +223,10 @@ public actor InteractionController {
             return ok(["tasks": Array(ts)])
         case "confirm_task":
             guard let id = a["task_id"] as? String, let approved = a["approved"] as? Bool else { return ok(["error": "参数缺失"]) }
-            do { try await hub.confirm(TaskID(id), approved: approved); return ok(["status": approved ? "approved" : "rejected"]) }
+            if approved {
+                return ok(["error": "批准只能由用户在屏幕上的本地确认框里点击完成，请提醒用户去点「允许」。"])
+            }
+            do { try await hub.confirm(TaskID(id), approved: false); return ok(["status": "rejected"]) }
             catch { return ok(["error": "\(error)"]) }
         case "overlay_point":
             guard let x = num("x"), let y = num("y") else { return ok(["error": "缺少坐标"]) }
@@ -258,6 +267,13 @@ public actor InteractionController {
 
     func onHub(_ e: HubEvent) async {
         if case .taskChanged = e { await hud?.showTasks(await hub.list(includeFinished: false)) }
+        if case .needsConfirmation(let id, let prompt) = e, let confirmUI {
+            let hub = self.hub
+            Task {
+                let ok = await confirmUI.requestApproval(taskID: id, prompt: prompt)
+                try? await hub.confirm(id, approved: ok)
+            }
+        }
         let pri = NoticePolicy.priority(of: e)
         guard let text = Self.noticeText(e) else { return }
         let ui = InteractionSnapshot(mode: mode, userSpeaking: userSpeaking, assistantSpeaking: assistantSpeaking,
@@ -279,7 +295,7 @@ public actor InteractionController {
     static func noticeText(_ e: HubEvent) -> String? {
         switch e {
         case .progress(let id, let t): return "任务 \(id)：\(t)"
-        case .needsConfirmation(let id, let p): return "任务 \(id) 需要用户确认：\(p)。请询问用户，得到明确答复后调用 confirm_task。"
+        case .needsConfirmation(let id, let p): return "任务 \(id) 需要用户确认：\(p)。屏幕上已弹出确认框，请提醒用户亲手点「允许」或「拒绝」。"
         case .taskChanged(let s):
             switch s.state {
             case .succeeded(let sum): return "任务 \(s.id)（\(s.spec.goal)）完成：\(sum)"

@@ -44,3 +44,9 @@ public protocol AudioIO: Sendable {
     func play(_ pcm: Data, sampleRate: Int)
     func flushPlayback()
 }
+
+/// Trusted local approval surface (a real UI click / local hotkey). The model can never approve on its own:
+/// anything it "hears" or "sees" could be prompt injection.
+public protocol ConfirmationUI: Sendable {
+    func requestApproval(taskID: TaskID, prompt: String) async -> Bool
+}
