@@ -1,6 +1,6 @@
 # Updraft 夜间进展（2026-12-20 00:44 → 早上）
 
-> 一句话：骨架、底层四大模块、交互总控、两种执行器、MOSS-Live 适配、CUA 的 MCP 服务都已完成，共 70+ 个单元测试全绿。
+> 一句话：骨架、底层四大模块、交互总控、两种执行器、MOSS-Live 与 OpenAI Realtime 两个实时适配器、CUA 的 MCP 服务、菜单栏 `Updraft.app` 都已完成。Codex 交叉评审出的 8 个问题已全部修复，72 个单元测试全绿。
 > 还没跑通的是**需要系统权限的真机部分**，等你授权。
 
 ## 你早上需要做的（约 2 分钟）
@@ -11,6 +11,7 @@
    - `swift run updraft-demo cua-bench`：CUA 速度基准，操作 TextEdit，不会保存文件。
    - `swift run updraft-demo preroll`：录 15 秒，把最后 10 秒导出到 `/tmp/updraft-preroll/`。
    - `swift run updraft-demo exec-smoke codex`：通过 Codex 执行器跑一个小任务，昨晚已实测 5 秒通过。
+   - `swift run Updraft`：启动菜单栏应用（🪂）。用 ⌃⌥Space 唤醒。在菜单的"设置 MOSS-Live Key…"里填 key，会存进钥匙串；也可以设环境变量 `MOSS_API_KEY`。如果只想调试界面、不想开麦克风和录屏，加环境变量 `UPDRAFT_NO_CAPTURE=1`。
 
 ## 分工与过程
 - 设计稿：`docs/DESIGN.md`。第 0.5 节是修正后的 Skydive 理解和对 Clicky 的研究，第 2.5 节是 CUA 提速方案，第 7 节是和 Codex 讨论后的决议。
@@ -25,10 +26,24 @@
 4. **Codex app-server 有实验性的 `thread/realtime/*` 接口**：实时语音，并且能把任务交给 Codex 执行，走 ChatGPT 订阅。这可以作为实时层的一个候选，值得在 M1 探索。
 5. MOSS-Live 1.1 的完整协议已对接（自带待机唤醒；**12-21 15:00 前免费**，值得趁这段时间测试）。
 
+## Codex 交叉评审（第 5 轮）修掉的 8 个问题
+- 模型可以自己调用 `confirm_task` 批准高风险操作。现在模型只能拒绝，批准必须由用户在系统弹窗里点。
+- 待机状态下，模型的工具调用仍会被执行。现在一律忽略。
+- 读取界面时可以绕过应用黑名单，比如读 1Password。现在读取前后都会检查。
+- 输入控制权在动作执行完之前就释放了。现在整个 `act` 过程都持有。
+- MCP 弹出确认之后没有再次检查用户是否空闲。现在会重新检查。
+- 在启动阶段取消任务仍会继续发 `turn/start`。现在已修复。
+- 待处理的确认会被后来的覆盖。现在改成队列，按先后处理。
+- JSON-RPC 请求没有超时。现在加了 30 秒超时。
+
+## 两个踩过的坑（记一下）
+- **"编译卡死 54 分钟"其实是 Mac 睡着了。** caffeinate 到期了，CPU 时间只有 35 秒。现在 caffeinate 会一直开到大约 09:30。
+- **Swift 的 async main 里不能手动转 NSApp 事件循环。** 一旦 CFRunLoop 返回，进程就会直接 `exit(0)`。必须用 `NSApplication.run()`，把异步工作放进 `Task` 里。
+
 ## 额度
 - Codex 周额度昨晚从 68% 涨到 77% 以上（管弦乐对话也在同时消耗）。脚本里加了保险：**周额度 ≥ 85% 时不再派活**。可以用环境变量 `CODEX_WEEKLY_MAX` 调整。
 
 ## 下一步（M1）
 - 有权限后跑 CUA 基准，按真实数据优化。首先要解决 `act` 每次轮询都重读整棵树的问题。
-- 把所有模块装配进 `Updraft.app`（菜单栏应用）。还需要做：快捷键唤醒、本地"是不是在跟我说话"检测、音频播放。
-- 接入 OpenAI Realtime 适配器，以及 Codex `thread/realtime` 适配器。
+- `Updraft.app` 已经装配好，包括快捷键唤醒、音频播放和确认弹窗。还需要做：本地"是不是在跟我说话"检测，以及在 UI 里切换 Provider（目前只接了 MOSS）。
+- OpenAI Realtime 适配器已写好，带单测（16k→24k 重采样、打断、工具调用去重），但**字段名还没在真实 API 上验证**。Codex `thread/realtime` 适配器待做。
