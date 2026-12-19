@@ -1,0 +1,202 @@
+import Foundation
+import UpdraftCore
+
+/// OpenAI Realtime (WebSocket) provider. Also works with OpenAI-compatible realtime gateways
+/// (set `endpoint`), e.g. self-hosted proxies that speak the same event schema.
+/// Audio in: our 16 kHz PCM16 is upsampled to 24 kHz. Audio out: 24 kHz PCM16.
+/// NOTE: written against the GA event schema; verify against the live API before relying on it.
+public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable {
+    public struct Options: Sendable {
+        public var apiKey: String
+        public var model: String = "gpt-realtime"
+        public var endpoint: URL = URL(string: "wss://api.openai.com/v1/realtime")!
+        public var voice: String = "marin"
+        /// semantic_vad lets the model judge when the user is done (closer to "it knows when you're talking to it").
+        public var turnDetection: String = "semantic_vad"
+        public init(apiKey: String) { self.apiKey = apiKey }
+    }
+
+    public let id = "openai-realtime"
+    public let acceptsFasterThanRealtimeAudio = true
+    public let events: AsyncStream<RealtimeEvent>
+    private let cont: AsyncStream<RealtimeEvent>.Continuation
+    private let options: Options
+    private let connectionFactory: @Sendable (URLRequest) -> WSConnection
+    private let lock = NSLock()
+    private var ws: WSConnection?
+    private var receiveTask: Task<Void, Never>?
+    private var sendQueue: [WSMessage] = []
+    private var sending = false
+    private var seenCallIDs = Set<String>()
+    private var resampler = Upsampler16to24()
+
+    public init(options: Options, connectionFactory: (@Sendable (URLRequest) -> WSConnection)? = nil) {
+        self.options = options
+        self.connectionFactory = connectionFactory ?? { URLSessionWSConnection(request: $0) }
+        (events, cont) = AsyncStream.makeStream(of: RealtimeEvent.self)
+    }
+
+    public func connect(_ config: RealtimeSessionConfig) async throws {
+        var comps = URLComponents(url: options.endpoint, resolvingAgainstBaseURL: false)!
+        comps.queryItems = [URLQueryItem(name: "model", value: options.model)]
+        var req = URLRequest(url: comps.url!)
+        req.setValue("Bearer \(options.apiKey)", forHTTPHeaderField: "Authorization")
+        let ws = connectionFactory(req)
+        lock.withLock { self.ws = ws }
+        let session: [String: Any] = [
+            "type": "realtime",
+            "instructions": config.instructions,
+            "tools": config.tools.map { ["type": "function", "name": $0.name, "description": $0.description,
+                                         "parameters": JSONText.schema($0.parametersJSON)] },
+            "audio": [
+                "input": ["format": ["type": "audio/pcm", "rate": 24_000],
+                          "turn_detection": ["type": options.turnDetection],
+                          "transcription": ["model": "gpt-4o-transcribe"]],
+                "output": ["format": ["type": "audio/pcm", "rate": 24_000], "voice": config.voice ?? options.voice],
+            ],
+        ]
+        try await ws.send(.text(JSONText.encode(["type": "session.update", "session": session])))
+        receiveTask = Task { [weak self] in await self?.receiveLoop(ws) }
+        cont.yield(.connected)
+    }
+
+    // MARK: Send
+
+    private func enqueue(_ obj: [String: Any]) {
+        let m = WSMessage.text(JSONText.encode(obj))
+        let start: Bool = lock.withLock {
+            sendQueue.append(m)
+            if sending { return false }
+            sending = true; return true
+        }
+        guard start else { return }
+        Task { [weak self] in
+            while let self {
+                let next: (WSMessage, WSConnection)? = self.lock.withLock {
+                    guard let ws = self.ws, !self.sendQueue.isEmpty else { self.sending = false; return nil }
+                    return (self.sendQueue.removeFirst(), ws)
+                }
+                guard let (m, ws) = next else { return }
+                do { try await ws.send(m) } catch { self.cont.yield(.error("send: \(error)")) }
+            }
+        }
+    }
+
+    public func sendAudio(_ pcm16k: Data) {
+        let up = lock.withLock { resampler.process(pcm16k) }
+        enqueue(["type": "input_audio_buffer.append", "audio": up.base64EncodedString()])
+    }
+
+    /// Realtime sessions accept images as conversation items; we send one only when called
+    /// (live video is throttled by the caller).
+    public func sendFrame(_ frame: EncodedFrame) {
+        enqueue(["type": "conversation.item.create", "item": ["type": "message", "role": "user", "content": [
+            ["type": "input_image", "image_url": "data:image/jpeg;base64,\(frame.jpeg.base64EncodedString())"],
+        ]]])
+    }
+
+    public func injectContext(_ pack: ContextPack) async {
+        var text = "【唤醒上下文】唤醒方式：\(pack.wakeSource.rawValue)。"
+        if let t = pack.preRollTranscript, !t.isEmpty { text += "\n唤醒前用户说的话：「\(t)」" }
+        let tl = pack.timelineSummary()
+        if !tl.isEmpty { text += "\n最近的操作时间线：\n\(tl)" }
+        var content: [[String: Any]] = [["type": "input_text", "text": text]]
+        for f in pack.frames.prefix(3) {
+            content.append(["type": "input_image", "image_url": "data:image/jpeg;base64,\(f.jpeg.base64EncodedString())"])
+        }
+        enqueue(["type": "conversation.item.create", "item": ["type": "message", "role": "user", "content": content]])
+    }
+
+    public func injectNotice(_ text: String, priority: NoticePriority) async {
+        enqueue(["type": "conversation.item.create", "item": ["type": "message", "role": "system",
+                                                                "content": [["type": "input_text", "text": "[后台任务] \(text)"]]]])
+        if priority >= .normal {
+            if priority == .urgent { enqueue(["type": "response.cancel"]) }
+            enqueue(["type": "response.create", "response": ["instructions": "用一两句话简短告诉用户刚才这条后台任务进展。"]])
+        }
+    }
+
+    public func sendToolResult(callID: String, outputJSON: String) async {
+        enqueue(["type": "conversation.item.create", "item": ["type": "function_call_output", "call_id": callID, "output": outputJSON]])
+        enqueue(["type": "response.create"])
+    }
+
+    public func interrupt() { enqueue(["type": "response.cancel"]) }
+
+    public func close() async {
+        receiveTask?.cancel()
+        lock.withLock { ws }?.close()
+        cont.yield(.disconnected(reason: "closed by client"))
+    }
+
+    // MARK: Receive
+
+    private func receiveLoop(_ ws: WSConnection) async {
+        while !Task.isCancelled {
+            do {
+                if case .text(let s) = try await ws.receive() { handle(s) }
+            } catch {
+                cont.yield(.disconnected(reason: String(describing: error)))
+                return
+            }
+        }
+    }
+
+    func handle(_ s: String) {
+        guard let e = JSONText.decode(s), let type = e["type"] as? String else { return }
+        switch type {
+        case "input_audio_buffer.speech_started":
+            cont.yield(.userStartedSpeaking)
+            cont.yield(.stopPlayback)   // barge-in: flush local playback immediately
+        case "input_audio_buffer.speech_stopped":
+            cont.yield(.userStoppedSpeaking)
+        case "conversation.item.input_audio_transcription.delta":
+            cont.yield(.userTranscript(text: e["delta"] as? String ?? "", final: false))
+        case "conversation.item.input_audio_transcription.completed":
+            cont.yield(.userTranscript(text: e["transcript"] as? String ?? "", final: true))
+        case "response.output_audio.delta", "response.audio.delta":
+            if let b64 = e["delta"] as? String, let d = Data(base64Encoded: b64) { cont.yield(.audioOut(d, sampleRate: 24_000)) }
+        case "response.output_audio_transcript.delta", "response.audio_transcript.delta":
+            cont.yield(.assistantTranscript(text: e["delta"] as? String ?? "", final: false))
+        case "response.output_audio_transcript.done", "response.audio_transcript.done":
+            cont.yield(.assistantTranscript(text: e["transcript"] as? String ?? "", final: true))
+        case "response.function_call_arguments.done":
+            guard let callID = e["call_id"] as? String, lock.withLock({ seenCallIDs.insert(callID).inserted }) else { return }
+            cont.yield(.toolCall(callID: callID, name: e["name"] as? String ?? "", argumentsJSON: e["arguments"] as? String ?? "{}"))
+        case "response.done":
+            cont.yield(.assistantTurnDone)
+        case "error":
+            let err = e["error"] as? [String: Any] ?? [:]
+            cont.yield(.error("\(err["code"] ?? err["type"] ?? "error"): \(err["message"] ?? "")"))
+        default:
+            break
+        }
+    }
+}
+
+/// Streaming 16 kHz → 24 kHz linear upsampler (3 output samples per 2 input samples), PCM16 LE.
+struct Upsampler16to24 {
+    private var carry: Int16?          // last sample of the previous chunk
+    private var phase = 0.0            // fractional read position carried across chunks
+
+    mutating func process(_ pcm: Data) -> Data {
+        let n = pcm.count / 2
+        guard n > 0 else { return Data() }
+        var input = [Int16](repeating: 0, count: n)
+        _ = input.withUnsafeMutableBytes { pcm.copyBytes(to: $0) }
+        var src = carry.map { [$0] } ?? []
+        src.append(contentsOf: input.map { Int16(littleEndian: $0) })
+        var out = [Int16]()
+        out.reserveCapacity(n * 3 / 2 + 2)
+        let step = 2.0 / 3.0
+        var pos = phase
+        while pos + 1 < Double(src.count) {
+            let i = Int(pos), f = pos - Double(i)
+            out.append(Int16(clamping: Int((Double(src[i]) * (1 - f) + Double(src[i + 1]) * f).rounded())))
+            pos += step
+        }
+        phase = pos - Double(src.count - 1)
+        carry = src.last
+        return out.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+}
