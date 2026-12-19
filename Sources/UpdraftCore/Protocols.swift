@@ -49,6 +49,8 @@ public enum RealtimeEvent: Sendable {
     case assistantTranscript(text: String, final: Bool)
     /// 16 kHz/24 kHz PCM16 chunk to play; sample rate given by the provider.
     case audioOut(Data, sampleRate: Int)
+    /// Provider says: stop playback now and flush queued audio (user barged in).
+    case stopPlayback
     case toolCall(callID: String, name: String, argumentsJSON: String)
     case userStartedSpeaking
     case userStoppedSpeaking

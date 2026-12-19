@@ -30,5 +30,6 @@ let package = Package(
         .testTarget(name: "UpdraftCoreTests", dependencies: ["UpdraftCore"]),
         .testTarget(name: "RingBufferTests", dependencies: ["RingBuffer"]),
         .testTarget(name: "ExecutorsTests", dependencies: ["Executors", "UpdraftCore"]),
+        .testTarget(name: "RealtimeTests", dependencies: ["Realtime", "UpdraftCore"]),
     ]
 )
