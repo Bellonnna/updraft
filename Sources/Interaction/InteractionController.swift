@@ -1,0 +1,301 @@
+import Foundation
+import UpdraftCore
+
+/// Glue for the realtime interaction layer:
+/// standby/active state machine, tool dispatch from the realtime model, task-news routing.
+public actor InteractionController {
+    public struct Settings: Sendable {
+        public var idleToStandby: TimeInterval = 20
+        public var allowTaskWake = true
+        public var instructions = InteractionController.defaultInstructions
+        public init() {}
+    }
+
+    public static let defaultInstructions = """
+    你是 Updraft，一个住在用户 Mac 上的实时助手。你能持续听到用户说话，能看到屏幕。
+    分工规则：
+    - 用户问屏幕上的东西、要你指出位置：直接回答，用 overlay_* 工具圈出或指向。
+    - 只有一步、目标明确的操作（点某个按钮、滚动）：用 quick_* 工具立即执行。
+    - 多步任务、需要写代码、需要查资料、或者会跑很久的事：调用 delegate_task 交给后台执行器，然后告诉用户"已经交给后台在做"，可以继续陪用户聊天。
+    - 后台任务的进展会以系统消息出现，用一两句话转述就行，不要念细节。
+    - 遇到 confirm 类请求，必须得到用户明确的口头同意才能调用 confirm_task(approved: true)。
+    - 用户说"先这样""没事了""你休息吧"时调用 go_standby。
+    说话要短，像一个坐在旁边的同事。
+    """
+
+    private let provider: any RealtimeProvider
+    private let hub: TaskHub
+    private let overlay: (any OverlaySink)?
+    private let hud: (any HUDSink)?
+    private let quick: (any QuickActions)?
+    private let context: (any ContextSource)?
+    private let audio: (any AudioIO)?
+    private var settings: Settings
+
+    public private(set) var mode: InteractionMode = .standby
+    private var userSpeaking = false
+    private var assistantSpeaking = false
+    private var lastActivity = Date()
+    private var pendingNotices: [(String, NoticePriority)] = []
+    private var loops: [Task<Void, Never>] = []
+    private var connected = false
+
+    public init(provider: any RealtimeProvider, hub: TaskHub, overlay: (any OverlaySink)? = nil,
+                hud: (any HUDSink)? = nil, quick: (any QuickActions)? = nil, context: (any ContextSource)? = nil,
+                audio: (any AudioIO)? = nil, settings: Settings = Settings()) {
+        self.provider = provider; self.hub = hub; self.overlay = overlay; self.hud = hud
+        self.quick = quick; self.context = context; self.audio = audio; self.settings = settings
+    }
+
+    // MARK: Tools exposed to the realtime model
+
+    public static let coreTools: [ToolSpec] = [
+        ToolSpec(name: "delegate_task", description: "把多步或耗时的任务交给后台执行器。返回 task_id。",
+                 parametersJSON: #"{"type":"object","properties":{"goal":{"type":"string","description":"要完成的目标，一句话"},"context":{"type":"string","description":"用户刚才说的和屏幕上相关的信息"},"needs_gui":{"type":"boolean"},"executor":{"type":"string","description":"可选：codex / claude-code"}},"required":["goal"]}"#),
+        ToolSpec(name: "steer_task", description: "给正在运行的后台任务追加指令或修改要求。",
+                 parametersJSON: #"{"type":"object","properties":{"task_id":{"type":"string"},"message":{"type":"string"}},"required":["task_id","message"]}"#),
+        ToolSpec(name: "cancel_task", description: "取消后台任务。task_id 为 all 时取消全部。",
+                 parametersJSON: #"{"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]}"#),
+        ToolSpec(name: "list_tasks", description: "列出后台任务及其状态。",
+                 parametersJSON: #"{"type":"object","properties":{}}"#),
+        ToolSpec(name: "confirm_task", description: "在用户明确口头同意或拒绝后，回复后台任务的确认请求。",
+                 parametersJSON: #"{"type":"object","properties":{"task_id":{"type":"string"},"approved":{"type":"boolean"}},"required":["task_id","approved"]}"#),
+        ToolSpec(name: "overlay_point", description: "在屏幕坐标（全局逻辑点）处显示指示光标，可带标签。",
+                 parametersJSON: #"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"label":{"type":"string"}},"required":["x","y"]}"#),
+        ToolSpec(name: "overlay_circle", description: "在屏幕上圈出一个区域。",
+                 parametersJSON: #"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"radius":{"type":"number"},"label":{"type":"string"}},"required":["x","y"]}"#),
+        ToolSpec(name: "overlay_clear", description: "清除屏幕上的所有标注。", parametersJSON: #"{"type":"object","properties":{}}"#),
+        ToolSpec(name: "go_standby", description: "用户不再需要你时进入待机。", parametersJSON: #"{"type":"object","properties":{}}"#),
+    ]
+
+    public var allTools: [ToolSpec] { Self.coreTools + (quick?.tools ?? []) }
+
+    // MARK: Lifecycle
+
+    public func start() {
+        loops.append(Task { [weak self] in
+            guard let self else { return }
+            for await e in self.hub.events.subscribe() { await self.onHub(e) }
+        })
+        loops.append(Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                await self?.tickIdle()
+            }
+        })
+        Task { await hud?.setState(.standby) }
+    }
+
+    public func stop() async {
+        for l in loops { l.cancel() }
+        loops.removeAll()
+        if connected { await provider.close(); connected = false }
+        mode = .off
+        await hud?.setState(.off)
+    }
+
+    /// Standby → Active. Connects (if needed), injects the pre-roll context pack, starts streaming.
+    public func wake(_ source: WakeSource) async throws {
+        lastActivity = Date()
+        if mode == .active { return }
+        let pack = await context?.snapshot(for: source)
+        if !connected {
+            try await provider.connect(RealtimeSessionConfig(instructions: settings.instructions, tools: allTools))
+            connected = true
+            loops.append(Task { [weak self] in
+                guard let self else { return }
+                for await e in self.provider.events { await self.onProvider(e) }
+            })
+        }
+        mode = .active
+        await hud?.setState(.listening)
+        if let pack {
+            if provider.acceptsFasterThanRealtimeAudio, let pre = pack.preRollAudio { provider.sendAudio(pre) }
+            await provider.injectContext(pack)
+        }
+        startStreaming()
+        await flushNotices()
+    }
+
+    public func goStandby() async {
+        guard mode == .active else { return }
+        mode = .standby
+        for l in streamLoops { l.cancel() }
+        streamLoops.removeAll()
+        audio?.flushPlayback()
+        await overlay?.clear()
+        await hud?.setState(.standby)
+    }
+
+    private var streamLoops: [Task<Void, Never>] = []
+
+    private func startStreaming() {
+        if let audio {
+            let p = provider
+            streamLoops.append(Task { for await chunk in audio.micStream() { if Task.isCancelled { break }; p.sendAudio(chunk) } })
+        }
+        if let context {
+            let p = provider
+            streamLoops.append(Task { for await f in context.liveFrames() { if Task.isCancelled { break }; p.sendFrame(f) } })
+        }
+    }
+
+    private func tickIdle() async {
+        guard mode == .active, !userSpeaking, !assistantSpeaking else { return }
+        if Date().timeIntervalSince(lastActivity) > settings.idleToStandby {
+            let waiting = await hub.list().contains { if case .waitingConfirmation = $0.state { true } else { false } }
+            if !waiting { await goStandby() }
+        }
+    }
+
+    // MARK: Provider events
+
+    func onProvider(_ e: RealtimeEvent) async {
+        switch e {
+        case .userStartedSpeaking:
+            userSpeaking = true; lastActivity = Date()
+            await hud?.setState(.listening)
+        case .userStoppedSpeaking:
+            userSpeaking = false; lastActivity = Date()
+            await hud?.setState(.thinking)
+            await flushNotices()
+        case .audioOut(let pcm, let sr):
+            assistantSpeaking = true; lastActivity = Date()
+            audio?.play(pcm, sampleRate: sr)
+            await hud?.setState(.speaking)
+        case .stopPlayback:
+            audio?.flushPlayback()
+        case .assistantTurnDone:
+            assistantSpeaking = false; lastActivity = Date()
+            await hud?.setState(.listening)
+            await flushNotices()
+        case .toolCall(let callID, let name, let args):
+            lastActivity = Date()
+            let out = await handleTool(name: name, argumentsJSON: args)
+            await provider.sendToolResult(callID: callID, outputJSON: out)
+        case .disconnected:
+            connected = false
+            if mode == .active { mode = .standby; await hud?.setState(.standby) }
+        case .error(let m):
+            await hud?.toast("实时连接出错：\(m)")
+        default:
+            break
+        }
+    }
+
+    // MARK: Tool dispatch
+
+    public func handleTool(name: String, argumentsJSON: String) async -> String {
+        let a = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8))) as? [String: Any] ?? [:]
+        func ok(_ o: [String: Any]) -> String {
+            String(decoding: (try? JSONSerialization.data(withJSONObject: o)) ?? Data("{}".utf8), as: UTF8.self)
+        }
+        func num(_ k: String) -> Double? { (a[k] as? NSNumber)?.doubleValue }
+        switch name {
+        case "delegate_task":
+            guard let goal = a["goal"] as? String, !goal.isEmpty else { return ok(["error": "缺少 goal"]) }
+            do {
+                let id = try await hub.delegate(TaskSpec(goal: goal, context: a["context"] as? String ?? "",
+                                                         executorHint: a["executor"] as? String,
+                                                         needsGUI: a["needs_gui"] as? Bool ?? false))
+                let exec = await hub.snapshot(id)?.executorID ?? "?"
+                return ok(["task_id": id.raw, "executor": exec, "status": "started"])
+            } catch { return ok(["error": "无法派发：\(error)"]) }
+        case "steer_task":
+            guard let id = a["task_id"] as? String, let msg = a["message"] as? String else { return ok(["error": "参数缺失"]) }
+            do { try await hub.steer(TaskID(id), msg); return ok(["status": "sent"]) }
+            catch { return ok(["error": "\(error)"]) }
+        case "cancel_task":
+            let id = a["task_id"] as? String ?? "all"
+            if id == "all" { await hub.cancelAll() } else { await hub.cancel(TaskID(id)) }
+            return ok(["status": "cancelled"])
+        case "list_tasks":
+            let ts = await hub.list(includeFinished: true).suffix(8).map { s -> [String: Any] in
+                ["task_id": s.id.raw, "goal": s.spec.goal, "executor": s.executorID,
+                 "state": Self.describe(s.state), "last": s.lastProgress ?? ""]
+            }
+            return ok(["tasks": Array(ts)])
+        case "confirm_task":
+            guard let id = a["task_id"] as? String, let approved = a["approved"] as? Bool else { return ok(["error": "参数缺失"]) }
+            do { try await hub.confirm(TaskID(id), approved: approved); return ok(["status": approved ? "approved" : "rejected"]) }
+            catch { return ok(["error": "\(error)"]) }
+        case "overlay_point":
+            guard let x = num("x"), let y = num("y") else { return ok(["error": "缺少坐标"]) }
+            await overlay?.show(.point(x: x, y: y, label: a["label"] as? String)); return ok(["status": "shown"])
+        case "overlay_circle":
+            guard let x = num("x"), let y = num("y") else { return ok(["error": "缺少坐标"]) }
+            await overlay?.show(.circle(x: x, y: y, radius: num("radius") ?? 40, label: a["label"] as? String))
+            return ok(["status": "shown"])
+        case "overlay_clear":
+            await overlay?.clear(); return ok(["status": "cleared"])
+        case "go_standby":
+            Task { await self.goStandby() }
+            return ok(["status": "standby"])
+        default:
+            if let quick, quick.tools.contains(where: { $0.name == name }) {
+                await hud?.setState(.acting)
+                let r = await quick.perform(name: name, argumentsJSON: argumentsJSON)
+                await hud?.setState(.listening)
+                return r
+            }
+            return ok(["error": "未知工具 \(name)"])
+        }
+    }
+
+    static func describe(_ s: TaskState) -> String {
+        switch s {
+        case .queued: "排队中"
+        case .running: "进行中"
+        case .waitingConfirmation(let p): "等待确认：\(p)"
+        case .waitingEvent(let d): "等待事件：\(d)"
+        case .succeeded(let sum): "完成：\(sum)"
+        case .failed(let m): "失败：\(m)"
+        case .cancelled: "已取消"
+        }
+    }
+
+    // MARK: Hub events → user
+
+    func onHub(_ e: HubEvent) async {
+        if case .taskChanged = e { await hud?.showTasks(await hub.list(includeFinished: false)) }
+        let pri = NoticePolicy.priority(of: e)
+        guard let text = Self.noticeText(e) else { return }
+        let ui = InteractionSnapshot(mode: mode, userSpeaking: userSpeaking, assistantSpeaking: assistantSpeaking,
+                                     allowTaskWake: settings.allowTaskWake)
+        switch NoticePolicy.decide(pri, ui) {
+        case .hudOnly:
+            await hud?.toast(text)
+            if pri >= .normal { pendingNotices.append((text, pri)) }   // say it next time the user wakes us
+        case .speakWhenIdle:
+            pendingNotices.append((text, pri))
+        case .speakNow:
+            await provider.injectNotice(text, priority: pri)
+        case .wakeAndSpeak:
+            pendingNotices.append((text, pri))
+            try? await wake(.taskEvent)
+        }
+    }
+
+    static func noticeText(_ e: HubEvent) -> String? {
+        switch e {
+        case .progress(let id, let t): return "任务 \(id)：\(t)"
+        case .needsConfirmation(let id, let p): return "任务 \(id) 需要用户确认：\(p)。请询问用户，得到明确答复后调用 confirm_task。"
+        case .taskChanged(let s):
+            switch s.state {
+            case .succeeded(let sum): return "任务 \(s.id)（\(s.spec.goal)）完成：\(sum)"
+            case .failed(let m): return "任务 \(s.id)（\(s.spec.goal)）失败：\(m)"
+            default: return nil
+            }
+        }
+    }
+
+    private func flushNotices() async {
+        guard mode == .active, !userSpeaking, !pendingNotices.isEmpty else { return }
+        let batch = pendingNotices; pendingNotices.removeAll()
+        let pri = batch.map(\.1).max() ?? .normal
+        await provider.injectNotice(batch.map(\.0).joined(separator: "\n"), priority: pri)
+    }
+
+    // MARK: Test hooks
+    public var pendingNoticeCount: Int { pendingNotices.count }
+}

@@ -21,9 +21,10 @@ let package = Package(
         // Upper modules (Claude)
         .target(name: "Realtime", dependencies: ["UpdraftCore"]),
         .target(name: "Executors", dependencies: ["UpdraftCore"]),
+        .target(name: "Interaction", dependencies: ["UpdraftCore"]),
         // Executables
         .executableTarget(name: "UpdraftApp",
-                          dependencies: ["UpdraftCore", "Capture", "CUA", "Overlay", "Realtime", "Executors"]),
+                          dependencies: ["UpdraftCore", "Capture", "CUA", "Overlay", "Realtime", "Executors", "Interaction"]),
         .executableTarget(name: "UpdraftCUAMCP", dependencies: ["CUA", "UpdraftCore"]),
         .executableTarget(name: "UpdraftDemo",
                           dependencies: ["UpdraftCore", "RingBuffer", "Capture", "CUA", "Overlay", "Executors"]),
@@ -33,6 +34,7 @@ let package = Package(
         .testTarget(name: "ExecutorsTests", dependencies: ["Executors", "UpdraftCore"]),
         .testTarget(name: "CUATests", dependencies: ["CUA", "UpdraftCore", "Geometry"]),
         .testTarget(name: "GeometryTests", dependencies: ["Geometry"]),
+        .testTarget(name: "InteractionTests", dependencies: ["Interaction", "UpdraftCore"]),
         .testTarget(name: "RealtimeTests", dependencies: ["Realtime", "UpdraftCore"]),
     ]
 )
