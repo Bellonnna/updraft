@@ -11,7 +11,7 @@
    - `swift run updraft-demo cua-bench`：CUA 速度基准，操作 TextEdit，不会保存文件。
    - `swift run updraft-demo preroll`：录 15 秒，把最后 10 秒导出到 `/tmp/updraft-preroll/`。
    - `swift run updraft-demo exec-smoke codex`：通过 Codex 执行器跑一个小任务，昨晚已实测 5 秒通过。
-   - `swift run Updraft`：启动菜单栏应用（🪂）。用 ⌃⌥Space 唤醒。在菜单的"设置 MOSS-Live Key…"里填 key，会存进钥匙串；也可以设环境变量 `MOSS_API_KEY`。如果只想调试界面、不想开麦克风和录屏，加环境变量 `UPDRAFT_NO_CAPTURE=1`。
+   - `swift run Updraft`：启动菜单栏应用（🪂）。用 ⌃⌥Space 唤醒。在菜单里选实时模型（MOSS-Live 或 OpenAI Realtime），再填对应的 key，会存进钥匙串；也可以设环境变量 `MOSS_API_KEY` 或 `OPENAI_API_KEY`。如果只想调试界面、不想开麦克风和录屏，加环境变量 `UPDRAFT_NO_CAPTURE=1`。
 
 ## 分工与过程
 - 设计稿：`docs/DESIGN.md`。第 0.5 节是修正后的 Skydive 理解和对 Clicky 的研究，第 2.5 节是 CUA 提速方案，第 7 节是和 Codex 讨论后的决议。
@@ -45,6 +45,6 @@
 
 ## 下一步（M1）
 - CUA 的“重读整棵树”问题第 6 轮已经解决（Codex 写的）。动作执行后先用廉价探针确认效果，只读焦点元素、提示元素，或者在焦点窗口内最多搜 150 个节点；探针判断不了才整棵重读。下一步也能安全复用编号。`cua-bench` 默认跑 20 轮，输出每步 dispatch 和 verify 的 p50、p95，**有权限后跑一下，就能看到真实延迟**。Codex 判断剩下最大的开销是首次整棵读取和跨进程通信。
-- `Updraft.app` 已经装配好，包括快捷键唤醒、音频播放和确认弹窗。还需要做：本地"是不是在跟我说话"检测，以及在 UI 里切换 Provider（目前只接了 MOSS）。
+- `Updraft.app` 已经装配好，包括快捷键唤醒、音频播放和确认弹窗。还需要做：本地"是不是在跟我说话"检测，（菜单里已可切换实时模型：MOSS-Live 或 OpenAI Realtime；两者的 key 都存在钥匙串里。）
 - OpenAI Realtime 适配器已写好，带单测（16k→24k 重采样、打断、工具调用去重），但**字段名还没在真实 API 上验证**。Codex `thread/realtime` 适配器已经写好（Codex 第 7 轮），也跑了真机冒烟测试 `updraft-demo rt-smoke`，结果是**ChatGPT 订阅登录不能用**：服务端返回 "realtime conversation requires API key auth"（必须用 API key 登录）。所以"实时语音走 Plus 订阅"这条路目前不通，用订阅的部分只能放在执行层，也就是 Codex app-server 执行器，已经验证可用。实时层目前的选择是：MOSS-Live（12-21 前免费），或者 OpenAI Realtime（API key）。
 - Codex 提到一个对我们有用的字段 `clientManagedHandoffs`：打开后，后台结果什么时候播报由我们的 TaskHub 决定，不会自动打断用户。
