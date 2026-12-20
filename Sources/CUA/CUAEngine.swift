@@ -15,6 +15,11 @@ public actor CUAEngine {
 
     public nonisolated func listApps() -> [AppSummary] { backend.listApps() }
 
+    public func close() async {
+        lastRead = nil
+        await backend.close()
+    }
+
     private func resolve(_ target: AppTarget) throws -> AppSummary {
         let apps = listApps().filter { app in
             switch target {
@@ -38,16 +43,11 @@ public actor CUAEngine {
     }
 
     public nonisolated func describe(_ s: AppState) -> String {
-        var lines = ["\(s.name) pid=\(s.pid) v=\(s.stateVersion) \(s.windowTitle ?? "")"]
-        for e in s.elements {
-            let fields = [e.title, e.desc, e.identifier, e.value].compactMap { $0 }
-                .filter { !$0.isEmpty }.map { String($0.prefix(100)).debugDescription }
-            let flags = (e.focused ? " *" : "") + (e.enabled ? "" : " disabled")
-            let indent = String(repeating: "  ", count: min(12, max(0, e.depth)))
-            lines.append("\(indent)[\(e.index)] \(e.role) \(fields.joined(separator: " "))\(flags)")
-        }
-        if s.truncated { lines.append("…") }
-        return lines.joined(separator: "\n")
+        describe(s, since: nil)
+    }
+
+    public nonisolated func describe(_ s: AppState, since previous: AppState?) -> String {
+        Outline.describe(s, since: previous)
     }
 
     public func perform(_ action: CUAAction, in target: AppTarget) async throws -> ActReport {
@@ -200,6 +200,12 @@ public actor CUAEngine {
     }
 
     private func prepare(_ action: CUAAction, state s: AppState) async throws -> Plan {
+        // Reject before passing text to preflight. The live event path checks again at key-down.
+        switch action {
+        case .typeText, .pressKey:
+            try InputEvents.checkKeyboardSafety(action, secure: await backend.secureInputEnabled())
+        default: break
+        }
         func resolveElement(_ target: ElementTarget) throws -> UIElementInfo {
             let element: UIElementInfo
             switch target {
@@ -231,6 +237,7 @@ public actor CUAEngine {
             return plan("press", .press(.ref(s.ref(e.index))), e)
         case .setValue(let t, let value):
             let e = try resolveElement(t)
+            try e.requireWritableValue()
             return plan("set_value", .setValue(.ref(s.ref(e.index)), value), e, text: value)
         case .focus(let t):
             let e = try resolveElement(t)

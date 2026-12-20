@@ -15,6 +15,8 @@ private actor MockAX: AXBackend {
     private var text = ""
     private var moved = false
     private var truncated = false
+    private var secure = false
+    private var secureInput = false
     private var notify: (@Sendable () -> Void)?
     private(set) var approvals: [ActionDescriptor] = []
     private(set) var writes: [CUAAction] = []
@@ -50,10 +52,14 @@ private actor MockAX: AXBackend {
     func replaceElements() { version += 1 }
     func moveButton() { moved = true }
     func truncate() { truncated = true }
+    func makeSecure() { secure = true }
+    func enableSecureInput() { secureInput = true }
+    func secureInputEnabled() async -> Bool { secureInput }
 
     func read(_ app: AppSummary, maxElements: Int) -> AppState {
         reads += 1
-        let editor = UIElementInfo(index: 0, role: "AXTextArea", value: String(text.prefix(8)),
+        let editor = UIElementInfo(index: 0, role: "AXTextArea", subrole: secure ? "AXSecureTextField" : nil,
+                                   value: String(text.prefix(8)),
                                    identifier: "body", frame: CGRect(x: 0, y: 100, width: 200, height: 200),
                                    focused: true)
         return AppState(app: app, windowTitle: "Draft", stateVersion: version,
@@ -123,6 +129,32 @@ final class EngineTests: XCTestCase {
 
     private func write(timeout: Int = 500) -> ActStep {
         ActStep(.setValue(.selector(editor), sample), expect: .valueEquals(editor, sample), timeoutMs: timeout)
+    }
+
+    func testSecureInputStopsKeyboardBeforePreflightButAllowsOrdinaryAXWrite() async {
+        let ax = MockAX()
+        await ax.enableSecureInput()
+        let engine = ax.engine()
+        for action in [CUAAction.typeText("secret"), .pressKey("cmd+a")] {
+            let report = await engine.act([ActStep(action)], in: app)
+            XCTAssertEqual(report.reason, "系统处于安全输入状态（如密码框），已拒绝键盘注入")
+        }
+        let approvals = await ax.approvals
+        let writes = await ax.writes
+        XCTAssertTrue(approvals.isEmpty)
+        XCTAssertTrue(writes.isEmpty)
+        let allowed = await engine.act([write()], in: app)
+        XCTAssertEqual(allowed.completed, 1)
+    }
+
+    func testSecureFieldRefusesSetValueEvenWithApproval() async {
+        let ax = MockAX()
+        await ax.makeSecure()
+        let report = await ax.engine().act([write()], in: app)
+        XCTAssertEqual(report.failedIndex, 0)
+        XCTAssertTrue(report.reason?.contains("安全文本框") == true)
+        let writes = await ax.writes
+        XCTAssertTrue(writes.isEmpty)
     }
 
     func testDeniedActionNeverDispatched() async throws {

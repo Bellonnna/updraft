@@ -57,7 +57,8 @@ public struct UIElementInfo: Codable, Sendable, Equatable {
     /// Nesting among included controls. Non-interactive containers are flattened.
     public let depth: Int
     public let role: String
-    public let subrole, title, value, desc, identifier: String?
+    public let subrole, value, desc, identifier, url: String?
+    public internal(set) var title: String?
     public let frame: CGRect
     public let enabled, focused: Bool
     public let actions: [String]
@@ -65,7 +66,7 @@ public struct UIElementInfo: Codable, Sendable, Equatable {
     public init(index: Int, role: String, subrole: String? = nil, title: String? = nil,
                 value: String? = nil, desc: String? = nil, identifier: String? = nil,
                 frame: CGRect = .zero, enabled: Bool = true, focused: Bool = false, actions: [String] = [],
-                depth: Int = 0) {
+                depth: Int = 0, url: String? = nil) {
         self.index = index
         self.depth = depth
         self.role = role
@@ -78,6 +79,12 @@ public struct UIElementInfo: Codable, Sendable, Equatable {
         self.enabled = enabled
         self.focused = focused
         self.actions = actions
+        self.url = url
+    }
+
+    var isSecure: Bool { role == "AXSecureTextField" || subrole == "AXSecureTextField" }
+    func requireWritableValue() throws {
+        if isSecure { throw CUAError.failure("目标为安全文本框，已拒绝 AXSetValue") }
     }
 
     var label: String { [title, desc, identifier].compactMap { $0 }.joined(separator: " ") }
@@ -88,17 +95,19 @@ public struct AppState: Codable, Sendable {
     public let bundleID: String?
     public let name: String
     public let windowTitle: String?
+    public let windowID: UInt64?
     public let stateVersion: UInt64
     public let elements: [UIElementInfo]
     public let readMs: Double
     public let truncated: Bool
 
     public init(app: AppSummary, windowTitle: String?, stateVersion: UInt64,
-                elements: [UIElementInfo], readMs: Double = 0, truncated: Bool = false) {
+                elements: [UIElementInfo], readMs: Double = 0, truncated: Bool = false, windowID: UInt64? = nil) {
         pid = app.pid
         bundleID = app.bundleID
         name = app.name
         self.windowTitle = windowTitle
+        self.windowID = windowID
         self.stateVersion = stateVersion
         self.elements = elements
         self.readMs = readMs
@@ -172,6 +181,8 @@ public enum CUAError: Error, CustomStringConvertible, Sendable {
 /// Versions must identify a particular mapping of indices to live elements.
 /// dispatch receives resolved references only and must reject invalidated targets.
 public protocol AXBackend: Sendable {
+    func close() async
+    func secureInputEnabled() async -> Bool
     func listApps() -> [AppSummary]
     func read(_ app: AppSummary, maxElements: Int) async throws -> AppState
     /// nil means that this observation requires a full read.
@@ -186,6 +197,8 @@ public protocol AXBackend: Sendable {
 }
 
 public extension AXBackend {
+    func close() async {}
+    func secureInputEnabled() async -> Bool { false }
     func probe(_ e: Expectation, pid: pid_t, hint: ElementRef?) async throws -> Bool? { nil }
     func canReuse(_ ref: ElementRef, after hint: ElementRef, pid: pid_t) async throws -> Bool { false }
 }

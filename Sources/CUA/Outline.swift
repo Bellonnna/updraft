@@ -1,0 +1,188 @@
+import Foundation
+
+enum Outline {
+    static func describe(_ s: AppState, since previous: AppState?) -> String {
+        var lines = ["\(s.name) pid=\(s.pid) v=\(s.stateVersion) \(s.windowTitle ?? "")"]
+        let current = rows(s.elements)
+        if let previous, sameWindow(previous, s), let changes = delta(rows(previous.elements), current) {
+            lines += changes
+        } else {
+            lines += full(current)
+        }
+        if s.truncated { lines.append("…") }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func sameWindow(_ a: AppState, _ b: AppState) -> Bool {
+        guard a.pid == b.pid else { return false }
+        if let lhs = a.windowID, let rhs = b.windowID { return lhs == rhs }
+        return a.windowTitle == b.windowTitle
+    }
+
+    private static func nonblank(_ text: String?) -> String? {
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return text
+    }
+
+    static func staticLabel(_ e: UIElementInfo) -> String? {
+        guard e.role == "AXStaticText" else { return nil }
+        return nonblank(e.title) ?? (e.isSecure ? nil : nonblank(e.value))
+    }
+
+    private static let layout: Set<String> = [
+        "AXGroup", "AXSplitGroup", "AXScrollArea", "AXLayoutArea", "AXLayoutItem", "AXTabGroup"
+    ]
+
+    private struct Node {
+        let offset: Int
+        let parent: Int?
+        let depth: Int
+    }
+
+    // Keep the original offsets for the backend, even for unnumbered label nodes.
+    private static func nodes(_ elements: [UIElementInfo]) -> [Node] {
+        var stack = [Int]()
+        var result = [Node]()
+        for (i, e) in elements.enumerated() {
+            while let last = stack.last, elements[last].depth >= e.depth { stack.removeLast() }
+            if layout.contains(e.role), e.actions.isEmpty, nonblank(e.title) == nil { continue }
+            result.append(Node(offset: i, parent: stack.last, depth: stack.count))
+            if e.role != "AXStaticText" { stack.append(i) }
+        }
+        return result
+    }
+
+    static func labelSources(_ elements: [UIElementInfo]) -> [Int: Int] {
+        labelSources(elements, nodes(elements))
+    }
+
+    private static func labelSources(_ elements: [UIElementInfo], _ nodes: [Node]) -> [Int: Int] {
+        guard elements.contains(where: { $0.role == "AXStaticText" }) else { return [:] }
+        var sources = [Int: Int]()
+        let families = Dictionary(grouping: nodes, by: \.parent)
+        func needsLabel(_ i: Int) -> Bool {
+            elements[i].role != "AXStaticText" && nonblank(elements[i].title) == nil && sources[i] == nil
+        }
+        // A control's own text takes priority over a neighboring caption.
+        for (parent, children) in families where children.count == 1 {
+            if let parent, needsLabel(parent), staticLabel(elements[children[0].offset]) != nil {
+                sources[parent] = children[0].offset
+            }
+        }
+        for siblings in families.values {
+            for (i, node) in siblings.enumerated() where staticLabel(elements[node.offset]) != nil {
+                for j in [i + 1, i - 1] where siblings.indices.contains(j) && needsLabel(siblings[j].offset) {
+                    sources[siblings[j].offset] = node.offset
+                    break
+                }
+            }
+        }
+        return sources
+    }
+
+    private struct Row {
+        let element: UIElementInfo
+        let depth: Int
+        let title: String?
+        let value: String?
+        let url: String?
+
+        var prefix: String {
+            String(repeating: "  ", count: min(12, depth)) + "[\(element.index)] \(element.role)"
+        }
+
+        var line: String {
+            let e = element
+            var text = prefix
+            var fields = [title, e.desc, e.identifier, value]
+            if let url {
+                let label = title ?? nonblank(e.desc) ?? url
+                let caption = label.prefix(100).split(whereSeparator: \.isNewline).joined(separator: " ")
+                let target = url.split(whereSeparator: \.isNewline).joined(separator: "")
+                text += " [\(caption)](\(target))"
+                fields = [e.desc == label ? nil : e.desc, e.identifier]
+            }
+            for case let field? in fields where !field.isEmpty {
+                text += " " + String(field.prefix(100)).debugDescription
+            }
+            if e.focused { text += " *" }
+            if !e.enabled { text += " disabled" }
+            return text
+        }
+    }
+
+    private static func rows(_ elements: [UIElementInfo]) -> [Row] {
+        let tree = nodes(elements)
+        let sources = labelSources(elements, tree)
+        return tree.compactMap { node in
+            let e = elements[node.offset]
+            guard e.role != "AXStaticText" else { return nil }
+            let title = nonblank(e.title) ?? sources[node.offset].flatMap { staticLabel(elements[$0]) }
+            let value = e.isSecure ? nil : e.value
+            let url = e.role == "AXLink" ? nonblank(e.url) ?? nonblank(value) : nil
+            return Row(element: e, depth: node.depth, title: title, value: value, url: url)
+        }
+    }
+
+    private static func full(_ rows: [Row]) -> [String] {
+        var lines = [String]()
+        var i = 0
+        while i < rows.count {
+            let first = rows[i]
+            var end = i + 1
+            if first.title == nil {
+                while end < rows.count, rows[end].depth == first.depth,
+                      rows[end].element.role == first.element.role, rows[end].title == nil {
+                    end += 1
+                }
+            }
+            if end - i >= 5 {
+                lines.append("\(first.prefix) …×\(end - i)")
+            } else {
+                lines += rows[i..<end].map(\.line)
+            }
+            i = end
+        }
+        return lines
+    }
+
+    private struct Key: Hashable {
+        let role: String
+        let identifier, label, value, url: String?
+
+        init(_ row: Row, exact: Bool) {
+            role = row.element.role
+            identifier = nonblank(row.element.identifier)
+            label = identifier == nil ? row.title ?? row.element.desc : nil
+            value = exact ? row.value : nil
+            url = exact ? row.url : nil
+        }
+    }
+
+    private static func delta(_ old: [Row], _ new: [Row]) -> [String]? {
+        var used = Array(repeating: false, count: old.count)
+        var matches = [Int?](repeating: nil, count: new.count)
+        // Match unchanged duplicates first, then pair remaining controls in traversal order.
+        for exact in [true, false] {
+            var buckets = Dictionary(grouping: old.indices.reversed().filter { !used[$0] }) {
+                Key(old[$0], exact: exact)
+            }
+            for i in new.indices where matches[i] == nil {
+                if let j = buckets[Key(new[i], exact: exact)]?.popLast() {
+                    matches[i] = j
+                    used[j] = true
+                }
+            }
+        }
+        var changes = [String]()
+        for (i, row) in new.enumerated() {
+            if let j = matches[i] {
+                if row.value != old[j].value || row.url != old[j].url { changes.append("~ " + row.line) }
+            } else {
+                changes.append("+ " + row.line)
+            }
+        }
+        for j in old.indices where !used[j] { changes.append("- " + old[j].line) }
+        return changes.count * 5 > max(old.count, new.count) * 2 ? nil : changes
+    }
+}

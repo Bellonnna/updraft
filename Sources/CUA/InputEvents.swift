@@ -1,10 +1,11 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 
 /// CGEvent fallback for foreground applications. All points are global Quartz points.
 enum InputEvents {
     private enum Failure: Error, CustomStringConvertible {
-        case inactive, wrongTarget, invalidInput, unsupportedKey, creationFailed
+        case inactive, wrongTarget, invalidInput, unsupportedKey, creationFailed, secureInput, spacesTooLong
 
         var description: String {
             switch self {
@@ -13,6 +14,8 @@ enum InputEvents {
             case .invalidInput: "Invalid input event arguments"
             case .unsupportedKey: "Unsupported key or modifier in shortcut"
             case .creationFailed: "Could not create CGEvent"
+            case .secureInput: "系统处于安全输入状态（如密码框），已拒绝键盘注入"
+            case .spacesTooLong: "连续空格超过 20 个 UTF-16 码元，已拒绝文本注入"
             }
         }
     }
@@ -35,16 +38,25 @@ enum InputEvents {
         return hit
     }
 
+    static func checkKeyboardSafety(_ action: CUAAction, secure: Bool) throws {
+        guard secure else { return }
+        switch action {
+        case .typeText, .pressKey: throw Failure.secureInput
+        default: break
+        }
+    }
+
     static func post(_ action: CUAAction, pid: pid_t) throws {
+        try checkKeyboardSafety(action, secure: IsSecureEventInputEnabled())
         try requireActive(pid)
         switch action {
         case .pressKey(let combo):
             let key = try parse(combo)
-            try sendKey(key.code, flags: key.flags, pid: pid)
+            try sendKey(key.code, flags: key.flags, action: action, pid: pid)
         case .typeText(let text):
-            for chunk in unicodeChunks(text) {
+            for chunk in try unicodeChunks(text) {
                 try Task.checkCancellation()
-                try sendKey(0, text: chunk, pid: pid)
+                try sendKey(0, text: chunk, action: action, pid: pid)
             }
         case .click(let point, let button, let count):
             guard (1...3).contains(count) else { throw Failure.invalidInput }
@@ -73,18 +85,28 @@ enum InputEvents {
             try hitTest(from, pid: pid)
             try hitTest(to, pid: pid)
             let down = try mouse(.leftMouseDown, from)
-            let up = try mouse(.leftMouseUp, to)
-            let dx = to.x - from.x, dy = to.y - from.y
-            let segments = Int(max(1, min(120, ceil(hypot(dx, dy) / 8))))
-            down.postToPid(pid)
-            defer { up.postToPid(pid) }
-            for i in 1...segments {
-                let t = CGFloat(i) / CGFloat(segments)
-                let point = CGPoint(x: from.x + t * dx, y: from.y + t * dy)
+            let up = try mouse(.leftMouseUp, from)
+            try drag(from: from, to: to, down: { down.postToPid(pid) }, move: { point in
+                try requireActive(pid)
                 try mouse(.leftMouseDragged, point).postToPid(pid)
-            }
+                up.location = point
+            }, up: { up.postToPid(pid) })
         default:
             throw Failure.invalidInput
+        }
+    }
+
+    static func drag(from: CGPoint, to: CGPoint, down: () -> Void,
+                     move: (CGPoint) throws -> Void, up: () -> Void) throws {
+        let dx = to.x - from.x, dy = to.y - from.y
+        let segments = Int(max(1, min(120, ceil(hypot(dx, dy) / 8))))
+        try Task.checkCancellation()
+        down()
+        defer { up() }
+        for i in 1...segments {
+            try Task.checkCancellation()
+            let t = CGFloat(i) / CGFloat(segments)
+            try move(CGPoint(x: from.x + t * dx, y: from.y + t * dy))
         }
     }
 
@@ -97,23 +119,31 @@ enum InputEvents {
         return event
     }
 
-    // Leave room in the event's Unicode payload and never split a surrogate pair.
-    static func unicodeChunks(_ text: String) -> [[UInt16]] {
+    // Validate the entire payload before posting any events.
+    static func unicodeChunks(_ text: String) throws -> [[UInt16]] {
+        let limit = 20
         var chunks: [[UInt16]] = []
         var current: [UInt16] = []
+        var trailingSpaces = 0
         for scalar in text.unicodeScalars {
-            if current.count + scalar.utf16.count > 20 {
-                chunks.append(current)
-                current = []
+            let isSpace = scalar.properties.generalCategory == .spaceSeparator
+            let width = scalar.utf16.count
+            if current.count + width > limit {
+                // Carry an unfinished space run across the boundary as a unit.
+                let carry = isSpace ? trailingSpaces : 0
+                guard carry + width <= limit else { throw Failure.spacesTooLong }
+                chunks.append(Array(current.dropLast(carry)))
+                current = Array(current.suffix(carry))
             }
             current.append(contentsOf: scalar.utf16)
+            trailingSpaces = isSpace ? trailingSpaces + width : 0
         }
         if !current.isEmpty { chunks.append(current) }
         return chunks
     }
 
     private static func sendKey(_ code: CGKeyCode, flags: CGEventFlags = [],
-                                text: [UInt16] = [], pid: pid_t) throws {
+                                text: [UInt16] = [], action: CUAAction, pid: pid_t) throws {
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
         else { throw Failure.creationFailed }
@@ -125,6 +155,8 @@ enum InputEvents {
             up.keyboardSetUnicodeString(stringLength: text.count, unicodeString: text)
         }
         try requireActive(pid)
+        // Secure input can turn on between chunks. Always pair a posted down with its up.
+        try checkKeyboardSafety(action, secure: IsSecureEventInputEnabled())
         down.postToPid(pid)
         up.postToPid(pid)
     }

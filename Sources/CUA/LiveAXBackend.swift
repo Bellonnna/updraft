@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import Geometry
 
 /// Keep AX handles off the main actor. Only observer installation needs the main run loop.
@@ -8,13 +9,62 @@ public actor LiveAXBackend: AXBackend {
         let state: AppState
         let window: AXUIElement?
         let handles: [AXUIElement]
+        let labels: [Int: AXUIElement]
     }
     private var snapshot: Snapshot?
     private var version = UInt64.random(in: 1 ... (1 << 52))
+    private var windowID = UInt64.random(in: 1 ... (1 << 52))
+    private let writer: any AXAttributeWriter
+    private let idleTimeout: Duration
+    private let injectedTree: (@Sendable (AppSummary, Int) throws -> AppState)?
+    private var assertions: [pid_t: AXEnablementAssertion] = [:]
+    private var closed = false
 
-    public init() {
+    public init(attributeWriter: (any AXAttributeWriter)? = nil) {
+        writer = attributeWriter ?? SystemAXAttributeWriter()
+        idleTimeout = .seconds(60)
+        injectedTree = nil
         // AX applies a system-wide element's timeout to this client's subsequent requests.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.15)
+    }
+
+    init(attributeWriter: any AXAttributeWriter, idleTimeout: Duration = .seconds(60),
+         readTree: @escaping @Sendable (AppSummary, Int) throws -> AppState) {
+        writer = attributeWriter
+        self.idleTimeout = idleTimeout
+        injectedTree = readTree
+    }
+
+    public func close() async {
+        closed = true
+        snapshot = nil
+        assertions.removeAll()
+    }
+
+    public func secureInputEnabled() async -> Bool { IsSecureEventInputEnabled() }
+
+    private func touch(_ pid: pid_t) {
+        assertions[pid]?.lastUse = .now
+    }
+
+    // Keep just one sleeper per pid. Probes only advance lastUse.
+    private func armExpiry(_ pid: pid_t) {
+        guard let entry = assertions[pid] else { return }
+        let deadline = entry.lastUse.advanced(by: idleTimeout)
+        entry.timer = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) }
+            catch { return }
+            await self?.expire(pid)
+        }
+    }
+
+    private func expire(_ pid: pid_t) {
+        guard !Task.isCancelled, let entry = assertions[pid] else { return }
+        if entry.lastUse.duration(to: .now) >= idleTimeout {
+            assertions[pid] = nil
+        } else {
+            armExpiry(pid)
+        }
     }
 
     public nonisolated func listApps() -> [AppSummary] {
@@ -57,10 +107,10 @@ public actor LiveAXBackend: AXBackend {
     private static let fields = [
         kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXValueAttribute,
         kAXDescriptionAttribute, kAXIdentifierAttribute, kAXPositionAttribute, kAXSizeAttribute,
-        kAXEnabledAttribute, kAXFocusedAttribute, "AXHidden", kAXMinimizedAttribute
+        kAXEnabledAttribute, kAXFocusedAttribute, "AXHidden", kAXMinimizedAttribute, kAXURLAttribute
     ]
     private static let editable: Set<String> = [
-        "AXTextArea", "AXTextField", "AXComboBox", "AXSlider", "AXPopUpButton", "AXCheckBox",
+        "AXTextArea", "AXTextField", "AXSecureTextField", "AXComboBox", "AXSlider", "AXPopUpButton", "AXCheckBox",
         "AXRadioButton", "AXButton", "AXLink", "AXMenuButton", "AXIncrementor", "AXTab"
     ]
 
@@ -74,12 +124,13 @@ public actor LiveAXBackend: AXBackend {
 
     private func info(_ fields: [AnyObject], at index: Int, actions: [String], depth: Int = 0) -> UIElementInfo {
         let subrole = fields[1] as? String
-        let secure = subrole == "AXSecureTextField"
+        let secure = subrole == "AXSecureTextField" || fields[0] as? String == "AXSecureTextField"
         let value = secure ? nil : (fields[3] as? String ?? (fields[3] as? NSNumber)?.stringValue)
         return UIElementInfo(index: index, role: fields[0] as? String ?? "", subrole: subrole,
             title: fields[2] as? String, value: value.map { String($0.prefix(160)) },
             desc: fields[4] as? String, identifier: fields[5] as? String, frame: frame(fields),
-            enabled: fields[8] as? Bool ?? true, focused: fields[9] as? Bool ?? false, actions: actions, depth: depth)
+            enabled: fields[8] as? Bool ?? true, focused: fields[9] as? Bool ?? false, actions: actions, depth: depth,
+            url: (fields[12] as? URL)?.absoluteString ?? fields[12] as? String)
     }
 
     private func actionNames(_ node: AXUIElement) throws -> [String] {
@@ -105,7 +156,9 @@ public actor LiveAXBackend: AXBackend {
             && displays.contains { $0.frame.intersects(rect) }
         var element: UIElementInfo?
         if visible, !root, !role.isEmpty {
-            if let selector {
+            if role == "AXStaticText" {
+                if selector == nil { element = info(values, at: -1, actions: [], depth: depth) }
+            } else if let selector {
                 let candidate = info(values, at: index, actions: [])
                 if selector.matches(candidate) {
                     if Self.editable.contains(role) || candidate.focused {
@@ -126,26 +179,57 @@ public actor LiveAXBackend: AXBackend {
             guard visible else { return (title, element, clip, []) }
             nextClip = clip?.intersection(rect) ?? rect
         }
-        if let children = values[12] as? [AXUIElement] ?? values[13] as? [AXUIElement] {
+        let childrenValue = values[Self.fields.count + 1]
+        if let children = values[Self.fields.count] as? [AXUIElement] ?? childrenValue as? [AXUIElement] {
             return (title, element, nextClip, children)
         }
         var error = AXError.success
-        if CFGetTypeID(values[13]) == AXValueGetTypeID(),
-           AXValueGetValue(values[13] as! AXValue, .axError, &error),
+        if CFGetTypeID(childrenValue) == AXValueGetTypeID(),
+           AXValueGetValue(childrenValue as! AXValue, .axError, &error),
            error != .attributeUnsupported && error != .noValue {
             return (title, element, nextClip, nil)
         }
         return (title, element, nextClip, [])
     }
 
-    public func read(_ app: AppSummary, maxElements: Int) throws -> AppState {
+    public func read(_ app: AppSummary, maxElements: Int) async throws -> AppState {
+        try Task.checkCancellation()
+        guard !closed else { throw CUAError.failure("CUA 已关闭") }
+        guard injectedTree != nil || AXIsProcessTrusted() else { throw CUAError.failure("未授予辅助功能权限") }
         let start = ContinuousClock.now
-        guard AXIsProcessTrusted() else { throw CUAError.failure("未授予辅助功能权限") }
+        let pid = app.pid
+        let identity = writer.identity(pid: pid)
+        if assertions[pid]?.identity != identity {
+            assertions[pid] = nil
+            if snapshot?.state.pid == pid { snapshot = nil }
+            if let identity {
+                let entry = AXEnablementAssertion(pid: pid, identity: identity, writer: writer)
+                assertions[pid] = entry
+                armExpiry(pid)
+            }
+        }
+        touch(pid)
+        defer { touch(pid) }
+        while true {
+            let state = try injectedTree?(app, maxElements) ?? readTree(app, maxElements: maxElements, start: start)
+            guard state.elements.count <= 2, maxElements > 2,
+                  let until = assertions[pid]?.warmupDeadline, ContinuousClock.now < until else {
+                assertions[pid]?.warmupDeadline = nil
+                return state
+            }
+            try await Task.sleep(until: min(until, .now + .milliseconds(50)), clock: .continuous)
+            guard !closed, writer.identity(pid: pid) == identity else { throw CUAError.stale }
+        }
+    }
+
+    private func readTree(_ app: AppSummary, maxElements: Int, start: ContinuousClock.Instant) throws -> AppState {
         let root = try window(app.pid)
         let displays = try DisplayLayout.current().displays
         var title: String?
         var elements = [UIElementInfo]()
         var handles = [AXUIElement]()
+        var outline = [UIElementInfo]()
+        var sources = [AXUIElement]()
         var stack: [(AXUIElement, CGRect?, Int)] = root.map { [($0, nil, 0)] } ?? []
         var visited = Set<AXUIElement>()
         var incomplete = false
@@ -157,12 +241,24 @@ public actor LiveAXBackend: AXBackend {
                                    selector: nil, index: handles.count, depth: depth)
             if visited.count == 1 { title = item.title }
             if let element = item.element {
+                outline.append(element)
+                sources.append(node)
+            }
+            let numbered = (item.element?.index ?? -1) >= 0
+            if numbered, let element = item.element {
                 elements.append(element)
                 handles.append(node)
             }
             guard let children = item.children else { incomplete = true; continue }
-            let childDepth = item.element == nil ? depth : depth + 1
+            let childDepth = numbered ? depth + 1 : depth
             for child in children.reversed() { stack.append((child, item.clip, childDepth)) }
+        }
+        var labels = [Int: AXUIElement]()
+        for (target, source) in Outline.labelSources(outline) {
+            let index = outline[target].index
+            guard elements.indices.contains(index), let label = Outline.staticLabel(outline[source]) else { continue }
+            elements[index].title = label
+            labels[index] = sources[source]
         }
         // Stable only while numbered handles still denote the same controls in the same window.
         // Expanding a capped read leaves all previously issued indices valid.
@@ -170,14 +266,25 @@ public actor LiveAXBackend: AXBackend {
             old.state.pid == app.pid && old.window == root && old.handles.count <= handles.count &&
             zip(old.handles, handles).allSatisfy { CFEqual($0, $1) } &&
             zip(old.state.elements, elements).allSatisfy { a, b in
-                a.role == b.role && a.identifier == b.identifier && a.title == b.title && a.desc == b.desc
+                a.role == b.role && a.subrole == b.subrole && a.identifier == b.identifier &&
+                a.title == b.title && a.desc == b.desc && a.url == b.url
             }
         } ?? false
         if !sameMapping { version &+= 1 }
+        if snapshot?.state.pid != app.pid || snapshot?.window != root { windowID &+= 1 }
         let state = AppState(app: app, windowTitle: title, stateVersion: version, elements: elements,
-                             readMs: start.duration(to: .now).millisecondsDouble, truncated: incomplete)
-        snapshot = Snapshot(state: state, window: root, handles: handles)
+                             readMs: start.duration(to: .now).millisecondsDouble, truncated: incomplete, windowID: windowID)
+        snapshot = Snapshot(state: state, window: root, handles: handles, labels: labels)
         return state
+    }
+
+    private func currentInfo(_ fields: [AnyObject], prior: UIElementInfo) throws -> UIElementInfo {
+        var current = info(fields, at: prior.index, actions: prior.actions, depth: prior.depth)
+        if let label = snapshot?.labels[prior.index],
+           current.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            current.title = try Outline.staticLabel(info(attributes(label, Self.fields), at: -1, actions: []))
+        }
+        return current
     }
 
     private func lookup(_ ref: ElementRef, pid: pid_t) throws -> (AXUIElement, UIElementInfo) {
@@ -194,12 +301,15 @@ public actor LiveAXBackend: AXBackend {
 
     public func probe(_ e: Expectation, pid: pid_t, hint: ElementRef?) async throws -> Bool? {
         try Task.checkCancellation()
+        touch(pid)
         do {
             switch e {
             case .none: return true
             case .focused(let selector):
                 guard let node = try focused(kAXFocusedUIElementAttribute, pid: pid) else { return nil }
-                return try selector.matches(info(attributes(node, Self.fields), at: -1, actions: []))
+                let candidate = try info(attributes(node, Self.fields), at: -1, actions: [])
+                if selector.matches(candidate) { return true }
+                return selector.titleContains == nil ? false : nil
             case .windowTitleContains(let part):
                 guard let root = try focused(kAXFocusedWindowAttribute, pid: pid) else { return nil }
                 let title = try attributes(root, [kAXTitleAttribute])[0] as? String
@@ -207,13 +317,13 @@ public actor LiveAXBackend: AXBackend {
             case .valueEquals(let selector, let text), .selectedTextEquals(let selector, let text):
                 guard let hint else { return nil }
                 let (node, prior) = try lookup(hint, pid: pid)
-                guard prior.subrole != "AXSecureTextField" else { return nil }
+                guard !prior.isSecure else { return nil }
                 let selected: Bool
                 if case .selectedTextEquals = e { selected = true } else { selected = false }
                 let fields = selected ? Self.fields + [kAXSelectedTextAttribute] : Self.fields
                 let values = try attributes(node, fields)
-                let current = info(values, at: hint.index, actions: [])
-                guard current.subrole != "AXSecureTextField", selector.matches(current),
+                let current = try currentInfo(values, prior: prior)
+                guard !current.isSecure, selector.matches(current),
                       values[10] as? Bool != true else { return nil }
                 let full = values[selected ? Self.fields.count : 3]
                 guard let value = full as? String ?? (full as? NSNumber)?.stringValue else { return nil }
@@ -252,18 +362,20 @@ public actor LiveAXBackend: AXBackend {
                 queue.append((child, item.clip))
             }
         }
-        return truncated ? nil : false
+        // A negative title match may miss a static label paired only by the full walk.
+        return truncated || selector.titleContains != nil ? nil : false
     }
 
     public func canReuse(_ ref: ElementRef, after hint: ElementRef, pid: pid_t) async throws -> Bool {
+        touch(pid)
         guard let snapshot, let root = snapshot.window, try window(pid) == root else { return false }
         for candidate in Set([hint, ref]) {
             guard let (node, old) = try? lookup(candidate, pid: pid),
                   let fields = try? attributes(node, Self.fields + [kAXWindowAttribute]),
                   CFEqual(fields[Self.fields.count], root), fields[10] as? Bool != true else { return false }
-            let now = info(fields, at: candidate.index, actions: old.actions, depth: old.depth)
+            guard let now = try? currentInfo(fields, prior: old) else { return false }
             guard old.role == now.role, old.subrole == now.subrole, old.identifier == now.identifier,
-                  old.title == now.title, old.desc == now.desc else { return false }
+                  old.title == now.title, old.desc == now.desc, old.url == now.url else { return false }
             // dispatch performs the final value/frame check against this snapshot.
             if candidate == ref && (now.enabled != old.enabled || now.frame != old.frame || now.value != old.value) {
                 return false
@@ -273,11 +385,12 @@ public actor LiveAXBackend: AXBackend {
     }
 
     public func hitTest(_ point: CGPoint, pid: pid_t) throws -> UIElementInfo? {
+        touch(pid)
         let hit = try InputEvents.hitTest(point, pid: pid)
         if let snapshot, snapshot.state.pid == pid,
            let index = snapshot.handles.firstIndex(where: { CFEqual($0, hit) }) {
             let old = snapshot.state.elements[index]
-            let current = try info(attributes(hit, Self.fields), at: index, actions: old.actions, depth: old.depth)
+            let current = try currentInfo(attributes(hit, Self.fields), prior: old)
             guard old == current else { throw CUAError.stale }
             return current
         }
@@ -285,8 +398,9 @@ public actor LiveAXBackend: AXBackend {
     }
 
     public func textEquals(_ ref: ElementRef, pid: pid_t, text: String, selected: Bool) throws -> Bool {
+        touch(pid)
         let (node, e) = try lookup(ref, pid: pid)
-        guard e.subrole != "AXSecureTextField" else { return false }
+        guard !e.isSecure else { return false }
         let key = selected ? kAXSelectedTextAttribute : kAXValueAttribute
         let value = try attributes(node, [key])[0]
         return (value as? String ?? (value as? NSNumber)?.stringValue) == text
@@ -297,6 +411,7 @@ public actor LiveAXBackend: AXBackend {
 
     public func observe(pid: pid_t, ref: ElementRef?, notify: @escaping @Sendable () -> Void)
         async -> @Sendable () async -> Void {
+        touch(pid)
         let target = ref.flatMap { try? lookup($0, pid: pid).0 }
         let targets = ObserverTargets(nodes: [snapshot?.window, target].compactMap { $0 })
         let subscription = await MainActor.run {
@@ -307,13 +422,16 @@ public actor LiveAXBackend: AXBackend {
 
     public func dispatch(_ action: CUAAction, pid: pid_t) throws {
         try Task.checkCancellation()
+        touch(pid)
         guard let snapshot, snapshot.state.pid == pid, try window(pid) == snapshot.window else {
             throw CUAError.stale
         }
         func validated(_ ref: ElementRef) throws -> AXUIElement {
             let (node, prior) = try lookup(ref, pid: pid)
-            let now = info(try attributes(node, Self.fields), at: ref.index, actions: prior.actions)
+            let now = try currentInfo(attributes(node, Self.fields), prior: prior)
+            if case .setValue = action { try now.requireWritableValue() }
             guard now.enabled, now.role == prior.role, now.identifier == prior.identifier,
+                  now.subrole == prior.subrole, now.url == prior.url,
                   now.label == prior.label, now.frame == prior.frame, now.value == prior.value else {
                 throw CUAError.stale
             }

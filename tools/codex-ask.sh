@@ -1,37 +1,112 @@
 #!/bin/zsh
 # Send one round to the shared Codex collaboration thread.
-# usage: tools/codex-ask.sh <round-name> <prompt-file>
-# exit 0 = ok, 42 = usage limit hit (see .collab/<round>.limit), other = error
+# usage: tools/codex-ask.sh [--wait-on-limit] <round-name> <prompt-file>
+# exit 0 = ok, 42 = usage limit hit (see .collab/<round>.limit), 43 = weekly guard,
+#      44 = new thread needed but .collab/handoff.md is missing, other = error
+#
+# KV-cache rules (why this script is strict):
+#  - One long-lived thread, resumed every round: the provider can reuse the cached prefix.
+#  - Model / effort / sandbox are pinned per thread (.collab/thread_config). Changing them
+#    mid-thread invalidates the cache, so we refuse unless CODEX_ALLOW_CONFIG_CHANGE=1.
+#  - Prompts are short deltas that point at files by path; never paste big files.
+#  - After CODEX_THREAD_MAX_HOURS (default 24) the cache has expired anyway and the history
+#    is long, so we start a NEW thread (not a rebuild) whose first message is .collab/handoff.md + the round.
 set -u
 ROOT="${0:A:h:h}"
 CODEX="/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 MODEL="${CODEX_MODEL:-gpt-6.3-astra}"
 EFFORT="${CODEX_EFFORT:-high}"
+MAX_HOURS="${CODEX_THREAD_MAX_HOURS:-24}"
+WAIT_ON_LIMIT=0
+if [[ "${1:-}" == "--wait-on-limit" ]]; then WAIT_ON_LIMIT=1; shift; fi
 ROUND="$1"; PROMPT_FILE="$2"
-mkdir -p "$ROOT/.collab"
-OUT="$ROOT/.collab/$ROUND.out.md"; EV="$ROOT/.collab/$ROUND.jsonl"
-THREAD_FILE="$ROOT/.collab/thread_id"
+C="$ROOT/.collab"; mkdir -p "$C"
+OUT="$C/$ROUND.out.md"; EV="$C/$ROUND.jsonl"; ERR="$C/$ROUND.err"
+THREAD_FILE="$C/thread_id"; STARTED_FILE="$C/thread_started"; CONFIG_FILE="$C/thread_config"
 cd "$ROOT"
-# Weekly-quota guard: keep headroom for the user's own Codex use.
+
+rollouts() { ls -t "$HOME"/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -5 }
+
+weekly_used() {
+  for f in ${(f)"$(rollouts)"}; do tail -n 300 "$f" | grep -o '"secondary":{"used_percent":[0-9.]*' | tail -1; done \
+    | grep -o '[0-9.]*$' | sort -n | tail -1
+}
+
+# Latest reset epoch of any exhausted window (primary or secondary), from rollout rate_limits.
+reset_epoch() {
+  local f; f=$(rollouts | head -1)
+  tail -n 400 "$f" | grep -o '"\(primary\|secondary\)":{"used_percent":[0-9.]*,"window_minutes":[0-9]*,"resets_at":[0-9]*' \
+    | awk -F'[:,]' '{u=$3; r=$NF; if (u>=99.5 && r>m) m=r} END {print m+0}'
+}
+
 WEEKLY_MAX="${CODEX_WEEKLY_MAX:-85}"
-latest=$(ls -t "$HOME"/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -5)
-weekly=$(for f in ${(f)latest}; do tail -n 300 "$f" | grep -o '"secondary":{"used_percent":[0-9.]*' | tail -1; done | grep -o '[0-9.]*$' | sort -n | tail -1)
+weekly=$(weekly_used)
 if [[ -n "$weekly" ]] && (( ${weekly%.*} >= WEEKLY_MAX )); then
   echo "WEEKLY_GUARD: Codex weekly usage ${weekly}% >= ${WEEKLY_MAX}%, not sending."; exit 43
 fi
-common=(-m "$MODEL" -c "model_reasoning_effort=\"$EFFORT\"" --json -o "$OUT" --skip-git-repo-check -c sandbox_mode="workspace-write" -c approval_policy="never")
-if [[ -s "$THREAD_FILE" ]]; then
-  "$CODEX" exec resume "$(cat "$THREAD_FILE")" "${common[@]}" - < "$PROMPT_FILE" > "$EV" 2>"$ROOT/.collab/$ROUND.err"
-  rc=$?
-else
-  "$CODEX" exec -C "$ROOT" "${common[@]}" - < "$PROMPT_FILE" > "$EV" 2>"$ROOT/.collab/$ROUND.err"
-  rc=$?
-  tid=$(grep -m1 -o '"thread_id":"[^"]*"' "$EV" | cut -d'"' -f4)
-  [[ -n "$tid" ]] && echo "$tid" > "$THREAD_FILE"
+
+# --- thread lifecycle -------------------------------------------------------
+fingerprint="$MODEL|$EFFORT|workspace-write|never"
+now=$(date +%s)
+if [[ -s "$THREAD_FILE" && ! -s "$STARTED_FILE" ]]; then
+  # Backfill the start time from the thread's rollout file (first record timestamp).
+  rf=$(ls "$HOME"/.codex/sessions/*/*/*/rollout-*"$(cat "$THREAD_FILE")".jsonl 2>/dev/null | head -1)
+  ts=$( [[ -n "$rf" ]] && head -c 400 "$rf" | grep -o '"timestamp":"[^"]*"' | head -1 | cut -d'"' -f4 )
+  [[ -n "$ts" ]] && date -j -u -f "%Y-%m-%dT%H:%M:%S" "${ts%%.*}" +%s > "$STARTED_FILE" 2>/dev/null
 fi
-if grep -qiE 'usage_limit|usage limit|rate_limit_exceeded' "$EV" "$ROOT/.collab/$ROUND.err" 2>/dev/null; then
-  grep -ohiE "try again at [^\".]*" "$EV" "$ROOT/.collab/$ROUND.err" | head -1 > "$ROOT/.collab/$ROUND.limit"
-  echo "USAGE_LIMIT: $(cat "$ROOT/.collab/$ROUND.limit")"; exit 42
+[[ -s "$THREAD_FILE" && ! -s "$CONFIG_FILE" ]] && echo "$fingerprint" > "$CONFIG_FILE"
+
+new_thread=0
+if [[ ! -s "$THREAD_FILE" ]]; then
+  new_thread=1
+elif [[ -s "$STARTED_FILE" ]] && (( now - $(cat "$STARTED_FILE") > MAX_HOURS * 3600 )); then
+  echo "THREAD_EXPIRED: thread $(cat "$THREAD_FILE") is older than ${MAX_HOURS}h; starting a NEW thread seeded with .collab/handoff.md."
+  new_thread=1
+elif [[ "$(cat "$CONFIG_FILE")" != "$fingerprint" && "${CODEX_ALLOW_CONFIG_CHANGE:-0}" != "1" ]]; then
+  echo "CONFIG_CHANGED: thread was $(cat "$CONFIG_FILE"), now $fingerprint. This breaks the KV cache;"
+  echo "set CODEX_ALLOW_CONFIG_CHANGE=1 to proceed or CODEX_THREAD_MAX_HOURS=0 to start a new thread."; exit 2
+fi
+
+SEND_FILE="$PROMPT_FILE"
+if (( new_thread )) && [[ -s "$THREAD_FILE" ]]; then
+  [[ -s "$C/handoff.md" ]] || { echo "HANDOFF_MISSING: write .collab/handoff.md first."; exit 44; }
+  echo "$(cat "$THREAD_FILE") $(cat "$STARTED_FILE" 2>/dev/null) retired=$now" >> "$C/threads.log"
+  SEND_FILE="$C/$ROUND.firstmsg.md"
+  { cat "$C/handoff.md"; printf '\n\n---\n\n# 本轮任务\n\n'; cat "$PROMPT_FILE"; } > "$SEND_FILE"
+  : > "$THREAD_FILE"
+fi
+
+common=(-m "$MODEL" -c "model_reasoning_effort=\"$EFFORT\"" --json -o "$OUT" --skip-git-repo-check
+        -c sandbox_mode="workspace-write" -c approval_policy="never")
+
+run_once() {
+  if [[ -s "$THREAD_FILE" ]]; then
+    "$CODEX" exec resume "$(cat "$THREAD_FILE")" "${common[@]}" - < "$SEND_FILE" > "$EV" 2>"$ERR"
+    rc=$?
+  else
+    "$CODEX" exec -C "$ROOT" "${common[@]}" - < "$SEND_FILE" > "$EV" 2>"$ERR"
+    rc=$?
+    tid=$(grep -m1 -o '"thread_id":"[^"]*"' "$EV" | cut -d'"' -f4)
+    if [[ -n "$tid" ]]; then
+      echo "$tid" > "$THREAD_FILE"; date +%s > "$STARTED_FILE"; echo "$fingerprint" > "$CONFIG_FILE"
+    fi
+  fi
+}
+
+limited() { grep -qiE 'usage_limit|usage limit|rate_limit_exceeded' "$EV" "$ERR" 2>/dev/null }
+
+run_once
+if limited && (( WAIT_ON_LIMIT )); then
+  r=$(reset_epoch); (( r > 0 )) || r=$(( $(date +%s) + 3600 ))
+  wait_s=$(( r - $(date +%s) + 120 )); (( wait_s < 60 )) && wait_s=60
+  echo "USAGE_LIMIT: sleeping ${wait_s}s until $(date -r $(( r + 120 )) '+%m-%d %H:%M') then retrying once."
+  caffeinate -i -t "$wait_s" & sleep "$wait_s"
+  run_once
+fi
+if limited; then
+  grep -ohiE "try again at [^\".]*" "$EV" "$ERR" | head -1 > "$C/$ROUND.limit"
+  r=$(reset_epoch); (( r > 0 )) && echo "resets_at=$r ($(date -r "$r" '+%m-%d %H:%M'))" >> "$C/$ROUND.limit"
+  echo "USAGE_LIMIT: $(cat "$C/$ROUND.limit")"; exit 42
 fi
 echo "exit=$rc thread=$(cat "$THREAD_FILE" 2>/dev/null)"
 echo "----- codex reply -----"; cat "$OUT" 2>/dev/null
