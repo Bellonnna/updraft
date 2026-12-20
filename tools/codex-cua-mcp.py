@@ -6,8 +6,8 @@ ephemeral thread, and forwards MCP `tools/call` to `mcpServer/tool/call`. No
 model turn runs, so no Codex tokens are spent.
 
 Per-app approval requests (elicitations) are shown to the user as a native
-dialog. This script never approves anything by itself; no answer within
-120 s counts as decline.
+dialog (拒绝 / 仅这次 / 始终允许 when Codex offers persistence). This script
+never approves anything by itself; no answer within 120 s counts as decline.
 
 Timings go to ~/Library/Logs/Updraft/codex-cua-mcp.log (one line per call).
 Usage: codex-cua-mcp.py            # MCP server on stdio
@@ -28,18 +28,19 @@ def log(msg):
         f.write(time.strftime("%H:%M:%S ") + msg + "\n")
 
 
-def ask_user(text):
-    """Native dialog; returns True only if the user clicks 允许."""
+def ask_user(text, allow_always=False):
+    """Native dialog. Returns "always", "once" or None (declined / no answer within 120 s)."""
+    buttons = '{"拒绝", "仅这次", "始终允许"}' if allow_always else '{"拒绝", "仅这次"}'
     script = ('activate\n'
               'display dialog item 1 of argv with title "Codex 电脑操作请求授权" '
-              'buttons {"拒绝", "允许"} default button "拒绝" giving up after 120\n'
+              f'buttons {buttons} default button "拒绝" giving up after 120\n'
               'return button returned of result')
     try:
         out = subprocess.run(["osascript", "-e", "on run argv", "-e", script, "-e", "end run", text],
                              capture_output=True, text=True, timeout=130).stdout.strip()
     except Exception:
-        return False
-    return out == "允许"
+        return None
+    return {"始终允许": "always", "仅这次": "once"}.get(out)
 
 
 class AppServer:
@@ -86,9 +87,11 @@ class AppServer:
         if m == "mcpServer/elicitation/request":
             text = f'{p.get("serverName", "computer-use")}：{p.get("message") or json.dumps(p, ensure_ascii=False)[:400]}'
             log("elicitation params " + json.dumps(p, ensure_ascii=False)[:1500])
-            ok = ask_user(text)
-            log(f"elicitation user={'accept' if ok else 'decline'} {text[:120]}")
-            result = {"action": "accept" if ok else "decline", "content": {} if ok else None, "_meta": None}
+            persist = ((p.get("_meta") or {}).get("persist")) or []
+            choice = ask_user(text, allow_always="always" in persist)
+            log(f"elicitation user={choice or 'decline'} {text[:120]}")
+            result = {"action": "accept" if choice else "decline", "content": {} if choice else None,
+                      "_meta": {"persist": "always"} if choice == "always" else None}
         else:
             log(f"declined server request {m}")
             result = {"decision": "decline"}
