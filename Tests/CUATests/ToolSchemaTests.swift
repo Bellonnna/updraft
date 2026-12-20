@@ -59,3 +59,10 @@ import Testing
         #expect((item["properties"] as! [String: Any])["action"] == nil)
     }
 }
+
+@Suite struct ReturnStateTests {
+    @Test func defaultsOnAndCanBeDisabled() {
+        #expect(CUAToolSchema.returnState([:]))
+        #expect(!CUAToolSchema.returnState(["return_state": false]))
+    }
+}

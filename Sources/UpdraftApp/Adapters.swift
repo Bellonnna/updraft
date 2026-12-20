@@ -202,7 +202,11 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
                 box.set(lease)
                 defer { box.set(nil); Task { await leases.release(lease) } }
                 let r = await engine.act(Array(steps.prefix(5)), in: target)
-                return out(CUAToolSchema.reportText(r, total: min(5, steps.count)), r.failedIndex != nil)
+                var text = CUAToolSchema.reportText(r, total: min(5, steps.count))
+                if CUAToolSchema.returnState(a), let s = try? await engine.state(of: target, maxElements: 200) {
+                    text += "\n\n当前状态 version=\(s.stateVersion)\n" + engine.describe(s)
+                }
+                return out(text, r.failedIndex != nil)
             default:
                 return out("未知工具 \(name)", true)
             }

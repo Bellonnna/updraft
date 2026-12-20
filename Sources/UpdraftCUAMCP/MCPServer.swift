@@ -119,7 +119,12 @@ final class MCPServer: @unchecked Sendable {
                 if let why = deniedReason(CUAToolSchema.app(app)) { return (why, true) }
                 let steps = try CUAToolSchema.steps(a["steps"])
                 let r = await engine.act(steps, in: CUAToolSchema.app(app))
-                return (CUAToolSchema.reportText(r, total: steps.count), r.failedIndex != nil)
+                var text = CUAToolSchema.reportText(r, total: steps.count)
+                if CUAToolSchema.returnState(a),
+                   let s = try? await engine.state(of: CUAToolSchema.app(app), maxElements: 200) {
+                    text += "\n\n当前状态 version=\(s.stateVersion)\n" + engine.describe(s)
+                }
+                return (text, r.failedIndex != nil)
             default:
                 return ("未知工具 \(name)", true)
             }

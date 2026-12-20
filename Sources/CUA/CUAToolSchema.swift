@@ -29,10 +29,12 @@ public enum CUAToolSchema {
              尽量一次提交多步并写上 expect，这比逐步调用快得多。优先用 press/set_value（辅助功能直达，不动鼠标）。\
              定位元素：index+version（来自 get_app_state），或 selector；click 可以给元素，也可以给坐标 x/y。\
              例：[{"type":"click","selector":{"role":"AXTextArea"}},{"type":"type_text","value":"你好"},\
-             {"type":"press_key","value":"cmd+s"}]
+             {"type":"press_key","value":"cmd+s"}]。\
+             返回结果末尾附带执行后的最新界面状态（新的 version），可以直接用它规划下一批动作，不需要再调用 get_app_state。
              """,
              "inputSchema": ["type": "object", "required": ["app", "steps"], "properties": [
                 "app": ["type": "string"],
+                "return_state": ["type": "boolean", "default": true, "description": "结果末尾附带最新界面状态"],
                 "steps": ["type": "array", "items": ["type": "object", "required": ["type"], "properties": [
                     "type": ["type": "string", "enum": ["press", "set_value", "focus", "click", "type_text",
                                                        "press_key", "scroll", "drag", "ax_action"]],
@@ -161,6 +163,9 @@ public enum CUAToolSchema {
                            timeoutMs: (s["timeout_ms"] as? NSNumber)?.intValue ?? 1500)
         }
     }
+
+    /// Whether `act` should append the post-action state (default on: saves the model a get_app_state round trip).
+    public static func returnState(_ a: [String: Any]) -> Bool { (a["return_state"] as? Bool) ?? true }
 
     public static func reportText(_ r: ActReport, total: Int) -> String {
         var lines = ["完成 \(r.completed)/\(total) 步"]
