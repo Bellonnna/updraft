@@ -82,13 +82,27 @@ public struct DisplayLayout: Sendable {
     public var layoutVersion: UInt64 { primary.layoutVersion }
 
     public static func current() throws -> DisplayLayout {
+        // Sleeping displays are online but not "active"; with every display asleep (user away, night)
+        // the active list is empty. Fall back to the online list so the layout stays valid.
         var count: UInt32 = 0
         let query = CGGetActiveDisplayList(0, nil, &count)
         guard query == .success else { throw GeometryError.displayQueryFailed(query) }
-        guard count > 0 else { throw GeometryError.invalidLayout }
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        let result = CGGetActiveDisplayList(count, &ids, &count)
-        guard result == .success else { throw GeometryError.displayQueryFailed(result) }
+        var ids: [CGDirectDisplayID]
+        if count > 0 {
+            ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+            let result = CGGetActiveDisplayList(count, &ids, &count)
+            guard result == .success else { throw GeometryError.displayQueryFailed(result) }
+        } else {
+            let q = CGGetOnlineDisplayList(0, nil, &count)
+            guard q == .success else { throw GeometryError.displayQueryFailed(q) }
+            guard count > 0 else { throw GeometryError.invalidLayout }
+            ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+            let result = CGGetOnlineDisplayList(count, &ids, &count)
+            guard result == .success else { throw GeometryError.displayQueryFailed(result) }
+            // Mirrored secondaries share the primary's pixels; keep one per mirror set.
+            ids = ids.prefix(Int(count)).filter { CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }
+            count = UInt32(ids.count)
+        }
         let screens = try ids.prefix(Int(count)).map { id in
             guard let mode = CGDisplayCopyDisplayMode(id), mode.width > 0 else {
                 throw GeometryError.invalidLayout

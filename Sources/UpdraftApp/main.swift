@@ -25,9 +25,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var toggleItem: NSMenuItem!
     private var wakeListener: Task<Void, Never>?
     private var voiceListener: Task<Void, Never>?
-    /// Local context ledger; long-term notes persist next to waiting tasks (0600).
-    private let ledger = ContextLedger(notesURL:
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    /// `--selftest`: scripted synthetic speech through the real controller, muted, logged to selftest.log.
+    private let selftest = CommandLine.arguments.contains("--selftest")
+    /// Boot steps and failures that otherwise only show as a toast (~/Library/Logs/Updraft/app.log).
+    private let appLog = AppLog(name: "app", truncate: true)
+    /// Local context ledger; long-term notes persist next to waiting tasks (0600). The self-test uses a temp file.
+    private let ledger = ContextLedger(notesURL: CommandLine.arguments.contains("--selftest")
+        ? FileManager.default.temporaryDirectory.appendingPathComponent("updraft-selftest-notes.json")
+        : FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Updraft/notes.json"))
     private var warnedWakeWords = false
 
@@ -87,7 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         await hub.register(CodexAppServerExecutor(config: .init(cwd: workspace)))
         await hub.register(ClaudeCodeExecutor(config: .init(cwd: workspace)))
         do { try await hub.restoreWaiting() }
-        catch { overlay.toast("等待中的任务恢复失败：\(error.localizedDescription)") }
+        catch { appLog.write("恢复等待任务失败：\(error)"); overlay.toast("等待中的任务恢复失败：\(error.localizedDescription)") }
 
         if ProcessInfo.processInfo.environment["UPDRAFT_NO_CAPTURE"] == "1" {
             overlay.toast("开发模式：未启动本地采集")
@@ -95,11 +100,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
                 _ = await withCheckedContinuation { c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }
             }
-            do { try await startStandby() }
-            catch { overlay.toast("本地缓冲未启动：\(error.localizedDescription)（检查录屏/麦克风权限）") }
+            do { try await startStandby(); appLog.write("待机缓冲已启动，mode=\(recorder.mode) 唤醒词错误=\(String(describing: recorder.wakeWordError))") }
+            catch { appLog.write("待机缓冲启动失败：\(error)"); overlay.toast("本地缓冲未启动：\(error.localizedDescription)（检查录屏/麦克风权限）") }
         }
 
-        guard let provider = makeProvider() else {
+        var selfTestLog: AppLog?
+        var selfTestMic: SyntheticMic?
+        var chosen = makeProvider()
+        if selftest {
+            let log = AppLog(name: "selftest", truncate: true)
+            let model = UserDefaults.standard.string(forKey: "subscriptionModel") ?? "gpt-6-luna"
+            let base = CascadeProvider(brain: CodexSubscriptionBrain(config: .init(model: model)),
+                                       stt: AppleSpeechToText(), tts: AppleTextToSpeech())
+            let logged = LoggingProvider(base: base, log: log)
+            selfTestLog = log
+            selfTestMic = SyntheticMic(phrases: [
+                "你好，能听到我说话吗？",
+                "看一下我屏幕上现在是什么",
+                "帮我记住，我写代码的时候不喜欢被打扰",
+                "好了，先这样，你去待机吧",
+            ], log: log, turns: logged.turns)
+            chosen = logged
+        }
+        guard let provider = chosen else {
             overlay.setHUD(.standby)
             overlay.toast("没有可用的模型：安装并登录 ChatGPT 桌面版（Codex），或在菜单栏设置模型 API")
             return
@@ -107,13 +130,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ic = InteractionController(provider: provider, hub: hub, overlay: adapter, hud: adapter,
                                        quick: CUAQuickActions(leases: leases),
                                        context: RecorderContext(recorder: recorder),
-                                       audio: SpeakerAndMic(recorder: recorder),
+                                       audio: selfTestMic ?? SpeakerAndMic(recorder: recorder),
                                        confirmUI: AlertConfirmationUI(),
                                        ledger: ledger,
                                        vision: RecorderVision(recorder: recorder, includeH264: provider is MossLiveProvider))
         await ic.start()
-        overlay.toast("Updraft 已就绪：\(Self.providerChoices.first { provider.id.hasPrefix($0.id) || provider.id.contains($0.id) }?.name ?? provider.id)")
+        appLog.write("模型：\(Self.label(provider.id))")
+        overlay.toast("Updraft 已就绪：\(Self.label(provider.id))")
         controller = ic
+        if let log = selfTestLog, let mic = selfTestMic { await runSelfTest(log: log, mic: mic) }
     }
 
     /// Provider ids, in menu order.
@@ -153,6 +178,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         return nil
+    }
+
+    static func label(_ id: String) -> String {
+        if id.contains("codex-subscription") { return "ChatGPT 订阅（\(id.split(separator: ":").last ?? "")）" }
+        if id.contains("openai-compat") { return "自定义 API（\(id.split(separator: ":").last ?? "")）" }
+        if id.contains("moss") { return "MOSS-Live" }
+        if id.contains("openai") { return "OpenAI Realtime" }
+        return id
+    }
+
+    private func runSelfTest(log: AppLog, mic: SyntheticMic) async {
+        log.write("自检开始")
+        await wake(.hotkey)
+        log.write("唤醒后模式：\(String(describing: await controller?.mode))")
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        log.write("1.5 秒后：recorder.mode=\(recorder.mode) 最新帧=\(recorder.latestRaw().map { "\($0)".prefix(120) } ?? "无") 最近帧数=\(recorder.recentFrames().count)")
+        let done = mic.done.stream
+        _ = await withTaskGroup(of: Void.self) { g in
+            g.addTask { for await _ in done { return } }
+            g.addTask { try? await Task.sleep(nanoseconds: 180_000_000_000) }
+            await g.next(); g.cancelAll()
+        }
+        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        log.write("自检结束：模式=\(String(describing: await controller?.mode))")
+        log.write("笔记：\(await ledger.summary(maxChars: 300, includeTurns: false))")
+        await controller?.stop()
+        NSApp.terminate(nil)
     }
 
     @objc func setCustomAPI() {
@@ -215,9 +267,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let c = controller else { overlay.toast("还没有可用的实时模型"); return }
         wakeListener?.cancel()
         voiceListener?.cancel()
-        try? await recorder.start(mode: .active)
+        do { try await recorder.start(mode: .active) } catch { appLog.write("录制切到 active 失败：\(error)") }
+        appLog.write("唤醒(\(source))：recorder.mode=\(recorder.mode) 最新帧=\(recorder.latestRaw() != nil)")
         do { try await c.wake(source) }
-        catch { overlay.toast("连接实时模型失败：\(error)") }
+        catch { appLog.write("唤醒失败：\(error)"); overlay.toast("连接实时模型失败：\(error)") }
         toggleItem.title = (await c.mode == .active) ? "进入待机  ⌃⌥Space" : "唤醒  ⌃⌥Space"
     }
 
