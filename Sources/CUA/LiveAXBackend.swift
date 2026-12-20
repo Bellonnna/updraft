@@ -44,6 +44,23 @@ public actor LiveAXBackend: AXBackend {
 
     public func secureInputEnabled() async -> Bool { IsSecureEventInputEnabled() }
 
+    public func isFrontmost(pid: pid_t) async -> Bool {
+        NSRunningApplication(processIdentifier: pid)?.isActive == true
+    }
+
+    public func isFocused(_ ref: ElementRef, pid: pid_t) async throws -> Bool {
+        touch(pid)
+        let (node, _) = try lookup(ref, pid: pid)
+        return try hasFocus(node, pid: pid)
+    }
+
+    private func hasFocus(_ node: AXUIElement, pid: pid_t) throws -> Bool {
+        if let current = try focused(kAXFocusedUIElementAttribute, pid: pid) {
+            return CFEqual(current, node)
+        }
+        return try attributes(node, [kAXFocusedAttribute])[0] as? Bool == true
+    }
+
     private func touch(_ pid: pid_t) {
         assertions[pid]?.lastUse = .now
     }
@@ -457,9 +474,7 @@ public actor LiveAXBackend: AXBackend {
     public func dispatch(_ action: CUAAction, pid: pid_t) throws {
         try Task.checkCancellation()
         touch(pid)
-        guard let snapshot, snapshot.state.pid == pid, try window(pid) == snapshot.window else {
-            throw CUAError.stale
-        }
+        guard let snapshot, snapshot.state.pid == pid else { throw CUAError.stale }
         func validated(_ ref: ElementRef, fields: [AnyObject]? = nil) throws -> AXUIElement {
             let (node, prior) = try lookup(ref, pid: pid)
             let now = try currentInfo(fields ?? attributes(node, Self.fields), prior: prior)
@@ -470,6 +485,26 @@ public actor LiveAXBackend: AXBackend {
                 throw CUAError.stale
             }
             return node
+        }
+        switch action {
+        case .typeText, .pressKey:
+            var first = true
+            try InputEvents.postKeyboard(action, pid: pid, windowReady: {
+                guard let current = try window(pid) else { return false }
+                guard current == snapshot.window else { throw CUAError.stale }
+                if let focused = snapshot.state.elements.first(where: \.focused) {
+                    let ref = snapshot.state.ref(focused.index)
+                    // The value changes after each chunk. Validate the original contents once,
+                    // and the focused handle before every key-down.
+                    let expected = try first ? validated(ref) : lookup(ref, pid: pid).0
+                    guard try hasFocus(expected, pid: pid) else { throw CUAError.stale }
+                }
+                first = false
+                return true
+            })
+            return
+        default:
+            guard try window(pid) == snapshot.window else { throw CUAError.stale }
         }
         switch action {
         case .press(.ref(let ref)):
@@ -488,7 +523,7 @@ public actor LiveAXBackend: AXBackend {
             let fields = try attributes(node, Self.fields)
             _ = try validated(ref, fields: fields)
             if prior.focused {
-                guard fields[9] as? Bool == true, try focused(kAXFocusedUIElementAttribute, pid: pid) == node
+                guard fields[9] as? Bool == true, try hasFocus(node, pid: pid)
                 else { throw CUAError.stale }
             }
             guard let value = fields[3] as? String else { throw CUAError.failure("无法读取文本元素的 AXValue") }
@@ -503,14 +538,7 @@ public actor LiveAXBackend: AXBackend {
             try check(AXUIElementSetAttributeValue(try validated(ref), kAXFocusedAttribute as CFString,
                                                    kCFBooleanTrue), "AXFocus")
         case .press, .setValue, .focus, .selectText: throw CUAError.failure("需要已解析的元素编号")
-        case .typeText, .pressKey:
-            if let focused = snapshot.state.elements.first(where: \.focused) {
-                let expected = try validated(snapshot.state.ref(focused.index))
-                let current = try attributes(AXUIElementCreateApplication(pid), [kAXFocusedUIElementAttribute])[0]
-                guard CFEqual(current, expected) else { throw CUAError.stale }
-            }
-            try InputEvents.post(action, pid: pid)
-        default: try InputEvents.post(action, pid: pid)
+        default: try InputEvents.postPointer(action, pid: pid)
         }
     }
 }

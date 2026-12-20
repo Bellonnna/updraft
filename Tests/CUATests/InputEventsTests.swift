@@ -1,8 +1,49 @@
 import XCTest
+import CoreGraphics
 import UpdraftCore
 @testable import CUA
 
 final class InputEventsTests: XCTestCase {
+    func testPIDKeyboardDoesNotRequireFrontmostAndPairsKeys() throws {
+        var sent: [pid_t] = [], types: [CGEventType] = []
+        var checked = 0
+        for action in [CUAAction.typeText(String(repeating: "字", count: 21)), .pressKey("cmd+s")] {
+            try InputEvents.postKeyboard(action, pid: 42, windowReady: {
+                checked += 1
+                return true
+            }, secure: { false }, post: { event, pid in
+                sent.append(pid)
+                types.append(event.type)
+            })
+        }
+        XCTAssertEqual(checked, 3)
+        XCTAssertEqual(sent, Array(repeating: 42, count: 6))
+        XCTAssertEqual(types, [.keyDown, .keyUp, .keyDown, .keyUp, .keyDown, .keyUp])
+    }
+
+    func testKeyboardRejectsMissingWindowOrLateSecureInput() {
+        for action in [CUAAction.typeText("x"), .pressKey("cmd+s")] {
+            XCTAssertThrowsError(try InputEvents.postKeyboard(action, pid: 42, windowReady: { false },
+                secure: { false }, post: { _, _ in XCTFail("Unexpected key event") })) {
+                XCTAssertEqual(String(describing: $0), "目标应用没有可接收键盘的窗口")
+            }
+            var secure = false
+            XCTAssertThrowsError(try InputEvents.postKeyboard(action, pid: 42, windowReady: {
+                secure = true
+                return true
+            }, secure: { secure }, post: { _, _ in XCTFail("Unexpected key event") })) {
+                XCTAssertTrue(String(describing: $0).contains("安全输入"))
+            }
+        }
+    }
+
+    func testWindowClosingMidTextStopsBeforeNextChunk() {
+        var sent = 0
+        XCTAssertThrowsError(try InputEvents.postKeyboard(.typeText(String(repeating: "A", count: 21)),
+            pid: 42, windowReady: { sent == 0 }, secure: { false }, post: { _, _ in sent += 1 }))
+        XCTAssertEqual(sent, 2)
+    }
+
     func testCanonicalShortcutsReachSafetyGate() throws {
         let gate = SafetyGate()
         for input in ["Command + Q", "cmd+Backspace", "shift+command+delete", "Alt+CMD+Escape", "Enter"] {

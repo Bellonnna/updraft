@@ -1,19 +1,32 @@
 import Foundation
+import CoreGraphics
 import UpdraftCore
 
 public actor CUAEngine {
     private let backend: any AXBackend
+    private let windowSource: @Sendable (pid_t) async throws -> CGImage
     private let preflight: @Sendable (ActionDescriptor) async -> Bool
     private var acting = false
     private var lastRead: (pid: pid_t, limit: Int)?
 
     public init(backend: any AXBackend = LiveAXBackend(),
+                windowSource: (@Sendable (pid_t) async throws -> CGImage)? = nil,
                 preflight: @escaping @Sendable (ActionDescriptor) async -> Bool) {
         self.backend = backend
+        self.windowSource = windowSource ?? WindowSnapshots.capture
         self.preflight = preflight
     }
 
     public nonisolated func listApps() -> [AppSummary] { backend.listApps() }
+
+    /// Capture the window directly, without activating it or requiring AX permission.
+    public func windowSnapshot(pid: pid_t) async throws -> Data {
+        guard pid > 0 else { throw CUAError.failure("无效的目标 pid") }
+        try Task.checkCancellation()
+        let image = try await windowSource(pid)
+        try Task.checkCancellation()
+        return try WindowSnapshots.jpeg(image)
+    }
 
     public func close() async {
         lastRead = nil
@@ -104,8 +117,9 @@ public actor CUAEngine {
                 var timing = StepTiming()
                 do {
                     let start = ContinuousClock.now
+                    var checkFocus: ElementRef?
                     do {
-                        try await send(plan, app: app)
+                        checkFocus = try await send(plan, app: app)
                     } catch {
                         timing.dispatchMs = start.duration(to: .now).millisecondsDouble
                         throw error
@@ -133,10 +147,14 @@ public actor CUAEngine {
                     }
                     while true {
                         try Task.checkCancellation()
-                        if checkSelection == nil, case .none = step.expect { break }
+                        if checkSelection == nil, checkFocus == nil, case .none = step.expect { break }
                         let checking = ContinuousClock.now
                         do {
                             defer { timing.verifyMs += checking.duration(to: .now).millisecondsDouble }
+                            if let ref = checkFocus {
+                                timing.probeCount += 1
+                                if try await backend.isFocused(ref, pid: app.pid) { checkFocus = nil }
+                            }
                             if let text = checkSelection, let ref = plan.ref {
                                 timing.probeCount += 1
                                 if try await backend.selectionMatches(ref, pid: app.pid, text: text) {
@@ -145,7 +163,7 @@ public actor CUAEngine {
                                     guard ContinuousClock.now < deadline else { throw CUAError.failure("选区校验失败") }
                                 }
                             }
-                            if checkSelection == nil {
+                            if checkSelection == nil, checkFocus == nil {
                                 if case .none = step.expect { break }
                                 timing.probeCount += 1
                                 if let result = try await backend.probe(step.expect, pid: app.pid, hint: hint) {
@@ -160,6 +178,7 @@ public actor CUAEngine {
                             }
                         }
                         guard ContinuousClock.now < deadline else {
+                            if checkFocus != nil { throw CUAError.failure("后台聚焦校验失败") }
                             throw CUAError.failure(checkSelection == nil ? "等待后置条件超时" : "选区校验失败")
                         }
                         _ = await changes.next()
@@ -214,6 +233,7 @@ public actor CUAEngine {
         let element: UIElementInfo?
         let ref: ElementRef?
         var destination: UIElementInfo?
+        var requiresFrontmost = false
     }
 
     private func prepare(_ action: CUAAction, state s: AppState) async throws -> Plan {
@@ -221,6 +241,8 @@ public actor CUAEngine {
         switch action {
         case .typeText, .pressKey:
             try InputEvents.checkKeyboardSafety(action, secure: await backend.secureInputEnabled())
+        case .click, .drag, .scroll:
+            try InputEvents.checkPointerSafety(frontmost: await backend.isFrontmost(pid: s.pid))
         default: break
         }
         func resolveElement(_ target: ElementTarget) throws -> UIElementInfo {
@@ -284,7 +306,9 @@ public actor CUAEngine {
             let hit = try await backend.hitTest(point, pid: s.pid)
             if let hit, button == .left, count == 1, hit.actions.contains("AXPress"),
                s.elements.contains(hit) {
-                return try await prepare(.press(.ref(s.ref(hit.index))), state: s)
+                var press = try await prepare(.press(.ref(s.ref(hit.index))), state: s)
+                press.requiresFrontmost = true
+                return press
             }
             return plan("click", action, hit)
         case .pressKey(let combo):
@@ -301,11 +325,15 @@ public actor CUAEngine {
         }
     }
 
-    private func send(_ plan: Plan, app: AppSummary) async throws {
+    /// Return the exact element to verify if a background press became AXFocus.
+    private func send(_ plan: Plan, app: AppSummary) async throws -> ElementRef? {
         func authorizedDispatch(_ action: CUAAction, _ descriptor: ActionDescriptor) async throws {
             try Task.checkCancellation()
             guard await preflight(descriptor) else { throw CUAError.failure("preflight 拒绝派发 \(descriptor.kind)") }
             try Task.checkCancellation()
+            if plan.requiresFrontmost {
+                try InputEvents.checkPointerSafety(frontmost: await backend.isFrontmost(pid: app.pid))
+            }
             // A confirmation can outlive the UI it referred to, even within one window.
             switch action {
             case .click(let point, _, _):
@@ -318,17 +346,33 @@ public actor CUAEngine {
             try Task.checkCancellation()
             try await backend.dispatch(action, pid: app.pid)
         }
+        func focus(_ ref: ElementRef) async throws -> ElementRef {
+            var descriptor = plan.descriptor
+            descriptor.kind = "focus"
+            try await authorizedDispatch(.focus(.ref(ref)), descriptor)
+            return ref
+        }
+        if case .press(.ref(let ref)) = plan.action, !plan.requiresFrontmost,
+           plan.element?.actions.contains("AXPress") == false, !(await backend.isFrontmost(pid: app.pid)) {
+            return try await focus(ref)
+        }
         do {
             try await authorizedDispatch(plan.action, plan.descriptor)
+            return nil
         } catch CUAError.unsupportedPress {
             // Never retry an ambiguous timeout. Only a definitive unsupported action is safe to replace.
-            guard case .press = plan.action, let e = plan.element, !e.frame.isEmpty else {
+            guard case .press(.ref(let ref)) = plan.action, let e = plan.element else {
                 throw CUAError.unsupportedPress
             }
+            if !(await backend.isFrontmost(pid: app.pid)) {
+                return try await focus(ref)
+            }
+            guard !e.frame.isEmpty else { throw CUAError.unsupportedPress }
             let point = CGPoint(x: e.frame.midX, y: e.frame.midY)
             var descriptor = plan.descriptor
             descriptor.kind = "click"
             try await authorizedDispatch(.click(point), descriptor)
+            return nil
         }
     }
 }

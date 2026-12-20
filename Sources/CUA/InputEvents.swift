@@ -2,14 +2,14 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
-/// CGEvent fallback for foreground applications. All points are global Quartz points.
+/// Keyboard events are PID-directed. Pointers use foreground-only global Quartz points.
 enum InputEvents {
     private enum Failure: Error, CustomStringConvertible {
         case inactive, wrongTarget, invalidInput, unsupportedKey, creationFailed, secureInput, spacesTooLong
 
         var description: String {
             switch self {
-            case .inactive: "Target app is no longer frontmost"
+            case .inactive: "目标应用不在前台，无法使用坐标操作，请改用元素 index/selector，或 select_text"
             case .wrongTarget: "Cannot verify the pointer target belongs to the requested app"
             case .invalidInput: "Invalid input event arguments"
             case .unsupportedKey: "Unsupported key or modifier in shortcut"
@@ -21,8 +21,11 @@ enum InputEvents {
     }
 
     private static func requireActive(_ pid: pid_t) throws {
-        guard pid > 0, NSRunningApplication(processIdentifier: pid)?.isActive == true
-        else { throw Failure.inactive }
+        try checkPointerSafety(frontmost: pid > 0 && NSRunningApplication(processIdentifier: pid)?.isActive == true)
+    }
+
+    static func checkPointerSafety(frontmost: Bool) throws {
+        guard frontmost else { throw Failure.inactive }
     }
 
     @discardableResult
@@ -46,18 +49,32 @@ enum InputEvents {
         }
     }
 
-    static func post(_ action: CUAAction, pid: pid_t) throws {
-        try checkKeyboardSafety(action, secure: IsSecureEventInputEnabled())
-        try requireActive(pid)
+    static func postKeyboard(_ action: CUAAction, pid: pid_t,
+                             windowReady: () throws -> Bool,
+                             secure: () -> Bool = { IsSecureEventInputEnabled() },
+                             post: (CGEvent, pid_t) -> Void = { $0.postToPid($1) }) throws {
+        guard pid > 0 else { throw Failure.invalidInput }
+        try checkKeyboardSafety(action, secure: secure())
+        func send(_ code: CGKeyCode, flags: CGEventFlags = [], text: [UInt16] = []) throws {
+            try Task.checkCancellation()
+            guard try windowReady() else { throw CUAError.failure("目标应用没有可接收键盘的窗口") }
+            try sendKey(code, flags: flags, text: text, action: action, pid: pid, secure: secure, post: post)
+        }
         switch action {
         case .pressKey(let combo):
             let key = try parse(combo)
-            try sendKey(key.code, flags: key.flags, action: action, pid: pid)
+            try send(key.code, flags: key.flags)
         case .typeText(let text):
             for chunk in try unicodeChunks(text) {
-                try Task.checkCancellation()
-                try sendKey(0, text: chunk, action: action, pid: pid)
+                try send(0, text: chunk)
             }
+        default: throw Failure.invalidInput
+        }
+    }
+
+    static func postPointer(_ action: CUAAction, pid: pid_t) throws {
+        try requireActive(pid)
+        switch action {
         case .click(let point, let button, let count):
             guard (1...3).contains(count) else { throw Failure.invalidInput }
             let types: (CGMouseButton, CGEventType, CGEventType) = switch button {
@@ -142,8 +159,9 @@ enum InputEvents {
         return chunks
     }
 
-    private static func sendKey(_ code: CGKeyCode, flags: CGEventFlags = [],
-                                text: [UInt16] = [], action: CUAAction, pid: pid_t) throws {
+    private static func sendKey(_ code: CGKeyCode, flags: CGEventFlags,
+                                text: [UInt16], action: CUAAction, pid: pid_t,
+                                secure: () -> Bool, post: (CGEvent, pid_t) -> Void) throws {
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
         else { throw Failure.creationFailed }
@@ -154,11 +172,11 @@ enum InputEvents {
             down.keyboardSetUnicodeString(stringLength: text.count, unicodeString: text)
             up.keyboardSetUnicodeString(stringLength: text.count, unicodeString: text)
         }
-        try requireActive(pid)
         // Secure input can turn on between chunks. Always pair a posted down with its up.
-        try checkKeyboardSafety(action, secure: IsSecureEventInputEnabled())
-        down.postToPid(pid)
-        up.postToPid(pid)
+        try Task.checkCancellation()
+        try checkKeyboardSafety(action, secure: secure())
+        post(down, pid)
+        post(up, pid)
     }
 
     // ANSI virtual key positions (shortcuts only). Free-form text uses Unicode above.

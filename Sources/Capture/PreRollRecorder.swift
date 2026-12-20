@@ -77,6 +77,7 @@ public final class PreRollRecorder {
     public private(set) var mode: InteractionMode = .off
     private let audio: any AudioCapturing
     private let screen: any ScreenCapturing
+    private let windowSource: any WindowCaptureSource
     private let displayLayout: @Sendable () throws -> DisplayLayout
     private let renderer = VisionRenderer()
     private let monitor: any TimelineMonitoring
@@ -98,10 +99,12 @@ public final class PreRollRecorder {
                 audio: (any AudioCapturing)? = nil, screen: (any ScreenCapturing)? = nil,
                 monitor: any TimelineMonitoring = TimelineMonitor(),
                 wakeWords: WakeWordDetector.Config? = nil,
+                windowSource: (any WindowCaptureSource)? = nil,
                 layout: @escaping @Sendable () throws -> DisplayLayout = { try DisplayLayout.current() }) {
         self.audio = audio ?? AudioCapture(seconds: seconds)
         self.displayLayout = layout
         self.screen = screen ?? ScreenCapture(layout: layout)
+        self.windowSource = windowSource ?? KitWindowSource()
         self.monitor = monitor
         self.excluding = excluding
         self.seconds = seconds
@@ -197,8 +200,11 @@ public final class PreRollRecorder {
     public func shot(_ request: VisionRequest, maxLongEdge: Int = 1280, quality: Double = 0.7) async throws -> VisionShot {
         guard mode != .off, let session = id else { throw VisionError.missingFrame }
         let layout = try displayLayout()
+        let frames: [UInt32: RawFrame]
+        if case .window = request { frames = [:] } else { frames = screen.latestRawFrames() }
         let shot = try await renderer.render(request, maxLongEdge: maxLongEdge, quality: quality,
-                                             layout: layout, frames: screen.latestRawFrames(), currentLayout: displayLayout)
+                                             layout: layout, frames: frames, currentLayout: displayLayout,
+                                             windowSource: windowSource, excluding: excluding)
         try Task.checkCancellation()
         guard id == session else { throw CancellationError() }
         guard try displayLayout().generation == shot.generation else { throw VisionError.staleDisplay }

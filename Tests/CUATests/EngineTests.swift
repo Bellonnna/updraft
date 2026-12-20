@@ -21,6 +21,8 @@ private actor MockAX: AXBackend {
     private var truncated = false
     private var secure = false
     private var secureInput = false
+    private var frontmost = true
+    private(set) var focusChecks = [ElementRef]()
     private var notify: (@Sendable () -> Void)?
     private(set) var approvals: [ActionDescriptor] = []
     private(set) var writes: [CUAAction] = []
@@ -59,6 +61,12 @@ private actor MockAX: AXBackend {
     func truncate() { truncated = true }
     func makeSecure() { secure = true }
     func enableSecureInput() { secureInput = true }
+    func background() { frontmost = false }
+    func isFrontmost(pid: pid_t) async -> Bool { frontmost }
+    func isFocused(_ ref: ElementRef, pid: pid_t) async throws -> Bool {
+        focusChecks.append(ref)
+        return effect != .never
+    }
     func secureInputEnabled() async -> Bool { secureInput }
 
     func read(_ app: AppSummary, maxElements: Int) -> AppState {
@@ -110,7 +118,7 @@ private actor MockAX: AXBackend {
             guard ref == ElementRef(index: 0, stateVersion: version) else { throw CUAError.stale }
             selection = try TextSelection.range(in: text, text: needle, occurrence: occurrence,
                                                 before: before, after: after)
-        case .click, .press(.ref), .pressKey: break
+        case .click, .press(.ref), .focus(.ref), .pressKey, .typeText: break
         default: throw CUAError.failure("Unexpected or unresolved mock action")
         }
     }
@@ -137,6 +145,61 @@ final class EngineTests: XCTestCase {
     private let editor = UISelector(role: "AXTextArea", identifier: "body")
     private let send = CUAAction.press(.selector(.init(role: "AXButton", titleContains: "send")))
     private let sample = "Longer than the preview"
+
+    func testBackgroundEditorPressFocusesThenTypesAndSaves() async {
+        let ax = MockAX()
+        await ax.background()
+        let report = await ax.engine().act([ActStep(.press(.selector(editor))), ActStep(.typeText("后台输入")),
+                                            ActStep(.pressKey("cmd+s"))], in: app)
+        XCTAssertEqual(report.completed, 3, report.reason ?? "")
+        let checks = await ax.focusChecks, approvals = await ax.approvals
+        XCTAssertEqual(checks, [ElementRef(index: 0, stateVersion: 1)])
+        XCTAssertEqual(approvals.map(\.kind), ["focus", "type", "press_key"])
+    }
+
+    func testBackgroundPressFallbackReauthorizesAndVerifiesExactRef() async {
+        let ax = MockAX(.unsupportedPress)
+        await ax.background()
+        let result = await ax.engine().act([ActStep(send)], in: app)
+        XCTAssertEqual(result.completed, 1, result.reason ?? "")
+        let approvals = await ax.approvals, checks = await ax.focusChecks
+        XCTAssertEqual(approvals.map(\.kind), ["press", "focus"])
+        XCTAssertEqual(checks, [ElementRef(index: 1, stateVersion: 1)])
+        let blocked = MockAX(.unsupportedPress, allowCount: 1)
+        await blocked.background()
+        let denied = await blocked.engine().act([ActStep(send)], in: app)
+        XCTAssertEqual(denied.failedIndex, 0)
+        let writes = await blocked.writes
+        XCTAssertEqual(writes.count, 1)
+    }
+
+    func testBackgroundFocusFailureStopsBeforeTyping() async {
+        let ax = MockAX(.never)
+        await ax.background()
+        let result = await ax.engine().act([ActStep(.press(.selector(editor)), timeoutMs: 0),
+                                            ActStep(.typeText("ignored"))], in: app)
+        XCTAssertEqual(result.failedIndex, 0)
+        XCTAssertEqual(result.reason, "后台聚焦校验失败")
+        let writes = await ax.writes
+        XCTAssertEqual(writes.count, 1)
+    }
+
+    func testBackgroundCoordinateActionsStayBlockedEvenWhenAXPressIsSupported() async {
+        let ax = MockAX(), engine = ax.engine()
+        await ax.background()
+        let point = CGPoint(x: 55, y: 15)
+        for action in [CUAAction.click(point), .drag(from: point, to: .zero), .scroll(dx: 0, dy: -1)] {
+            let report = await engine.act([ActStep(action)], in: app)
+            XCTAssertEqual(report.completed, 0)
+            XCTAssertTrue(report.reason?.contains("改用元素 index/selector，或 select_text") == true)
+        }
+        let writes = await ax.writes
+        XCTAssertTrue(writes.isEmpty)
+        let report = await engine.act([ActStep(send)], in: app)
+        XCTAssertEqual(report.completed, 1)
+        let approvals = await ax.approvals
+        XCTAssertEqual(approvals.map(\.kind), ["press"])
+    }
 
     func testSelectTextUsesFullUTF16AndVerifiesBeforeBold() async throws {
         let ax = MockAX(), prefix = String(repeating: "甲", count: 180) + "🌊行\n中👩‍💻"

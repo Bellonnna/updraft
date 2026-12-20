@@ -43,10 +43,77 @@ private final class TestDisplays: Sendable {
     }
 }
 
+private struct FakeWindowSource: WindowCaptureSource {
+    let candidates: [CaptureWindow]
+    func windows(pid: Int32) async throws -> [CaptureWindow] { candidates }
+}
+
 @MainActor
 final class VisionShotTests: XCTestCase {
     private let displays = TestDisplays()
     private let screen = RecorderScreen()
+
+    private func windowRecorder(_ windows: [CaptureWindow]) async throws -> PreRollRecorder {
+        let recorder = PreRollRecorder(excluding: ["private"], audio: RecorderAudio(), screen: screen,
+                                       monitor: RecorderTimeline(), windowSource: FakeWindowSource(candidates: windows),
+                                       layout: { [displays] in try displays.layout() })
+        try await recorder.start(mode: .standby)
+        return recorder
+    }
+
+    func testWindowChoosesLargestLayerZeroAndMapsUnclippedFrame() async throws {
+        let rect = CGRect(x: -720, y: -30, width: 500, height: 250)
+        let pid: Int32 = 1_000_000
+        let window = CaptureWindow(pid: pid, bundleID: "editor", layer: 0, frame: rect, isOnScreen: true) { limit in
+            XCTAssertEqual(limit, 320)
+            let context = try XCTUnwrap(CGContext(data: nil, width: 1000, height: 500, bitsPerComponent: 8,
+                                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            return try XCTUnwrap(context.makeImage())
+        }
+        let unexpected: @Sendable (Int) throws -> CGImage = { _ in throw VisionError.invalidRequest }
+        let recorder = try await windowRecorder([
+            .init(pid: pid + 1, bundleID: "other", layer: 0, frame: displays.main, isOnScreen: true, capture: unexpected),
+            .init(pid: pid, bundleID: "editor", layer: 1, frame: displays.main, isOnScreen: true, capture: unexpected),
+            .init(pid: pid, bundleID: "editor", layer: 0, frame: displays.below, isOnScreen: true, capture: unexpected),
+            window
+        ])
+        XCTAssertNil(recorder.latestRaw())
+        let shot = try await recorder.shot(.window(pid: pid), maxLongEdge: 320)
+        _ = try decoded(shot)
+        XCTAssertEqual(shot.pixelSize, CGSize(width: 320, height: 160))
+        XCTAssertEqual(shot.regions.first?.quartzRegion, rect)
+        XCTAssertEqual(shot.regions.first?.displayID, 2)
+        XCTAssertEqual(try shot.toGlobal(CGPoint(x: 160, y: 80)), CGPoint(x: -470, y: 95))
+        await recorder.stop()
+    }
+
+    func testOffscreenWindowReturnsImageWithoutClickCoordinates() async throws {
+        let window = CaptureWindow(pid: 1_000_000, bundleID: "editor", layer: 0,
+                                   frame: displays.main, isOnScreen: false) { _ in
+            let context = try XCTUnwrap(CGContext(data: nil, width: 800, height: 500, bitsPerComponent: 8,
+                                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            return try XCTUnwrap(context.makeImage())
+        }
+        let recorder = try await windowRecorder([window])
+        let shot = try await recorder.shot(.window(pid: 1_000_000))
+        _ = try decoded(shot)
+        XCTAssertThrowsError(try shot.toGlobal(.zero)) { XCTAssertEqual($0 as? VisionError, .outsideImage) }
+        await recorder.stop()
+    }
+
+    func testExcludedWindowRejectedBeforePixelAccess() async throws {
+        let recorder = try await windowRecorder([
+            CaptureWindow(pid: 1_000_000, bundleID: "private", layer: 0,
+                          frame: displays.main, isOnScreen: true) { _ in throw VisionError.invalidRequest }
+        ])
+        do {
+            _ = try await recorder.shot(.window(pid: 1_000_000))
+            XCTFail("Captured an excluded app")
+        } catch VisionError.missingFrame {}
+        await recorder.stop()
+    }
 
     private func start() async throws -> PreRollRecorder {
         let frames = try displays.frames()

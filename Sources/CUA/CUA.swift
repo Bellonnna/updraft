@@ -196,6 +196,8 @@ public enum CUAError: Error, CustomStringConvertible, Sendable {
 public protocol AXBackend: Sendable {
     func close() async
     func secureInputEnabled() async -> Bool
+    func isFrontmost(pid: pid_t) async -> Bool
+    func isFocused(_ ref: ElementRef, pid: pid_t) async throws -> Bool
     func listApps() -> [AppSummary]
     func read(_ app: AppSummary, maxElements: Int) async throws -> AppState
     /// nil means that this observation requires a full read.
@@ -214,6 +216,14 @@ public protocol AXBackend: Sendable {
 public extension AXBackend {
     func close() async {}
     func secureInputEnabled() async -> Bool { false }
+    func isFrontmost(pid: pid_t) async -> Bool { true }
+    func isFocused(_ ref: ElementRef, pid: pid_t) async throws -> Bool {
+        guard ref.index >= 0, ref.index < Int.max,
+              let app = listApps().first(where: { $0.pid == pid }) else { throw CUAError.stale }
+        let state = try await read(app, maxElements: max(300, ref.index + 1))
+        guard state.stateVersion == ref.stateVersion else { throw CUAError.stale }
+        return state.elements.contains { $0.index == ref.index && $0.focused }
+    }
     func selectionMatches(_ ref: ElementRef, pid: pid_t, text: String) async throws -> Bool {
         try await textEquals(ref, pid: pid, text: text, selected: true)
     }

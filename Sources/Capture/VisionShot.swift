@@ -10,6 +10,7 @@ public enum VisionRequest: Sendable, Equatable {
     case aroundPoint(CGPoint, size: CGSize = CGSize(width: 640, height: 400))
     case rect(CGRect, padding: CGFloat = 24)
     case display(containing: CGPoint? = nil)
+    case window(pid: Int32)
     case composite
 }
 
@@ -34,12 +35,13 @@ public struct VisionShot: Sendable {
     public let pixelSize: CGSize
     fileprivate let capturedAt: Date
     fileprivate let currentLayout: @Sendable () throws -> DisplayLayout
+    fileprivate let coordinatesValid: Bool
 
     public func toGlobal(_ imagePoint: CGPoint) throws -> CGPoint {
         guard let layout = try? currentLayout(), layout.generation == generation else {
             throw VisionError.staleDisplay
         }
-        guard let region = regions.first(where: { $0.imageRect.contains(imagePoint) }) else {
+        guard coordinatesValid, let region = regions.first(where: { $0.imageRect.contains(imagePoint) }) else {
             throw VisionError.outsideImage
         }
         return CGPoint(x: region.quartzRegion.minX + (imagePoint.x - region.imageRect.minX) / region.scale.width,
@@ -121,12 +123,39 @@ actor VisionRenderer {
 
     func render(_ request: VisionRequest, maxLongEdge: Int, quality: Double,
                 layout: DisplayLayout, frames: [UInt32: RawFrame],
-                currentLayout: @escaping @Sendable () throws -> DisplayLayout) throws -> VisionShot {
+                currentLayout: @escaping @Sendable () throws -> DisplayLayout,
+                windowSource: any WindowCaptureSource, excluding: Set<String>) async throws -> VisionShot {
         try Task.checkCancellation()
         guard maxLongEdge > 0, (0...1).contains(quality) else { throw VisionError.invalidRequest }
         let selected: DisplayInfo
         let crop: CGRect
         switch request {
+        case .window(let pid):
+            guard pid > 0 else { throw VisionError.invalidRequest }
+            var excluded = excluding
+            if let ownBundle = Bundle.main.bundleIdentifier { excluded.insert(ownBundle) }
+            let policy = ScreenPolicy(excluded: excluded, ownPID: getpid())
+            let windows = try await windowSource.windows(pid: pid)
+            guard let window = windows.filter({
+                $0.pid == pid && $0.layer == 0 && !$0.frame.isEmpty && !$0.frame.isInfinite &&
+                $0.area.isFinite && policy.allows(pid: $0.pid, bundle: $0.bundleID)
+            }).max(by: { $0.area < $1.area }) else { throw VisionError.missingFrame }
+            try Task.checkCancellation()
+            let original = try await window.capture(maxLongEdge)
+            try Task.checkCancellation()
+            let image = try Self.resized(original, maxLongEdge: maxLongEdge)
+            let size = CGSize(width: image.width, height: image.height)
+            func overlap(_ display: DisplayInfo) -> CGFloat {
+                let rect = window.frame.intersection(display.frame)
+                return rect.isEmpty ? 0 : rect.width * rect.height
+            }
+            let display = layout.displays.max { overlap($0) < overlap($1) } ?? layout.primary
+            let region = ShotRegion(displayID: display.displayID, imageRect: CGRect(origin: .zero, size: size),
+                                    quartzRegion: window.frame)
+            let valid = window.isOnScreen && overlap(display) > 0
+            return VisionShot(jpeg: try Self.jpeg(image, quality: quality), generation: layout.generation,
+                              regions: [region], pixelSize: size, capturedAt: Date(), currentLayout: currentLayout,
+                              coordinatesValid: valid)
         case .composite, .display(nil):
             selected = layout.pointerDisplay
             crop = selected.frame
@@ -205,14 +234,34 @@ actor VisionRenderer {
             try tile.raw.draw(crop: tile.crop, into: target, context: canvas)
             if index > 0 { Self.badge(tile.number, target: target, context: canvas) }
         }
+        guard let image = canvas.makeImage() else { throw VisionError.encodingFailed }
+        return VisionShot(jpeg: try Self.jpeg(image, quality: quality), generation: layout.generation,
+                          regions: tiles.map(\.region), pixelSize: bounds.size, capturedAt: main.raw.capturedAt,
+                          currentLayout: currentLayout, coordinatesValid: true)
+    }
+
+    private static func resized(_ image: CGImage, maxLongEdge: Int) throws -> CGImage {
+        let edge = max(image.width, image.height)
+        guard edge > maxLongEdge else { return image }
+        let scale = CGFloat(maxLongEdge) / CGFloat(edge)
+        let width = max(1, Int((CGFloat(image.width) * scale).rounded()))
+        let height = max(1, Int((CGFloat(image.height) * scale).rounded()))
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: bgra.rawValue)
+        else { throw VisionError.encodingFailed }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let resized = context.makeImage() else { throw VisionError.encodingFailed }
+        return resized
+    }
+
+    private static func jpeg(_ image: CGImage, quality: Double) throws -> Data {
         let jpeg = NSMutableData()
-        guard let image = canvas.makeImage(),
-              let dest = CGImageDestinationCreateWithData(jpeg, "public.jpeg" as CFString, 1, nil)
+        guard let dest = CGImageDestinationCreateWithData(jpeg, "public.jpeg" as CFString, 1, nil)
         else { throw VisionError.encodingFailed }
         CGImageDestinationAddImage(dest, image, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { throw VisionError.encodingFailed }
-        return VisionShot(jpeg: jpeg as Data, generation: layout.generation, regions: tiles.map(\.region),
-                          pixelSize: bounds.size, capturedAt: main.raw.capturedAt, currentLayout: currentLayout)
+        return jpeg as Data
     }
 
     private static func badge(_ number: Int, target: CGRect, context: CGContext) {
