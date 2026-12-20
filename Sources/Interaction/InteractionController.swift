@@ -17,6 +17,7 @@ public actor InteractionController {
     - 用户问屏幕上的东西、要你指出位置：直接回答，用 overlay_* 工具圈出或指向。
     - 只有一步、目标明确的操作（点某个按钮、滚动）：用 quick_* 工具立即执行。
     - 多步任务、需要写代码、需要查资料、或者会跑很久的事：调用 delegate_task 交给后台执行器，然后告诉用户"已经交给后台在做"，可以继续陪用户聊天。
+    - 用户说"等……之后/到……时候再……"（等下载完、等某个 App 关掉、等另一个任务做完、几点提醒）：调用 schedule_task，任务会挂起等待，条件满足再自动执行；告诉用户"条件到了我再做"。
     - 后台任务的进展会以系统消息出现，用一两句话转述就行，不要念细节。
     - 后台任务需要确认时，屏幕上会弹出本地确认框，只有用户亲手点"允许"才会执行。你只需提醒用户去点；用户明确说不要时可以调用 confirm_task(approved: false) 拒绝。
     - 用户说"先这样""没事了""你休息吧"时调用 go_standby。
@@ -53,6 +54,8 @@ public actor InteractionController {
     public static let coreTools: [ToolSpec] = [
         ToolSpec(name: "delegate_task", description: "把多步或耗时的任务交给后台执行器。返回 task_id。",
                  parametersJSON: #"{"type":"object","properties":{"goal":{"type":"string","description":"要完成的目标，一句话"},"context":{"type":"string","description":"用户刚才说的和屏幕上相关的信息"},"needs_gui":{"type":"boolean"},"executor":{"type":"string","description":"可选：codex / claude-code"}},"required":["goal"]}"#),
+        ToolSpec(name: "schedule_task", description: "登记一个等待事件触发的后台任务：条件满足前不占用执行器，满足后自动交给执行器。返回 task_id。",
+                 parametersJSON: #"{"type":"object","properties":{"goal":{"type":"string","description":"条件满足后要完成的目标"},"context":{"type":"string"},"executor":{"type":"string","description":"可选：codex / claude-code"},"trigger":{"type":"string","enum":["in_minutes","at","file_appears","file_changed","app_launched","app_quit","task_finished"]},"value":{"type":"string","description":"in_minutes: 分钟数；at: ISO8601 时间；file_*: 路径（可用 ~）；app_*: bundle id；task_finished: task_id"},"expires_in_hours":{"type":"number","description":"可选：最长等待小时数，默认 24"}},"required":["goal","trigger","value"]}"#),
         ToolSpec(name: "steer_task", description: "给正在运行的后台任务追加指令或修改要求。",
                  parametersJSON: #"{"type":"object","properties":{"task_id":{"type":"string"},"message":{"type":"string"}},"required":["task_id","message"]}"#),
         ToolSpec(name: "cancel_task", description: "取消后台任务。task_id 为 all 时取消全部。",
@@ -207,6 +210,17 @@ public actor InteractionController {
                 let exec = await hub.snapshot(id)?.executorID ?? "?"
                 return ok(["task_id": id.raw, "executor": exec, "status": "started"])
             } catch { return ok(["error": "无法派发：\(error)"]) }
+        case "schedule_task":
+            guard let goal = a["goal"] as? String, !goal.isEmpty,
+                  let kind = a["trigger"] as? String, let value = a["value"] as? String ?? (a["value"] as? NSNumber)?.stringValue
+            else { return ok(["error": "缺少 goal / trigger / value"]) }
+            guard let condition = Self.triggerCondition(kind, value) else { return ok(["error": "无法理解的触发条件：\(kind)=\(value)"]) }
+            let hours = min(max(num("expires_in_hours") ?? 24, 0.01), 24 * 30)
+            let id = await hub.schedule(TaskSpec(goal: goal, context: a["context"] as? String ?? "",
+                                                 executorHint: a["executor"] as? String),
+                                        when: condition, expiresAt: Date().addingTimeInterval(hours * 3600))
+            let state = await hub.snapshot(id).map { Self.describe($0.state) } ?? "?"
+            return ok(["task_id": id.raw, "status": state])
         case "steer_task":
             guard let id = a["task_id"] as? String, let msg = a["message"] as? String else { return ok(["error": "参数缺失"]) }
             do { try await hub.steer(TaskID(id), msg); return ok(["status": "sent"]) }
@@ -248,6 +262,30 @@ public actor InteractionController {
                 return r
             }
             return ok(["error": "未知工具 \(name)"])
+        }
+    }
+
+    /// Parse the model's flat trigger arguments. Paths are expanded; times must be in the future-ish.
+    public static func triggerCondition(_ kind: String, _ value: String) -> TriggerCondition? {
+        let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !v.isEmpty else { return nil }
+        switch kind {
+        case "in_minutes":
+            guard let m = Double(v), m >= 0, m <= 60 * 24 * 30 else { return nil }
+            return .at(Date().addingTimeInterval(m * 60))
+        case "at":
+            let f = ISO8601DateFormatter()
+            f.formatOptions = [.withInternetDateTime]
+            if let d = f.date(from: v) { return .at(d) }
+            f.formatOptions = [.withFullDate, .withTime, .withColonSeparatorInTime, .withDashSeparatorInDate]
+            f.timeZone = .current
+            return f.date(from: v.replacingOccurrences(of: " ", with: "T")).map { .at($0) }
+        case "file_appears": return .fileAppears(path: (v as NSString).expandingTildeInPath)
+        case "file_changed": return .fileChanged(path: (v as NSString).expandingTildeInPath)
+        case "app_launched": return .appLaunched(bundleID: v)
+        case "app_quit": return .appQuit(bundleID: v)
+        case "task_finished": return .taskFinished(TaskID(v))
+        default: return nil
         }
     }
 

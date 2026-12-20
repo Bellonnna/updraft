@@ -7,6 +7,7 @@ import Capture
 import Executors
 import Realtime
 import Speech
+import Triggers
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -14,7 +15,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var overlay: OverlayController!
     private var adapter: OverlayAdapter!
     private var recorder: PreRollRecorder!
-    private let hub = TaskHub()
+    /// Long-waiting tasks persist here (0600) and are re-armed on launch.
+    private let hub = TaskHub(watcher: MacTriggerWatcher(), store: JSONWaitingTaskStore(url:
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Updraft/waiting-tasks.json")))
     private let leases = InputLeaseManager()
     private var controller: InteractionController?
     private var hotkey: HotKey?
@@ -47,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         await hub.register(CodexAppServerExecutor(config: .init(cwd: workspace)))
         await hub.register(ClaudeCodeExecutor(config: .init(cwd: workspace)))
+        do { try await hub.restoreWaiting() }
+        catch { overlay.toast("等待中的任务恢复失败：\(error.localizedDescription)") }
 
         if ProcessInfo.processInfo.environment["UPDRAFT_NO_CAPTURE"] == "1" {
             overlay.toast("开发模式：未启动本地采集")

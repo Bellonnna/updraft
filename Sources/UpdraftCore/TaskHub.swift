@@ -36,9 +36,23 @@ public actor TaskHub {
     private var tasks: [TaskID: TaskSnapshot] = [:]
     private var runners: [TaskID: Task<Void, Never>] = [:]
     private var confirmations: [TaskID: CheckedContinuation<Bool, Never>] = [:]
+    private let watcher: (any TriggerWatcher)?
+    private let store: (any WaitingTaskStore)?
+    private var restored = false
+    private var waiting: [TaskID: WaitingTask] = [:]
+    private var listeners: [TaskID: Task<Void, Never>] = [:]
+    private var deadlines: [TaskID: Task<Void, Never>] = [:]
     public nonisolated let events = EventBroadcaster<HubEvent>()
 
-    public init() {}
+    public init(watcher: (any TriggerWatcher)? = nil, store: (any WaitingTaskStore)? = nil) {
+        self.watcher = watcher
+        self.store = store
+    }
+
+    deinit {
+        listeners.values.forEach { $0.cancel() }
+        deadlines.values.forEach { $0.cancel() }
+    }
 
     // MARK: Executors
 
@@ -58,6 +72,119 @@ public actor TaskHub {
         return nil
     }
 
+    // MARK: Event waits
+
+    @discardableResult
+    public func schedule(_ spec: TaskSpec, when condition: TriggerCondition, expiresAt: Date? = nil) async -> TaskID {
+        let id = TaskID()
+        let record = WaitingTask(spec: spec, condition: condition, expiresAt: expiresAt)
+        do {
+            // A first save must not overwrite records that have not been restored yet.
+            try restoreWaiting()
+            install(id, record)
+            try store?.save(waiting)
+        } catch {
+            if tasks[id] == nil { install(id, record) }
+            waiting[id] = nil
+            update(id) { $0.state = .failed(message: "无法保存等待任务：\(error)") }
+            return id
+        }
+        arm(id)
+        return id
+    }
+
+    /// Register executors before restoring. Repeated calls do not duplicate watches.
+    public func restoreWaiting() throws {
+        guard !restored else { return }
+        let saved = try store?.load() ?? [:]
+        restored = true
+        // Install all records before the first immediate trigger can persist a smaller set.
+        for (id, record) in saved where tasks[id] == nil { install(id, record) }
+        for id in saved.keys { arm(id) }
+    }
+
+    private func install(_ id: TaskID, _ record: WaitingTask) {
+        let now = Date()
+        waiting[id] = record
+        let snapshot = TaskSnapshot(id: id, spec: record.spec, executorID: "",
+                                    state: .waitingEvent(description: record.condition.describe),
+                                    lastProgress: nil, createdAt: now, updatedAt: now)
+        tasks[id] = snapshot
+        events.yield(.taskChanged(snapshot))
+    }
+
+    private func arm(_ id: TaskID) {
+        guard let record = waiting[id] else { return }
+        if let deadline = record.expiresAt {
+            if deadline <= Date() { expire(id); return }
+            deadlines[id] = Task { [weak self] in
+                while deadline > Date() {
+                    do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
+                    catch { return }
+                }
+                await self?.expire(id)
+            }
+        }
+        switch record.condition {
+        case .taskFinished(let parent):
+            if tasks[parent]?.state.isTerminal == true { fire(id, detail: "任务 \(parent) 已结束") }
+        case .at(let date) where date <= Date():
+            fire(id, detail: "已到 \(date.formatted(date: .numeric, time: .standard))")
+        default:
+            guard let watcher else { failWait(id, message: "未配置事件监听器"); return }
+            let stream = watcher.watch(record.condition)
+            listeners[id] = Task { [weak self] in
+                for await event in stream where event.condition == record.condition {
+                    guard !Task.isCancelled else { return }
+                    await self?.fire(id, detail: event.detail)
+                    return
+                }
+                if !Task.isCancelled { await self?.failWait(id, message: "无法监听：\(record.condition.describe)") }
+            }
+        }
+    }
+
+    /// All competing paths claim the wait here, before any actor suspension.
+    private func removeWait(_ id: TaskID) {
+        waiting[id] = nil
+        listeners.removeValue(forKey: id)?.cancel()
+        deadlines.removeValue(forKey: id)?.cancel()
+    }
+
+    private func expire(_ id: TaskID) {
+        guard let record = waiting[id] else { return }
+        failWait(id, message: "等待超时：\(record.condition.describe)")
+    }
+
+    private func failWait(_ id: TaskID, message: String) {
+        guard waiting[id] != nil else { return }
+        removeWait(id)
+        persistRemoval(id)
+        update(id) { $0.state = .failed(message: message) }
+    }
+
+    private func persistRemoval(_ id: TaskID) {
+        do { try store?.save(waiting) }
+        catch { events.yield(.progress(id, "无法移除持久化等待记录：\(error)")) }
+    }
+
+    private func fire(_ id: TaskID, detail: String) {
+        guard let record = waiting[id] else { return }
+        if let deadline = record.expiresAt, deadline <= Date() { expire(id); return }
+        removeWait(id)
+        // Never start an executor while the wait is still eligible for replay on restart.
+        do { try store?.save(waiting) }
+        catch {
+            update(id) { $0.state = .failed(message: "无法移除持久化等待记录：\(error)") }
+            return
+        }
+        var spec = record.spec
+        if !spec.context.isEmpty && !spec.context.hasSuffix("\n") { spec.context += "\n" }
+        spec.context += "触发：\(detail)"
+        update(id) { $0.spec = spec; $0.state = .queued }
+        enqueue(id, spec: spec, executor: nil)
+    }
+
     // MARK: Lifecycle
 
     @discardableResult
@@ -71,14 +198,27 @@ public actor TaskHub {
                                 lastProgress: nil, createdAt: now, updatedAt: now)
         tasks[id] = snap
         events.yield(.taskChanged(snap))
-        runners[id] = Task { [weak self] in
-            await self?.run(id, executor: executor, spec: spec)
-        }
+        enqueue(id, spec: spec, executor: executor)
         return id
     }
 
-    private func run(_ id: TaskID, executor: any Executor, spec: TaskSpec) async {
-        update(id) { $0.state = .running }
+    private func enqueue(_ id: TaskID, spec: TaskSpec, executor: (any Executor)?) {
+        runners[id] = Task { [weak self] in
+            await self?.run(id, executor: executor, spec: spec)
+        }
+    }
+
+    private func run(_ id: TaskID, executor selected: (any Executor)?, spec: TaskSpec) async {
+        defer { runners[id] = nil }
+        guard !Task.isCancelled, tasks[id]?.state == .queued else { return }
+        var chosen = selected
+        if chosen == nil { chosen = await chooseExecutor(for: spec) }
+        guard !Task.isCancelled, tasks[id]?.state == .queued else { return }
+        guard let executor = chosen else {
+            update(id) { $0.state = .failed(message: "没有可用的执行器：\(spec.executorHint ?? "any")") }
+            return
+        }
+        update(id) { $0.executorID = executor.id; $0.state = .running }
         do {
             for try await ev in executor.start(id, spec) {
                 if Task.isCancelled { break }
@@ -102,7 +242,6 @@ public actor TaskHub {
                     events.yield(.progress(id, "产物：\(name) → \(path)"))
                 case .done(let summary):
                     update(id) { $0.state = .succeeded(summary: summary) }
-                    runners[id] = nil
                     return
                 }
             }
@@ -116,7 +255,6 @@ public actor TaskHub {
                 update(id) { $0.state = .failed(message: String(describing: error)) }
             }
         }
-        runners[id] = nil
     }
 
     public func steer(_ id: TaskID, _ message: String) async throws {
@@ -124,16 +262,36 @@ public actor TaskHub {
         try await e.steer(id, message)
     }
 
-    public func cancel(_ id: TaskID) async {
-        guard let snap = tasks[id], !snap.state.isTerminal else { return }
-        if let cont = confirmations.removeValue(forKey: id) { cont.resume(returning: false) }
-        if let e = executors[snap.executorID] { await e.cancel(id) }
+    private func cancelLocally(_ id: TaskID) -> (any Executor)? {
+        guard let snap = tasks[id], !snap.state.isTerminal else { return nil }
+        if waiting[id] != nil {
+            removeWait(id)
+            persistRemoval(id)
+        }
         runners[id]?.cancel()
+        if let cont = confirmations.removeValue(forKey: id) { cont.resume(returning: false) }
         update(id) { $0.state = .cancelled }
+        switch snap.state {
+        case .running, .waitingConfirmation: return executors[snap.executorID]
+        default: return nil
+        }
+    }
+
+    public func cancel(_ id: TaskID) async {
+        if let executor = cancelLocally(id) { await executor.cancel(id) }
     }
 
     public func cancelAll() async {
-        for id in tasks.keys { await cancel(id) }
+        // Disarm dependents before cancelling parents can satisfy taskFinished.
+        let pending = Array(waiting.keys)
+        for id in pending { removeWait(id) }
+        if let first = pending.first { persistRemoval(first) }
+        for id in pending { update(id) { $0.state = .cancelled } }
+        var running: [(TaskID, any Executor)] = []
+        for id in Array(tasks.keys) {
+            if let executor = cancelLocally(id) { running.append((id, executor)) }
+        }
+        for (id, executor) in running { await executor.cancel(id) }
     }
 
     public func confirm(_ id: TaskID, approved: Bool) throws {
@@ -159,5 +317,10 @@ public actor TaskHub {
         s.updatedAt = Date()
         tasks[id] = s
         events.yield(.taskChanged(s))
+        if s.state.isTerminal {
+            for (child, record) in waiting where record.condition == .taskFinished(id) {
+                fire(child, detail: "任务 \(id) 已结束")
+            }
+        }
     }
 }

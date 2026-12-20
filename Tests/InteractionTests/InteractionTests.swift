@@ -56,7 +56,7 @@ final class InteractionTests: XCTestCase {
         try await ic.wake(.hotkey)
         let mode = await ic.mode
         XCTAssertEqual(mode, .active)
-        XCTAssertEqual(Array(p.log.prefix(3)), ["connect:9", "audio:32", "context:把这个表格"])
+        XCTAssertEqual(Array(p.log.prefix(3)), ["connect:10", "audio:32", "context:把这个表格"])
 
         // model delegates
         p.cont.yield(.toolCall(callID: "c1", name: "delegate_task", argumentsJSON: #"{"goal":"汇总表格"}"#))
