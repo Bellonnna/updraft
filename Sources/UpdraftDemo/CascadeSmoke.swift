@@ -27,7 +27,10 @@ enum CascadeSmoke {
         }
         print(String(format: "连接（启动 app-server + 开线程）%.0f ms", Date().timeIntervalSince(t0) * 1000))
 
-        for utterance in ["你好，你是谁？", "帮我在屏幕上指一下保存按钮"] {
+        // The last default phrase is addressed to someone else: the assistant should stay silent.
+        let utterances = args.count > 1 ? Array(args.dropFirst())
+            : ["你好，你是谁？", "帮我在屏幕上指一下保存按钮", "老王，明天下午三点的会你记得带电脑啊"]
+        for utterance in utterances {
             let speech = await render(utterance, with: voice)
             let marks = Marks()
             let listener = Task {

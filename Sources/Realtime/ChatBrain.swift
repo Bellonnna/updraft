@@ -28,7 +28,11 @@ enum VoiceStyle {
     你在实时语音对话里，回答会被直接朗读出来：句子要短、口语化，一般一到三句话；\
     不要用 Markdown、列表、表格、代码块或表情符号；需要长内容或操作电脑时用工具。\
     要调用工具时，先说一句很短的话（比如“好，我看一下”），再调用工具，这样用户不用干等。
+    如果用户这句话明显不是对你说的（在和别人聊天、打电话、念稿、自言自语），或者只是没意义的噪声、半句话，\
+    就只输出 \(silenceToken)，别的什么都不说，也不调用工具。拿不准时正常回答。
     """
+    /// A reply that starts with this is swallowed: nothing is spoken or shown.
+    static let silenceToken = "<静默>"
 }
 
 // MARK: - OpenAI-compatible Chat Completions

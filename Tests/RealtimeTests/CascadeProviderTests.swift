@@ -96,6 +96,33 @@ final class CascadeProviderTests: XCTestCase {
         Task { for await e in p.events { await log.add(e) } }
     }
 
+    func testSilenceGate() {
+        XCTAssertNil(SilenceGate.decide(" <静"))
+        XCTAssertEqual(SilenceGate.decide("<静默>"), true)
+        XCTAssertEqual(SilenceGate.decide("好的"), false)
+        XCTAssertEqual(SilenceGate.decide("<", final: true), false)
+        XCTAssertNil(SilenceGate.decide("  ", final: true))
+    }
+
+    func testSilentReplyIsNotSpoken() async throws {
+        let brain = FakeBrain(), stt = FakeSTT(), tts = FakeTTS()
+        brain.script = [.textDelta("<静"), .textDelta("默>"), .turnDone]
+        stt.finalText = "我跟同事说一下明天开会"
+        let p = CascadeProvider(brain: brain, stt: stt, tts: tts)
+        try await p.connect(RealtimeSessionConfig(instructions: "x", tools: []))
+        let log = EventLog(); let t = run(p, log)
+        p.sendAudio(tone(ms: 100, amplitude: 50))
+        p.sendAudio(tone(ms: 300, amplitude: 3000))
+        p.sendAudio(tone(ms: 800, amplitude: 50))
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(brain.sent.count, 1)
+        XCTAssertTrue(tts.spoken.isEmpty)
+        let events = await log.events
+        XCTAssertFalse(events.contains { if case .assistantTranscript = $0 { true } else { false } })
+        XCTAssertTrue(events.contains { if case .assistantTurnDone = $0 { true } else { false } })
+        t.cancel()
+    }
+
     func testWantsLiveVideoDispatchesThroughExistential() {
         let p: any RealtimeProvider = CascadeProvider(brain: FakeBrain(), stt: FakeSTT(), tts: FakeTTS())
         XCTAssertFalse(p.wantsLiveVideo)

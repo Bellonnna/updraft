@@ -242,12 +242,21 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
         }
         var full = "", pending = ""
         var spokeFirst = false
+        // Held until we know whether the reply is the silence token (speech not addressed to the assistant).
+        var silent: Bool? = nil
         for await event in stream {
             if Task.isCancelled { break }
             switch event {
             case .textDelta(let d):
-                full += d; pending += d
-                emit(.assistantTranscript(text: d, final: false))
+                full += d
+                if silent == nil {
+                    silent = SilenceGate.decide(full)
+                    if silent == false { pending = full; emit(.assistantTranscript(text: full, final: false)) }
+                } else if silent == false {
+                    pending += d
+                    emit(.assistantTranscript(text: d, final: false))
+                }
+                guard silent == false else { continue }
                 for s in SentenceCutter.take(&pending, soft: !spokeFirst) { sentenceSink.yield(s); spokeFirst = true }
             case .toolCall(let id, let name, let args):
                 emit(.toolCall(callID: id, name: name, argumentsJSON: args))
@@ -257,7 +266,12 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
                 break
             }
         }
-        if !Task.isCancelled {
+        if silent == nil, !full.isEmpty {
+            silent = SilenceGate.decide(full, final: true)
+            if silent == false { pending = full; emit(.assistantTranscript(text: full, final: false)) }
+        }
+        if silent != false { full = "" }   // silent or empty: nothing to speak or show
+        if silent == false, !Task.isCancelled {
             let rest = pending.trimmingCharacters(in: .whitespacesAndNewlines)
             if !rest.isEmpty { sentenceSink.yield(rest) }
         }
@@ -317,5 +331,18 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
         await brain.close()
         emit(.disconnected(reason: nil))
         lock.withLock { outputs.continuation }.finish()
+    }
+}
+
+/// Decides, from the reply's opening text, whether it is the silence token.
+enum SilenceGate {
+    /// true = silent, false = speak, nil = still ambiguous (a prefix of the token).
+    static func decide(_ text: String, final: Bool = false) -> Bool? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = VoiceStyle.silenceToken
+        if t.hasPrefix(token) { return true }
+        if t.isEmpty { return nil }
+        if token.hasPrefix(t) { return final ? false : nil }
+        return false
     }
 }
