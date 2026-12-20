@@ -32,6 +32,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var warnedWakeWords = false
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        // Exec mode: run one of the tools bundled next to us, so it inherits Updraft's permissions
+        // (TCC attributes a child to its responsible app). Only bundled tools, never arbitrary commands.
+        if let i = CommandLine.arguments.firstIndex(of: "--exec") {
+            runBundledTool(Array(CommandLine.arguments[(i + 1)...]))
+            return
+        }
         // Permission-only mode: request every TCC prompt, show status, then exit. Use via tools/make-app.sh --permissions.
         if CommandLine.arguments.contains("--permissions") {
             Task { @MainActor in
@@ -205,6 +211,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if alert.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty {
             Keychain.set(service, field.stringValue)
             overlay.toast("已保存，重启 Updraft 生效")
+        }
+    }
+
+    static let bundledTools: Set<String> = ["updraft-demo", "updraft-cua-mcp"]
+
+    /// Output goes to ~/Library/Logs/Updraft/exec-latest.log; the last line is "exit=<code>".
+    private func runBundledTool(_ argv: [String]) {
+        let logs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Updraft")
+        try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let logURL = logs.appendingPathComponent("exec-latest.log")
+        FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        guard let tool = argv.first, Self.bundledTools.contains(tool),
+              let log = try? FileHandle(forWritingTo: logURL) else {
+            try? "exit=64 (unknown tool; allowed: \(Self.bundledTools.sorted()))\n".write(to: logURL, atomically: true, encoding: .utf8)
+            NSApp.terminate(nil)
+            return
+        }
+        let exe = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent(tool)
+        let p = Process()
+        p.executableURL = exe
+        p.arguments = Array(argv.dropFirst())
+        p.standardOutput = log
+        p.standardError = log
+        p.terminationHandler = { proc in
+            log.write(Data("\nexit=\(proc.terminationStatus)\n".utf8))
+            try? log.close()
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
+        do { try p.run() } catch {
+            log.write(Data("exit=65 (\(error))\n".utf8))
+            NSApp.terminate(nil)
         }
     }
 

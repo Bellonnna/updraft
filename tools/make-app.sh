@@ -3,8 +3,10 @@
 # usage: tools/make-app.sh [--permissions] [--scratch <dir>]
 #   --permissions  open the app in permission-request mode (shows every system prompt, then a status dialog)
 # Output: build/Updraft.app (ad-hoc signed unless UPDRAFT_SIGN_ID names a codesigning identity).
-# NOTE: with ad-hoc signing macOS keys grants to the binary hash, so a rebuild may need re-granting.
-#       Set UPDRAFT_SIGN_ID to an "Apple Development: …" identity for grants that survive rebuilds.
+# Signing: uses the "Updraft Local Signing" identity from the login keychain when present (grants survive
+# rebuilds), else ad-hoc (grants tied to the binary hash: re-grant after each rebuild). UPDRAFT_SIGN_ID overrides.
+# Run a bundled tool with Updraft's permissions:  open -W -n build/Updraft.app --args --exec updraft-demo cua-bench
+#   → output in ~/Library/Logs/Updraft/exec-latest.log
 set -eu
 ROOT="${0:A:h:h}"; cd "$ROOT"
 PERM=0; [[ "${1:-}" == "--permissions" ]] && PERM=1
@@ -34,7 +36,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSScreenCaptureUsageDescription</key><string>Updraft 需要按需看屏幕来理解你在做什么。</string>
 </dict></plist>
 PLIST
-SIGN="${UPDRAFT_SIGN_ID:--}"
+# Prefer the local self-signed identity (stable designated requirement → permissions survive rebuilds).
+LOCAL_ID=$(security find-identity -p codesigning 2>/dev/null | awk '/"Updraft Local Signing"/ {print $2; exit}')
+SIGN="${UPDRAFT_SIGN_ID:-${LOCAL_ID:--}}"
 for f in updraft-demo updraft-cua-mcp; do codesign --force -s "$SIGN" -i "dev.updraft.$f" "$APP/Contents/MacOS/$f"; done
 codesign --force -s "$SIGN" "$APP"
 codesign --verify --deep --strict "$APP" && echo "built $APP (signed: $SIGN)"
