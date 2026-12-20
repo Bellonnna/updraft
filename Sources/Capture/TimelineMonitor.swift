@@ -119,7 +119,7 @@ public final class SystemWorkspace: WorkspaceReading {
         let center = NSWorkspace.shared.notificationCenter
         listen(center, NSWorkspace.didActivateApplicationNotification, change)
         listen(center, NSWorkspace.willSleepNotification, pause)
-        listen(center, NSWorkspace.screensDidSleepNotification, pause)
+        // Display sleep alone is handled by ScreenRecoveryMonitor. Keep listening locally.
         listen(center, NSWorkspace.sessionDidResignActiveNotification, pause)
         listen(DistributedNotificationCenter.default(), .init("com.apple.screenIsLocked"), pause)
     }

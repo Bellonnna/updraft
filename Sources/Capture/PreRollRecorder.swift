@@ -9,6 +9,7 @@ import UpdraftCore
 private final class RecordingBuffers: Sendable {
     private struct State {
         var id: UUID?
+        var screenID: UUID?
         var active = false
     }
     private let state = Mutex(State())
@@ -36,9 +37,19 @@ private final class RecordingBuffers: Sendable {
         }
     }
 
-    func receive(_ captured: CapturedFrame, id: UUID) {
+    func setScreen(_ screenID: UUID?) {
         state.withLock {
-            guard $0.id == id else { return }
+            $0.screenID = screenID
+            if screenID == nil {
+                frames.wipe()
+                video.clear()
+            }
+        }
+    }
+
+    func receive(_ captured: CapturedFrame, screenID: UUID) {
+        state.withLock {
+            guard $0.screenID == screenID else { return }
             frames.append(captured, at: captured.frame.capturedAt, gray: captured.gray)
             if $0.active { video.yield(captured) }
         }
@@ -86,7 +97,11 @@ public final class PreRollRecorder {
     private let seconds: Double
     private var id: UUID?
     private var changing = false
-    private var shutdown: Task<Void, Never>?
+    // Every attempt gets its own ID, including retries within one audio session.
+    private var screenID: UUID?
+    private var screenWork: Task<Void, Never>?
+    var screenRecovery = ScreenRecoveryMonitor()
+    public private(set) var screenError: Error?
     private let detector: WakeWordDetector?
     private let hits = MediaStream<WakeHit>(capacity: 1)
     private var detection: Task<Void, Never>?
@@ -136,11 +151,11 @@ public final class PreRollRecorder {
                 } catch { wakeWordError = error }
             }
             if isNew {
-                await shutdown?.value
+                await screenWork?.value
                 guard id == session else { throw CancellationError() }
                 try Task.checkCancellation()
-                shutdown = nil
-                buffers.begin(session, active: false)
+                screenWork = nil
+                buffers.begin(session, active: active)
                 monitor.start(excluding: excluding, event: { [buffers] in buffers.receive($0, id: session) },
                               pause: { [weak self] in
                     if self?.id == session { self?.pause() }
@@ -148,23 +163,16 @@ public final class PreRollRecorder {
                 guard id == session else { throw CancellationError() }
                 try audio.start(active: active, onAudio: { [buffers] in buffers.receive($0, id: session) },
                                 onVoice: { [buffers] in buffers.receive($0, id: session) })
-                try await screen.start(active: active, excluding: excluding) { [buffers] in
-                    buffers.receive($0, id: session)
-                }
-                guard id == session else { throw CancellationError() }
-                buffers.setActive(active)
+                screenRecovery.start(sleep: { [weak self] in
+                    guard let self, id == session, let screenID else { return }
+                    loseScreen(VisionError.screenUnavailable, attempt: screenID)
+                }, retry: { [weak self] in
+                    guard let self, id == session, mode != .off, screenError != nil, screenID == nil else { return }
+                    startScreen()
+                })
             } else {
-                // Disable output before awaiting the FPS switch, enable only after it succeeds.
-                if !active {
-                    buffers.setActive(false)
-                    audio.setActive(false)
-                }
-                try await screen.setActive(active)
-                guard id == session else { throw CancellationError() }
-                if active {
-                    audio.setActive(true)
-                    buffers.setActive(true)
-                }
+                buffers.setActive(active)
+                audio.setActive(active)
             }
             try Task.checkCancellation()
             guard id == session else { throw CancellationError() }
@@ -172,14 +180,77 @@ public final class PreRollRecorder {
             if !active, wakeReady, detection == nil, let detector, let source = audio as? any WakeSegmentSource {
                 startDetection(detector, source: source)
             }
+            if isNew {
+                startScreen()
+                await screenWork?.value
+            } else if screenError == nil, let attempt = screenID {
+                // A simultaneous display loss must close this stream only after
+                // the in-flight FPS change has returned.
+                let work = Task { [weak self, screen] in
+                    guard self?.screenID == attempt else { return }
+                    do { try await screen.setActive(active) }
+                    catch { self?.loseScreen(error, attempt: attempt) }
+                }
+                screenWork = work
+                await work.value
+            }
+            try Task.checkCancellation()
+            guard id == session else { throw CancellationError() }
         } catch {
-            let interrupted = id != session
-            if !interrupted { pause() }
-            await shutdown?.value
-            // A suspended source may have finished opening after pause already
-            // stopped it. A new start cannot enter until this transition exits.
-            if interrupted { await screen.stop() }
+            if id == session { pause() }
+            await screenWork?.value
             throw error
+        }
+    }
+
+    private func startScreen() {
+        screenRecovery.cancelRetry()
+        let attempt = UUID()
+        screenID = attempt
+        let previous = screenWork
+        screenWork = Task { [weak self, buffers, screen, excluding] in
+            await previous?.value
+            guard self?.screenID == attempt else { return }
+            buffers.setScreen(attempt)
+            screen.setFailureHandler { [weak self] error in
+                Task { @MainActor in self?.loseScreen(error, attempt: attempt) }
+            }
+            var active = self?.mode == .active
+            do {
+                try await screen.start(active: active, excluding: excluding) { [buffers] in
+                    buffers.receive($0, screenID: attempt)
+                }
+                // An audio mode switch may have completed while a retry was opening.
+                while self?.screenID == attempt, active != (self?.mode == .active) {
+                    active = self?.mode == .active
+                    try await screen.setActive(active)
+                }
+                guard self?.screenID == attempt else { return }
+                self?.screenError = nil
+            } catch {
+                self?.loseScreen(error, attempt: attempt)
+            }
+        }
+    }
+
+    private func loseScreen(_ error: Error, attempt: UUID) {
+        guard screenID == attempt, mode != .off else { return }
+        screenError = error
+        stopScreen()
+        screenRecovery.scheduleRetry()
+    }
+
+    private func stopScreen() {
+        if screenID != nil { screenWork?.cancel() }
+        screenID = nil
+        buffers.setScreen(nil)
+        screen.setFailureHandler(nil)
+        screen.wipe()
+        // A late start must finish closing before another session opens the same source.
+        let previous = screenWork
+        screenWork = Task { [screen] in
+            await previous?.value
+            await screen.stop()
         }
     }
 
@@ -191,15 +262,26 @@ public final class PreRollRecorder {
         pendingTranscript = nil
         return ContextPack(wakeSource: wakeSource, wokeAt: now, preRollAudio: pcm.isEmpty ? nil : pcm,
                            preRollTranscript: transcript,
-                           frames: buffers.frames.context(at: now).map(\.frame),
+                           frames: screenError == nil ? buffers.frames.context(at: now).map(\.frame) : [],
                            timeline: buffers.timeline.snapshot(at: now))
     }
 
-    public func recentFrames() -> [CapturedFrame] { buffers.frames.snapshot() }
-    public func latestRaw() -> RawFrame? { mode == .off ? nil : screen.latestRaw() }
+    public func recentFrames() -> [CapturedFrame] { screenError == nil ? buffers.frames.snapshot() : [] }
+    public func latestRaw() -> RawFrame? { mode == .off || screenError != nil ? nil : screen.latestRaw() }
+
+    private func shotLayout(attempt: UUID) throws -> DisplayLayout {
+        guard screenID == attempt else { throw VisionError.screenUnavailable }
+        do { return try displayLayout() }
+        catch {
+            loseScreen(error, attempt: attempt)
+            throw VisionError.screenUnavailable
+        }
+    }
+
     public func shot(_ request: VisionRequest, maxLongEdge: Int = 1280, quality: Double = 0.7) async throws -> VisionShot {
         guard mode != .off, let session = id else { throw VisionError.missingFrame }
-        let layout = try displayLayout()
+        guard screenError == nil, let attempt = screenID else { throw VisionError.screenUnavailable }
+        let layout = try shotLayout(attempt: attempt)
         let frames: [UInt32: RawFrame]
         if case .window = request { frames = [:] } else { frames = screen.latestRawFrames() }
         let shot = try await renderer.render(request, maxLongEdge: maxLongEdge, quality: quality,
@@ -207,13 +289,14 @@ public final class PreRollRecorder {
                                              windowSource: windowSource, excluding: excluding)
         try Task.checkCancellation()
         guard id == session else { throw CancellationError() }
-        guard try displayLayout().generation == shot.generation else { throw VisionError.staleDisplay }
+        guard try shotLayout(attempt: attempt).generation == shot.generation else { throw VisionError.staleDisplay }
         return shot
     }
 
+    /// Watches finish on screen loss or immediately when unavailable. Subscribe again after recovery.
     public func watchRegion(_ rect: CGRect, threshold: Double = 0.08,
                             minInterval: Duration = .milliseconds(500)) -> AsyncStream<RegionChange> {
-        guard mode != .off else { return AsyncStream { $0.finish() } }
+        guard mode != .off, screenError == nil else { return AsyncStream { $0.finish() } }
         return RegionWatch.stream(rect: rect, threshold: threshold, minInterval: minInterval,
                                   frames: screen.rawFrames(), initial: screen.latestRawFrames())
     }
@@ -251,34 +334,35 @@ public final class PreRollRecorder {
         guard id != nil else { return }
         id = nil
         mode = .off
+        screenRecovery.stop()
+        screenError = nil
+        stopScreen()
         stopDetection()
         pendingTranscript = nil
         hits.finish()
         buffers.wipe()
-        screen.wipe()
         monitor.stop()
         audio.stop()
-        let previous = shutdown
-        shutdown = Task { [screen] in
-            await previous?.value
-            await screen.stop()
-        }
     }
 
     public func stop() async {
         pause()
-        await shutdown?.value
+        await screenWork?.value
     }
 
     deinit {
         guard id != nil else { return }
         detection?.cancel()
+        if screenID != nil { screenWork?.cancel() }
         hits.finish()
         buffers.wipe()
+        screen.setFailureHandler(nil)
         screen.wipe()
         audio.stop()
-        Task { @MainActor [screen, monitor] in
+        Task { @MainActor [screen, monitor, screenRecovery, screenWork] in
+            screenRecovery.stop()
             monitor.stop()
+            await screenWork?.value
             await screen.stop()
         }
     }

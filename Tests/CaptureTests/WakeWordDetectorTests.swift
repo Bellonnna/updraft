@@ -90,9 +90,12 @@ final class WakeWordDetectorTests: XCTestCase {
         let fake = FakeTranscriber("把这个总结一下，Up Draft")
         let mic = TestMicrophone()
         let audio = AudioCapture(input: mic)
-        let recorder = PreRollRecorder(audio: audio, screen: RecorderScreen(), monitor: RecorderTimeline(),
+        let screen = RecorderScreen()
+        screen.state.withLock { $0.fail = true }
+        let recorder = PreRollRecorder(audio: audio, screen: screen, monitor: RecorderTimeline(),
                                        wakeWords: .init(transcriber: fake))
         try await recorder.start(mode: .standby)
+        XCTAssertNotNil(recorder.screenError)
         let timeout = Task {
             try await Task.sleep(for: .seconds(3))
             recorder.pause()

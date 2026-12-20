@@ -11,11 +11,13 @@ private final class FakeScreen: ScreenSource {
         var rates: [Int] = []
         var idle: (@Sendable (Date, UInt64) -> Void)?
         var callbacks: [@Sendable (RawFrame) -> Void] = []
+        var failures: [@Sendable (Error) -> Void] = []
         var stops = 0
     }
     let state = Mutex(State())
 
     func start(displayID: UInt32?, fps: Int, excluding: Set<String>,
+               failure: @escaping @Sendable (Error) -> Void,
                idle: @escaping @Sendable (Date, UInt64) -> Void,
                deliver: @escaping @Sendable (RawFrame) -> Void) async throws {
         state.withLock {
@@ -23,6 +25,7 @@ private final class FakeScreen: ScreenSource {
             $0.rates.append(fps)
             $0.exclusions = excluding
             $0.callbacks.append(deliver)
+            $0.failures.append(failure)
         }
     }
 
@@ -100,6 +103,33 @@ final class ScreenCaptureTests: XCTestCase {
         try await waitUntil { main.state.withLock { $0.callbacks.count == 2 } }
         XCTAssertEqual(left.state.withLock { $0.stops }, 1)
         XCTAssertTrue(capture.latestRawFrames().isEmpty)
+        await capture.stop()
+    }
+
+    func testOnlyCurrentScreenSourceCanReportRuntimeLoss() async throws {
+        let source = FakeScreen(), failures = Mutex(0)
+        let scale = Mutex<CGFloat>(1)
+        let fence = DisplayFrameFence()
+        let capture = ScreenCapture(layout: {
+            let rect = CGRect(x: 0, y: 0, width: 64, height: 32)
+            return try DisplayLayout(primaryID: 1, screens: [(1, rect, scale.withLock { $0 })], fence: fence)
+        }, factory: { _ in source }, encoder: SlowJPEG())
+        let handler: @Sendable (Error) -> Void = { _ in failures.withLock { $0 += 1 } }
+        capture.setFailureHandler(handler)
+        try await capture.start(active: false, excluding: []) { _ in }
+        let original = source.state.withLock { $0.failures[0] }
+        scale.withLock { $0 = 2 }
+        try await capture.setActive(true)
+        let replacement = source.state.withLock { $0.failures[1] }
+        original(ScreenError.missingDisplay)
+        XCTAssertEqual(failures.withLock { $0 }, 0)
+        replacement(ScreenError.missingDisplay)
+        XCTAssertEqual(failures.withLock { $0 }, 1)
+        await capture.stop()
+        capture.setFailureHandler(handler)
+        try await capture.start(active: false, excluding: []) { _ in }
+        replacement(ScreenError.missingDisplay)
+        XCTAssertEqual(failures.withLock { $0 }, 1)
         await capture.stop()
     }
 

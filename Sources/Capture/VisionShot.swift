@@ -15,7 +15,7 @@ public enum VisionRequest: Sendable, Equatable {
 }
 
 public enum VisionError: Error, Equatable {
-    case staleDisplay, missingFrame, outsideImage, invalidRequest, encodingFailed
+    case staleDisplay, missingFrame, screenUnavailable, outsideImage, invalidRequest, encodingFailed
 }
 
 public struct ShotRegion: Sendable, Equatable {

@@ -35,6 +35,7 @@ public struct RawFrame: @unchecked Sendable {
 }
 
 public protocol ScreenCapturing: Sendable {
+    func setFailureHandler(_ handler: (@Sendable (Error) -> Void)?)
     func start(active: Bool, excluding: Set<String>, onFrame: @escaping @Sendable (CapturedFrame) -> Void) async throws
     func setActive(_ active: Bool) async throws
     func stop() async
@@ -45,6 +46,8 @@ public protocol ScreenCapturing: Sendable {
 }
 
 public extension ScreenCapturing {
+    func setFailureHandler(_ handler: (@Sendable (Error) -> Void)?) {}
+
     func latestRawFrames() -> [UInt32: RawFrame] {
         guard let raw = latestRaw() else { return [:] }
         return [raw.meta.displayID: raw]
@@ -57,6 +60,7 @@ enum ScreenError: Error { case alreadyRunning, missingDisplay, noAllowedApplicat
 
 protocol ScreenSource: Sendable {
     func start(displayID: UInt32?, fps: Int, excluding: Set<String>,
+               failure: @escaping @Sendable (Error) -> Void,
                idle: @escaping @Sendable (Date, UInt64) -> Void,
                deliver: @escaping @Sendable (RawFrame) -> Void) async throws
     func setFPS(_ fps: Int) async throws
@@ -76,6 +80,7 @@ public final class ScreenCapture: ScreenCapturing {
 
     private struct State {
         var session: UUID?
+        var failure: (@Sendable (Error) -> Void)?
         var latest: [UInt32: RawFrame] = [:]
         var selected: UInt32?
         var layoutVersion: UInt64?
@@ -101,6 +106,10 @@ public final class ScreenCapture: ScreenCapturing {
         self.encoder = encoder
     }
 
+    public func setFailureHandler(_ handler: (@Sendable (Error) -> Void)?) {
+        state.withLock { $0.failure = handler }
+    }
+
     public func start(active: Bool, excluding: Set<String>,
                       onFrame: @escaping @Sendable (CapturedFrame) -> Void) async throws {
         let id = UUID()
@@ -110,6 +119,10 @@ public final class ScreenCapture: ScreenCapturing {
         }
         do {
             try await source.start(displayID: displayID, fps: active ? 5 : 2, excluding: excluding,
+                                   failure: { [weak self] error in
+                let handler = self?.state.withLock { $0.session == id ? $0.failure : nil }
+                handler?(error)
+            },
                                    select: { [weak self] display, version in
                 self?.select(display, version: version, session: id, onFrame: onFrame)
             }, idle: { [weak self] display, date, layout in
@@ -248,17 +261,24 @@ struct ScreenPolicy: Sendable {
     }
 }
 
-private final class ScreenOutput: NSObject, SCStreamOutput, Sendable {
+private final class ScreenOutput: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
     let screen: DisplayInfo
+    let failure: @Sendable (Error) -> Void
     let deliver: @Sendable (RawFrame) -> Void
     let idle: @Sendable (Date, UInt64) -> Void
     private let valid = Mutex(false)
 
-    init(screen: DisplayInfo, idle: @escaping @Sendable (Date, UInt64) -> Void,
+    init(screen: DisplayInfo, failure: @escaping @Sendable (Error) -> Void,
+         idle: @escaping @Sendable (Date, UInt64) -> Void,
          deliver: @escaping @Sendable (RawFrame) -> Void) {
         self.screen = screen
+        self.failure = failure
         self.idle = idle
         self.deliver = deliver
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        failure(error)
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -317,6 +337,7 @@ private actor KitScreenSource: ScreenSource {
     }
 
     func start(displayID: UInt32?, fps: Int, excluding: Set<String>,
+               failure: @escaping @Sendable (Error) -> Void,
                idle: @escaping @Sendable (Date, UInt64) -> Void,
                deliver: @escaping @Sendable (RawFrame) -> Void) async throws {
         guard session == nil else { throw ScreenError.alreadyRunning }
@@ -332,8 +353,8 @@ private actor KitScreenSource: ScreenSource {
             guard session == id else { throw CancellationError() }
             guard let display = try DisplayLayout.current().displays.first(where: { $0.displayID == target })
             else { throw ScreenError.missingDisplay }
-            let stream = SCStream(filter: filter, configuration: Self.config(display: display, fps: fps), delegate: nil)
-            let output = ScreenOutput(screen: display, idle: idle, deliver: deliver)
+            let output = ScreenOutput(screen: display, failure: failure, idle: idle, deliver: deliver)
+            let stream = SCStream(filter: filter, configuration: Self.config(display: display, fps: fps), delegate: output)
             try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: DispatchQueue(label: "updraft.screen"))
             self.stream = stream
             self.output = output
