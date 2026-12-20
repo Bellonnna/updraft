@@ -114,7 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        stt: AppleSpeechToText(), tts: AppleTextToSpeech())
             let logged = LoggingProvider(base: base, log: log)
             selfTestLog = log
-            selfTestMic = SyntheticMic(phrases: [
+            // `--selftest "句子1" "句子2"` replaces the default script.
+            let custom = CommandLine.arguments.drop { $0 != "--selftest" }.dropFirst().filter { !$0.hasPrefix("-") }
+            selfTestMic = SyntheticMic(phrases: !custom.isEmpty ? Array(custom) : [
                 "你好，能听到我说话吗？",
                 "看一下我屏幕上现在是什么",
                 "帮我记住，我写代码的时候不喜欢被打扰",
@@ -190,6 +192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func runSelfTest(log: AppLog, mic: SyntheticMic) async {
         log.write("自检开始")
+        let started = Date()
+        let mine = { [hub] (all: Bool) async in await hub.list(includeFinished: all).filter { $0.createdAt >= started } }
         await wake(.hotkey)
         log.write("唤醒后模式：\(String(describing: await controller?.mode))")
         try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -200,7 +204,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             g.addTask { try? await Task.sleep(nanoseconds: 180_000_000_000) }
             await g.next(); g.cancelAll()
         }
-        try? await Task.sleep(nanoseconds: 2_000_000_000)
+        // Delegated tasks finish asynchronously: wait for them (≤150 s), then give the notice time to be spoken.
+        let waitUntil = Date().addingTimeInterval(150)
+        var waited = false
+        while Date() < waitUntil, !(await mine(false)).isEmpty {
+            if !waited { log.write("等待后台任务：\(await mine(false).map { "\($0.id) \($0.executorID) \($0.state)" })"); waited = true }
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+        }
+        if waited {
+            for t in await mine(true) { log.write("任务 \(t.id) \(t.executorID) \(t.state) 进展=\(t.lastProgress?.prefix(300) ?? "-")") }
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+        } else {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+        }
         log.write("自检结束：模式=\(String(describing: await controller?.mode))")
         log.write("笔记：\(await ledger.summary(maxChars: 300, includeTurns: false))")
         await controller?.stop()

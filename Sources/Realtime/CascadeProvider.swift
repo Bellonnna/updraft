@@ -305,8 +305,9 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
             pendingContext.append(text)
             return !turnActive && !vad.inSpeech && Date() >= speakingUntil
         }
-        // Urgent notices (finished tasks, fired watches) get spoken right away when nobody is talking.
-        if priority == .urgent, idle {
+        // Normal/urgent notices (finished tasks, fired watches) are spoken right away when nobody is talking,
+        // like the realtime providers do; ambient ones only ride along with the next user turn.
+        if priority >= .normal, idle {
             startTurn(userText: "（这是一条系统通知，不是用户说的话。用一句话告诉用户。）")
         }
     }

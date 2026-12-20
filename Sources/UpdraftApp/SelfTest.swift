@@ -123,13 +123,17 @@ final class SyntheticMic: AudioIO, @unchecked Sendable {
     let log: AppLog
     let turns: TurnCounter
     let done = AsyncStream<Void>.makeStream()
+    /// The script plays once; later streams (after a re-wake) carry room tone only.
+    private let played = NSLock()
+    private var scriptUsed = false
 
     init(phrases: [String], log: AppLog, turns: TurnCounter) {
         self.phrases = phrases; self.log = log; self.turns = turns
     }
 
     func micStream() -> AsyncStream<Data> {
-        let phrases = self.phrases, log = self.log, turns = self.turns, done = self.done.continuation
+        let first = played.withLock { () -> Bool in defer { scriptUsed = true }; return !scriptUsed }
+        let phrases = first ? self.phrases : [], log = self.log, turns = self.turns, done = self.done.continuation
         return AsyncStream { cont in
             let t = Task {
                 let tts = AppleTextToSpeech()
@@ -153,8 +157,12 @@ final class SyntheticMic: AudioIO, @unchecked Sendable {
                     if turns.value == before { log.write("（25 秒内没有回答）") }
                     if Task.isCancelled { break }
                 }
-                log.write("——— 脚本结束")
-                done.yield(()); done.finish()
+                if first { log.write("——— 脚本结束"); done.yield(()); done.finish() }
+                // Keep the line open with room tone so background-task notices can still be spoken.
+                while !Task.isCancelled {
+                    cont.yield(silence)
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                }
                 cont.finish()
             }
             cont.onTermination = { _ in t.cancel() }

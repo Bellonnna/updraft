@@ -140,6 +140,8 @@ final class PolicyTests: XCTestCase {
         XCTAssertEqual(NoticePolicy.decide(.normal, .init(mode: .active)), .speakNow)
         XCTAssertEqual(NoticePolicy.decide(.normal, .init(mode: .active, userSpeaking: true)), .speakWhenIdle)
         XCTAssertEqual(NoticePolicy.decide(.normal, .init(mode: .standby)), .hudOnly)
+        XCTAssertEqual(NoticePolicy.decide(.normal, .init(mode: .standby, recentlyActive: true)), .wakeAndSpeak)
+        XCTAssertEqual(NoticePolicy.decide(.normal, .init(mode: .standby, allowTaskWake: false, recentlyActive: true)), .hudOnly)
         XCTAssertEqual(NoticePolicy.decide(.urgent, .init(mode: .standby)), .wakeAndSpeak)
         XCTAssertEqual(NoticePolicy.decide(.urgent, .init(mode: .standby, allowTaskWake: false)), .hudOnly)
         XCTAssertEqual(NoticePolicy.decide(.urgent, .init(mode: .active, assistantSpeaking: true)), .speakNow)

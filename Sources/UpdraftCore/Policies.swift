@@ -7,8 +7,12 @@ public struct InteractionSnapshot: Sendable {
     public var userSpeaking: Bool
     public var assistantSpeaking: Bool
     public var allowTaskWake: Bool
-    public init(mode: InteractionMode, userSpeaking: Bool = false, assistantSpeaking: Bool = false, allowTaskWake: Bool = true) {
+    /// The user talked with us a few minutes ago (likely still at the desk, waiting for the result).
+    public var recentlyActive: Bool
+    public init(mode: InteractionMode, userSpeaking: Bool = false, assistantSpeaking: Bool = false, allowTaskWake: Bool = true,
+                recentlyActive: Bool = false) {
         self.mode = mode; self.userSpeaking = userSpeaking; self.assistantSpeaking = assistantSpeaking; self.allowTaskWake = allowTaskWake
+        self.recentlyActive = recentlyActive
     }
 }
 
@@ -37,7 +41,7 @@ public enum NoticePolicy {
         switch (priority, ui.mode) {
         case (.ambient, _): return .hudOnly
         case (_, .off): return .hudOnly
-        case (.normal, .standby): return .hudOnly
+        case (.normal, .standby): return ui.allowTaskWake && ui.recentlyActive ? .wakeAndSpeak : .hudOnly
         case (.urgent, .standby): return ui.allowTaskWake ? .wakeAndSpeak : .hudOnly
         case (.normal, .active): return (ui.userSpeaking || ui.assistantSpeaking) ? .speakWhenIdle : .speakNow
         case (.urgent, .active): return ui.userSpeaking ? .speakWhenIdle : .speakNow

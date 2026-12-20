@@ -136,7 +136,7 @@ final class CascadeProviderTests: XCTestCase {
         try await p.connect(RealtimeSessionConfig(instructions: "x", tools: []))
         let log = EventLog(); let t = run(p, log)
         p.sendFrame(EncodedFrame(jpeg: Data([9]), capturedAt: Date(), displayID: 1, pixelWidth: 1, pixelHeight: 1, pointsPerPixel: 1))
-        await p.injectNotice("任务 A 完成了", priority: .normal)
+        await p.injectNotice("任务 A 完成了", priority: .ambient)
         p.sendAudio(tone(ms: 100, amplitude: 50))
         p.sendAudio(tone(ms: 300, amplitude: 3000))
         p.sendAudio(tone(ms: 800, amplitude: 50))

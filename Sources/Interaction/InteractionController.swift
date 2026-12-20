@@ -14,6 +14,8 @@ public actor InteractionController {
         public var autoLookOnDeixis = true
         public var maxWatches = 4
         public var allowTaskWake = true
+        /// A finished task wakes us to report it if the user talked with us within this window.
+        public var reportWindow: TimeInterval = 600
         public var instructions = InteractionController.defaultInstructions
         public init() {}
     }
@@ -51,6 +53,8 @@ public actor InteractionController {
     private var userSpeaking = false
     private var assistantSpeaking = false
     private var lastActivity = Date()
+    /// When the user last finished an utterance (nil until they first speak).
+    private var lastUserTurn: Date?
     private var pendingNotices: [(String, NoticePriority)] = []
     private var loops: [Task<Void, Never>] = []
     private var connected = false
@@ -236,7 +240,7 @@ public actor InteractionController {
             userSpeaking = true; lastActivity = Date()
             await hud?.setState(.listening)
         case .userStoppedSpeaking:
-            userSpeaking = false; lastActivity = Date()
+            userSpeaking = false; lastActivity = Date(); lastUserTurn = Date()
             await hud?.setState(.thinking)
             await flushNotices()
         case .audioOut(let pcm, let sr):
@@ -518,7 +522,8 @@ public actor InteractionController {
         let pri = NoticePolicy.priority(of: e)
         guard let text = Self.noticeText(e) else { return }
         let ui = InteractionSnapshot(mode: mode, userSpeaking: userSpeaking, assistantSpeaking: assistantSpeaking,
-                                     allowTaskWake: settings.allowTaskWake)
+                                     allowTaskWake: settings.allowTaskWake,
+                                     recentlyActive: lastUserTurn.map { Date().timeIntervalSince($0) < settings.reportWindow } ?? false)
         switch NoticePolicy.decide(pri, ui) {
         case .hudOnly:
             await hud?.toast(text)

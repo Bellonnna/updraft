@@ -97,6 +97,22 @@ final class InteractionTests: XCTestCase {
         XCTAssertTrue(spoken)
     }
 
+    func testFinishedTaskIsReportedIfUserTalkedRecently() async throws {
+        let p = FakeProvider(); let hub = TaskHub()
+        await hub.register(OneShotExecutor())
+        let ic = InteractionController(provider: p, hub: hub)
+        await ic.start()
+        try await ic.wake(.hotkey)
+        await ic.onProvider(.userStartedSpeaking)
+        await ic.onProvider(.userStoppedSpeaking)   // "do X in the background and tell me when it's done"
+        await ic.goStandby()
+        _ = try await hub.delegate(TaskSpec(goal: "g"))
+        let woke = await eventually { await ic.mode == .active }
+        XCTAssertTrue(woke, "a result the user is waiting for should wake us")
+        let spoken = await eventually { p.log.contains { $0.hasPrefix("notice:") } }
+        XCTAssertTrue(spoken)
+    }
+
     func testUnknownToolAndBadArgs() async {
         let ic = InteractionController(provider: FakeProvider(), hub: TaskHub())
         let r1 = await ic.handleTool(name: "nope", argumentsJSON: "{}")
