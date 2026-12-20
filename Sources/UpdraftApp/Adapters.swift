@@ -233,3 +233,98 @@ final class AlertConfirmationUI: ConfirmationUI {
         return alert.runModal() == .alertFirstButtonReturn
     }
 }
+
+// MARK: - Vision (look_screen / watch_screen)
+
+/// Answers the model's look/watch requests from the recorder's in-memory frames.
+/// Quartz global points throughout (top-left origin), same as AX and CGEvent.
+final class RecorderVision: VisionSource, @unchecked Sendable {
+    private let recorder: PreRollRecorder
+    private let includeH264: Bool
+    private let lock = NSLock()
+    private var shots: [String: VisionShot] = [:]
+    private var order: [String] = []
+    private var counter = 0
+
+    @MainActor init(recorder: PreRollRecorder, includeH264: Bool) {
+        self.recorder = recorder
+        self.includeH264 = includeH264
+    }
+
+    static func mouse() -> CGPoint { CGEvent(source: nil)?.location ?? .zero }
+
+    /// Frame of the focused window, via AX.
+    static func focusedWindowRect() -> CGRect? {
+        var app: CFTypeRef?, win: CFTypeRef?, pos: CFTypeRef?, size: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString, &app) == .success,
+              let app, CFGetTypeID(app) == AXUIElementGetTypeID(),
+              AXUIElementCopyAttributeValue(app as! AXUIElement, kAXFocusedWindowAttribute as CFString, &win) == .success,
+              let win, CFGetTypeID(win) == AXUIElementGetTypeID(),
+              AXUIElementCopyAttributeValue(win as! AXUIElement, kAXPositionAttribute as CFString, &pos) == .success,
+              AXUIElementCopyAttributeValue(win as! AXUIElement, kAXSizeAttribute as CFString, &size) == .success
+        else { return nil }
+        var p = CGPoint.zero, s = CGSize.zero
+        AXValueGetValue(pos as! AXValue, .cgPoint, &p)
+        AXValueGetValue(size as! AXValue, .cgSize, &s)
+        return s.width > 0 && s.height > 0 ? CGRect(origin: p, size: s) : nil
+    }
+
+    static func displayBounds(containing p: CGPoint) -> CGRect {
+        var id = CGMainDisplayID(), count: UInt32 = 0
+        CGGetDisplaysWithPoint(p, 1, &id, &count)
+        return CGDisplayBounds(id)
+    }
+
+    static func request(for target: LookTarget) -> (VisionRequest, String) {
+        let m = mouse()
+        switch target {
+        case .pointer: return (.aroundPoint(m), "鼠标附近 640×400 点")
+        case .focus:
+            if let r = focusedWindowRect() { return (.rect(r), "当前窗口") }
+            return (.aroundPoint(m), "鼠标附近（没找到当前窗口）")
+        case .screen: return (.display(containing: m), "鼠标所在的整块屏幕")
+        case .all: return (.composite, "所有屏幕拼图")
+        }
+    }
+
+    static func region(for target: LookTarget) -> CGRect {
+        let m = mouse()
+        switch target {
+        case .pointer: return CGRect(x: m.x - 320, y: m.y - 200, width: 640, height: 400)
+        case .focus: return focusedWindowRect() ?? CGRect(x: m.x - 320, y: m.y - 200, width: 640, height: 400)
+        case .screen, .all: return displayBounds(containing: m)
+        }
+    }
+
+    func look(_ target: LookTarget) async throws -> LookShot {
+        let (req, what) = Self.request(for: target)
+        let shot = try await recorder.shot(req)
+        let frame = try shot.encodedFrame(includeH264: includeH264)
+        let id = lock.withLock { () -> String in
+            counter += 1
+            let id = "s\(counter)"
+            shots[id] = shot; order.append(id)
+            while order.count > 8 { shots.removeValue(forKey: order.removeFirst()) }
+            return id
+        }
+        return LookShot(id: id, frame: frame, note: "\(what)，\(Int(shot.pixelSize.width))×\(Int(shot.pixelSize.height)) 像素")
+    }
+
+    func toGlobal(shotID: String, x: Double, y: Double) async throws -> (x: Double, y: Double) {
+        guard let shot = lock.withLock({ shots[shotID] }) else { throw VisionError.staleDisplay }
+        let p = try shot.toGlobal(CGPoint(x: x, y: y))
+        return (p.x, p.y)
+    }
+
+    func watch(_ target: LookTarget, threshold: Double) -> AsyncStream<Void> {
+        let rect = Self.region(for: target)
+        let recorder = self.recorder
+        return AsyncStream { cont in
+            let t = Task { @MainActor in
+                for await _ in recorder.watchRegion(rect, threshold: threshold) { cont.yield(()) }
+                cont.finish()
+            }
+            cont.onTermination = { _ in t.cancel() }
+        }
+    }
+}

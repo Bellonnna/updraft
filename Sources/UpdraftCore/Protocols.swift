@@ -74,3 +74,9 @@ public protocol RealtimeProvider: AnyObject, Sendable {
     func interrupt()
     func close() async
 }
+
+public extension RealtimeProvider {
+    /// Whether the provider wants the continuous live screen stream while active. Providers that pay
+    /// per image (text models behind a cascade) say no and only get frames from explicit looks.
+    var wantsLiveVideo: Bool { true }
+}

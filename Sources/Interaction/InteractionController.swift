@@ -8,6 +8,11 @@ public actor InteractionController {
         public var idleToStandby: TimeInterval = 20
         /// A speculative (prewarmed) connection is closed if no wake follows within this time.
         public var prewarmTTL: TimeInterval = 30
+        /// Minimum gap between two looks (model-requested or automatic).
+        public var minLookInterval: TimeInterval = 1.5
+        /// Attach a crop around the mouse when the user says "this/here" (local, no model round trip).
+        public var autoLookOnDeixis = true
+        public var maxWatches = 4
         public var allowTaskWake = true
         public var instructions = InteractionController.defaultInstructions
         public init() {}
@@ -23,6 +28,7 @@ public actor InteractionController {
     - 后台任务的进展会以系统消息出现，用一两句话转述就行，不要念细节。
     - 后台任务需要确认时，屏幕上会弹出本地确认框，只有用户亲手点"允许"才会执行。你只需提醒用户去点；用户明确说不要时可以调用 confirm_task(approved: false) 拒绝。
     - 用户说"先这样""没事了""你休息吧"时调用 go_standby。
+    - 你平时看不到屏幕。需要看时用 look_screen，范围尽量小（pointer/focus 优先，必要时才 screen/all）；用户说"这个/这里"时系统会自动附上鼠标附近的截图。要等屏幕上某个变化（进度条、弹窗、加载完成）就用 watch_screen 布哨兵，不要反复截图。用截图里的位置做标注时，overlay_* 传 shot_id 和像素坐标。
     - 用户提到以前说过的事而你不记得时，用 recall_history 翻记录；用户的偏好、约定等值得长期记住的，用 remember 记下来。
     说话要短，像一个坐在旁边的同事。
     """
@@ -36,6 +42,9 @@ public actor InteractionController {
     private let audio: (any AudioIO)?
     private let confirmUI: (any ConfirmationUI)?
     private let ledger: ContextLedger?
+    private let vision: (any VisionSource)?
+    private var lastLookAt: Date?
+    private var watches: [String: Task<Void, Never>] = [:]
     private var settings: Settings
 
     public private(set) var mode: InteractionMode = .standby
@@ -53,10 +62,10 @@ public actor InteractionController {
     public init(provider: any RealtimeProvider, hub: TaskHub, overlay: (any OverlaySink)? = nil,
                 hud: (any HUDSink)? = nil, quick: (any QuickActions)? = nil, context: (any ContextSource)? = nil,
                 audio: (any AudioIO)? = nil, confirmUI: (any ConfirmationUI)? = nil,
-                ledger: ContextLedger? = nil, settings: Settings = Settings()) {
+                ledger: ContextLedger? = nil, vision: (any VisionSource)? = nil, settings: Settings = Settings()) {
         self.provider = provider; self.hub = hub; self.overlay = overlay; self.hud = hud
         self.quick = quick; self.context = context; self.audio = audio; self.confirmUI = confirmUI
-        self.ledger = ledger; self.settings = settings
+        self.ledger = ledger; self.vision = vision; self.settings = settings
     }
 
     // MARK: Tools exposed to the realtime model
@@ -75,9 +84,9 @@ public actor InteractionController {
         ToolSpec(name: "confirm_task", description: "拒绝后台任务的确认请求（approved 只能为 false）。批准必须由用户在本地确认框里亲手点击。",
                  parametersJSON: #"{"type":"object","properties":{"task_id":{"type":"string"},"approved":{"type":"boolean"}},"required":["task_id","approved"]}"#),
         ToolSpec(name: "overlay_point", description: "在屏幕坐标（全局逻辑点）处显示指示光标，可带标签。",
-                 parametersJSON: #"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"label":{"type":"string"}},"required":["x","y"]}"#),
+                 parametersJSON: #"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"label":{"type":"string"},"shot_id":{"type":"string","description":"可选：给了就表示 x/y 是该截图里的像素坐标"}},"required":["x","y"]}"#),
         ToolSpec(name: "overlay_circle", description: "在屏幕上圈出一个区域。",
-                 parametersJSON: #"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"radius":{"type":"number"},"label":{"type":"string"}},"required":["x","y"]}"#),
+                 parametersJSON: #"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"radius":{"type":"number"},"label":{"type":"string"},"shot_id":{"type":"string","description":"可选：给了就表示 x/y 是该截图里的像素坐标"}},"required":["x","y"]}"#),
         ToolSpec(name: "overlay_clear", description: "清除屏幕上的所有标注。", parametersJSON: #"{"type":"object","properties":{}}"#),
         ToolSpec(name: "go_standby", description: "用户不再需要你时进入待机。", parametersJSON: #"{"type":"object","properties":{}}"#),
     ]
@@ -90,7 +99,19 @@ public actor InteractionController {
                  parametersJSON: #"{"type":"object","properties":{"key":{"type":"string","description":"简短主题，如 偏好/称呼/项目"},"text":{"type":"string"},"append":{"type":"boolean"}},"required":["key","text"]}"#),
     ]
 
-    public var allTools: [ToolSpec] { Self.coreTools + (ledger == nil ? [] : Self.memoryTools) + (quick?.tools ?? []) }
+    /// Vision tools: only offered when a vision source is attached.
+    public static let visionTools: [ToolSpec] = [
+        ToolSpec(name: "look_screen", description: "需要看屏幕时调用（平时你看不到屏幕）。target: pointer=鼠标附近, focus=当前焦点控件, screen=鼠标所在整块屏, all=所有屏幕拼图。尽量用最小的范围。图片会附在对话里，返回 shot_id。",
+                 parametersJSON: #"{"type":"object","properties":{"target":{"type":"string","enum":["pointer","focus","screen","all"]},"why":{"type":"string"}},"required":["target"]}"#),
+        ToolSpec(name: "watch_screen", description: "布置一个本地哨兵：某个区域发生明显变化时通知你（不花 token）。用于“盯着进度条/等弹窗/等页面加载完”。then=look 时会自动附上变化后的画面。返回 watch_id。",
+                 parametersJSON: #"{"type":"object","properties":{"target":{"type":"string","enum":["pointer","focus","screen"]},"then":{"type":"string","enum":["look","tell"]},"timeout_s":{"type":"number","description":"默认 600，最大 3600"},"note":{"type":"string","description":"触发时提醒你要做什么"}},"required":["target"]}"#),
+        ToolSpec(name: "cancel_watch", description: "取消哨兵。watch_id 为 all 时全部取消。",
+                 parametersJSON: #"{"type":"object","properties":{"watch_id":{"type":"string"}},"required":["watch_id"]}"#),
+    ]
+
+    public var allTools: [ToolSpec] {
+        Self.coreTools + (ledger == nil ? [] : Self.memoryTools) + (vision == nil ? [] : Self.visionTools) + (quick?.tools ?? [])
+    }
 
     // MARK: Lifecycle
 
@@ -109,6 +130,8 @@ public actor InteractionController {
     }
 
     public func stop() async {
+        for w in watches.values { w.cancel() }
+        watches.removeAll()
         for l in loops { l.cancel() }
         loops.removeAll()
         if connected { await provider.close(); connected = false }
@@ -167,6 +190,7 @@ public actor InteractionController {
 
     public func goStandby() async {
         guard mode == .active else { return }
+        // Sentinels keep running in standby (they are local); their notices queue for the next wake.
         mode = .standby
         for l in streamLoops { l.cancel() }
         streamLoops.removeAll()
@@ -184,7 +208,9 @@ public actor InteractionController {
         }
         if let context {
             let p = provider
-            streamLoops.append(Task { for await f in context.liveFrames() { if Task.isCancelled { break }; p.sendFrame(f) } })
+            if p.wantsLiveVideo {
+                streamLoops.append(Task { for await f in context.liveFrames() { if Task.isCancelled { break }; p.sendFrame(f) } })
+            }
         }
     }
 
@@ -234,6 +260,9 @@ public actor InteractionController {
             await provider.sendToolResult(callID: callID, outputJSON: out)
         case .userTranscript(let text, true):
             await ledger?.record(role: "user", text: text)
+            if mode == .active, settings.autoLookOnDeixis, vision != nil, Self.isDeictic(text) {
+                _ = await look(.pointer, reason: "deixis")
+            }
         case .assistantTranscript(let text, true):
             await ledger?.record(role: "assistant", text: text)
         case .disconnected:
@@ -311,13 +340,29 @@ public actor InteractionController {
             }
             do { try await hub.confirm(TaskID(id), approved: false); return ok(["status": "rejected"]) }
             catch { return ok(["error": "\(error)"]) }
-        case "overlay_point":
-            guard let x = num("x"), let y = num("y") else { return ok(["error": "缺少坐标"]) }
-            await overlay?.show(.point(x: x, y: y, label: a["label"] as? String)); return ok(["status": "shown"])
-        case "overlay_circle":
-            guard let x = num("x"), let y = num("y") else { return ok(["error": "缺少坐标"]) }
-            await overlay?.show(.circle(x: x, y: y, radius: num("radius") ?? 40, label: a["label"] as? String))
+        case "overlay_point", "overlay_circle":
+            guard var x = num("x"), var y = num("y") else { return ok(["error": "缺少坐标"]) }
+            if let shot = a["shot_id"] as? String {
+                guard let vision else { return ok(["error": "没有可用的截图来源"]) }
+                do { (x, y) = try await vision.toGlobal(shotID: shot, x: x, y: y) }
+                catch { return ok(["error": "截图坐标已失效（屏幕布局变了），请重新 look_screen：\(error)"]) }
+            }
+            if name == "overlay_point" {
+                await overlay?.show(.point(x: x, y: y, label: a["label"] as? String))
+            } else {
+                await overlay?.show(.circle(x: x, y: y, radius: num("radius") ?? 40, label: a["label"] as? String))
+            }
             return ok(["status": "shown"])
+        case "look_screen":
+            guard let target = LookTarget(rawValue: a["target"] as? String ?? "pointer") else { return ok(["error": "未知 target"]) }
+            return ok(await look(target, reason: "model"))
+        case "watch_screen":
+            return ok(startWatch(a))
+        case "cancel_watch":
+            let id = a["watch_id"] as? String ?? "all"
+            let ids = id == "all" ? Array(watches.keys) : [id]
+            for w in ids { watches.removeValue(forKey: w)?.cancel() }
+            return ok(["status": "cancelled", "count": ids.count])
         case "overlay_clear":
             await overlay?.clear(); return ok(["status": "cleared"])
         case "go_standby":
@@ -355,6 +400,80 @@ public actor InteractionController {
         case "app_quit": return .appQuit(bundleID: v)
         case "task_finished": return .taskFinished(TaskID(v))
         default: return nil
+        }
+    }
+
+
+    // MARK: Vision
+
+    static let deicticWords = ["这个", "这里", "那个", "那里", "这儿", "那儿", "这块", "这张", "这段", "上面这", "下面这",
+                               "this one", "this", "here", "that one"]
+
+    /// Cheap local check for pointing words ("这个/这里/this/here").
+    public static func isDeictic(_ text: String) -> Bool {
+        let t = text.lowercased()
+        return deicticWords.contains { w in
+            if w.allSatisfy({ $0.isASCII }) {
+                return t.range(of: "\\b\(w)\\b", options: .regularExpression) != nil
+            }
+            return t.contains(w)
+        }
+    }
+
+    /// Take one look and attach it to the conversation. Rate-limited; returns a tool-result dictionary.
+    func look(_ target: LookTarget, reason: String) async -> [String: Any] {
+        guard let vision else { return ["error": "没有可用的截图来源"] }
+        if let last = lastLookAt, Date().timeIntervalSince(last) < settings.minLookInterval {
+            return ["status": "skipped", "reason": "刚看过，画面已在对话里"]
+        }
+        do {
+            let shot = try await vision.look(target)
+            lastLookAt = Date()
+            provider.sendFrame(shot.frame)
+            if reason == "deixis" {
+                await provider.injectNotice("（用户在指代屏幕上的东西，已附上鼠标附近的截图 shot_id=\(shot.id)：\(shot.note)）", priority: .ambient)
+            }
+            return ["status": "attached", "shot_id": shot.id, "covers": shot.note,
+                    "size": "\(shot.frame.pixelWidth)x\(shot.frame.pixelHeight)"]
+        } catch {
+            return ["error": "截图失败：\(error)"]
+        }
+    }
+
+    private func startWatch(_ a: [String: Any]) -> [String: Any] {
+        guard let vision else { return ["error": "没有可用的截图来源"] }
+        guard watches.count < settings.maxWatches else { return ["error": "哨兵太多了（上限 \(settings.maxWatches)），先取消一些"] }
+        let target = LookTarget(rawValue: a["target"] as? String ?? "screen") ?? .screen
+        guard target != .all else { return ["error": "哨兵不支持 all，请选具体区域"] }
+        let then = a["then"] as? String ?? "tell"
+        let timeout = min(max((a["timeout_s"] as? NSNumber)?.doubleValue ?? 600, 5), 3600)
+        let note = a["note"] as? String ?? ""
+        let id = "w" + String(UUID().uuidString.prefix(6)).lowercased()
+        let stream = vision.watch(target, threshold: 0.08)
+        watches[id] = Task { [weak self] in
+            // The timeout sleeps inside the group so cancelAll() really stops it (awaiting another
+            // Task's value would ignore cancellation and hold the group open until the timeout).
+            let fired: Bool = await withTaskGroup(of: Bool.self) { g in
+                g.addTask { for await _ in stream { return true }; return false }
+                g.addTask { try? await Task.sleep(nanoseconds: UInt64(timeout * 1e9)); return false }
+                let r = await g.next() ?? false
+                g.cancelAll()
+                return r
+            }
+            await self?.watchEnded(id: id, fired: fired, then: then, note: note)
+        }
+        return ["watch_id": id, "status": "watching", "target": target.rawValue, "timeout_s": Int(timeout)]
+    }
+
+    private func watchEnded(id: String, fired: Bool, then: String, note: String) async {
+        guard watches.removeValue(forKey: id) != nil else { return }   // cancelled meanwhile
+        let text = fired ? "哨兵 \(id) 触发：画面有变化。\(note)" : "哨兵 \(id) 超时未触发。\(note)"
+        if fired, then == "look", mode == .active { _ = await look(.screen, reason: "watch") }
+        if mode == .active, !userSpeaking {
+            await provider.injectNotice(text, priority: .normal)
+        } else {
+            pendingNotices.append((text, .normal))
+            await hud?.toast(text)
         }
     }
 

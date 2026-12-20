@@ -265,7 +265,7 @@ public final class CodexRealtimeProvider: RealtimeProvider, @unchecked Sendable 
 }
 
 /// Audio, injected text and server-request replies can write from different tasks.
-private final class SerializedLines: LineTransport {
+final class SerializedLines: LineTransport {
     let base: any LineTransport
     private let lock = NSLock()
     init(_ base: any LineTransport) { self.base = base }

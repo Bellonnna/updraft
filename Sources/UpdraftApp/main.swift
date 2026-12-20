@@ -101,7 +101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         guard let provider = makeProvider() else {
             overlay.setHUD(.standby)
-            overlay.toast("未配置实时模型：菜单栏 → 设置 MOSS-Live 或 OpenAI Key")
+            overlay.toast("没有可用的模型：安装并登录 ChatGPT 桌面版（Codex），或在菜单栏设置模型 API")
             return
         }
         let ic = InteractionController(provider: provider, hub: hub, overlay: adapter, hud: adapter,
@@ -109,23 +109,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        context: RecorderContext(recorder: recorder),
                                        audio: SpeakerAndMic(recorder: recorder),
                                        confirmUI: AlertConfirmationUI(),
-                                       ledger: ledger)
+                                       ledger: ledger,
+                                       vision: RecorderVision(recorder: recorder, includeH264: provider is MossLiveProvider))
         await ic.start()
+        overlay.toast("Updraft 已就绪：\(Self.providerChoices.first { provider.id.hasPrefix($0.id) || provider.id.contains($0.id) }?.name ?? provider.id)")
         controller = ic
     }
 
-    /// Preferred provider first (menu choice), then whichever has a key.
+    /// Provider ids, in menu order.
+    static let providerChoices: [(id: String, name: String)] = [
+        ("subscription", "ChatGPT 订阅（无需 Key，本机识别+朗读）"),
+        ("api", "自定义模型 API（OpenAI 兼容）"),
+        ("moss", "MOSS-Live（全双工）"),
+        ("openai", "OpenAI Realtime"),
+    ]
+
+    /// The menu choice if it is usable, otherwise the first usable one. Without any key this is the
+    /// ChatGPT subscription through the local Codex app-server.
     private func makeProvider() -> (any RealtimeProvider)? {
-        let preferred = UserDefaults.standard.string(forKey: "realtimeProvider") ?? "moss"
-        for id in preferred == "openai" ? ["openai", "moss"] : ["moss", "openai"] {
-            if id == "moss", let key = Keychain.secret("moss-live", env: "MOSS_API_KEY") {
-                return MossLiveProvider(options: .init(apiKey: key))
-            }
-            if id == "openai", let key = Keychain.secret("openai", env: "OPENAI_API_KEY") {
-                return OpenAIRealtimeProvider(options: .init(apiKey: key))
+        let d = UserDefaults.standard
+        let preferred = d.string(forKey: "realtimeProvider")
+        let fallback = ["moss", "openai", "api", "subscription"]
+        let order = (preferred.map { [$0] } ?? []) + fallback.filter { $0 != preferred }
+        for id in order {
+            switch id {
+            case "moss":
+                if let key = Keychain.secret("moss-live", env: "MOSS_API_KEY") { return MossLiveProvider(options: .init(apiKey: key)) }
+            case "openai":
+                if let key = Keychain.secret("openai", env: "OPENAI_API_KEY") { return OpenAIRealtimeProvider(options: .init(apiKey: key)) }
+            case "api":
+                if let base = d.string(forKey: "llmBaseURL").flatMap(URL.init(string:)), let model = d.string(forKey: "llmModel"), !model.isEmpty {
+                    let brain = OpenAICompatBrain(config: .init(baseURL: base, apiKey: Keychain.secret("llm-api", env: "UPDRAFT_LLM_KEY"),
+                                                                model: model, supportsImages: d.bool(forKey: "llmImages")))
+                    return CascadeProvider(brain: brain, stt: AppleSpeechToText(), tts: AppleTextToSpeech())
+                }
+            case "subscription":
+                if CodexAppServerExecutor.resolvePath() != nil {
+                    let model = d.string(forKey: "subscriptionModel") ?? "gpt-6-luna"
+                    let brain = CodexSubscriptionBrain(config: .init(model: model))
+                    return CascadeProvider(brain: brain, stt: AppleSpeechToText(), tts: AppleTextToSpeech())
+                }
+            default: break
             }
         }
         return nil
+    }
+
+    @objc func setCustomAPI() {
+        let d = UserDefaults.standard
+        let alert = NSAlert()
+        alert.messageText = "自定义模型 API（OpenAI 兼容）"
+        alert.informativeText = "例：https://api.deepseek.com/v1 + deepseek-chat；本地 Ollama：http://localhost:11434/v1。Key 存在钥匙串。"
+        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 340, height: 120))
+        stack.orientation = .vertical
+        let base = NSTextField(string: d.string(forKey: "llmBaseURL") ?? "")
+        base.placeholderString = "Base URL"
+        let model = NSTextField(string: d.string(forKey: "llmModel") ?? "")
+        model.placeholderString = "模型名"
+        let key = NSSecureTextField(string: "")
+        key.placeholderString = "API Key（留空表示不改）"
+        let images = NSButton(checkboxWithTitle: "模型支持图片", target: nil, action: nil)
+        images.state = d.bool(forKey: "llmImages") ? .on : .off
+        for v in [base, model, key, images] { stack.addArrangedSubview(v); v.widthAnchor.constraint(equalToConstant: 340).isActive = true }
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "保存"); alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        d.set(base.stringValue.trimmingCharacters(in: .whitespaces), forKey: "llmBaseURL")
+        d.set(model.stringValue.trimmingCharacters(in: .whitespaces), forKey: "llmModel")
+        d.set(images.state == .on, forKey: "llmImages")
+        if !key.stringValue.isEmpty { Keychain.set("llm-api", key.stringValue) }
+        overlay.toast("已保存，重启 Updraft 生效")
     }
 
     /// Standby keeps the local pre-roll buffer and (if allowed) on-device wake words.
@@ -301,8 +355,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "暂停并清空本地缓冲", action: #selector(pauseBuffer), keyEquivalent: ""))
         menu.addItem(.separator())
         let pick = NSMenu()
-        let current = UserDefaults.standard.string(forKey: "realtimeProvider") ?? "moss"
-        for (id, name) in [("moss", "MOSS-Live（全双工）"), ("openai", "OpenAI Realtime")] {
+        let current = UserDefaults.standard.string(forKey: "realtimeProvider") ?? "subscription"
+        for (id, name) in Self.providerChoices {
             let item = NSMenuItem(title: name, action: #selector(chooseProvider(_:)), keyEquivalent: "")
             item.representedObject = id
             item.target = self
@@ -312,6 +366,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let pickItem = NSMenuItem(title: "实时模型", action: nil, keyEquivalent: "")
         pickItem.submenu = pick
         menu.addItem(pickItem)
+        menu.addItem(NSMenuItem(title: "设置自定义模型 API…", action: #selector(setCustomAPI), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "设置 MOSS-Live Key…", action: #selector(setMossKey), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "设置 OpenAI Key…", action: #selector(setOpenAIKey), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "权限…", action: #selector(showPermissions), keyEquivalent: ""))
