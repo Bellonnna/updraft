@@ -73,7 +73,7 @@
 - **r15**：麦克风和播放改成共用一个 `AVAudioEngine`。打开系统 voice processing 后，系统会拿助手自己的声音做参考，从麦克风信号里消掉，这样外放时它不会被自己打断。播放支持变采样率，插话时能立刻停。
 - ⚠️ **夜里真机出了问题**：锁屏状态下打开 voice processing 失败（-10875）。之后本机 CoreAudio 的麦克风输入一直卡住，任何进程第一次打开麦克风都不返回。我没有 sudo，重启不了 coreaudiod。
   - 所以**回声消除现在默认关闭**。菜单里有「回声消除（实验，外放时用）」开关，重启 Updraft 后生效。白天你在的时候我们一起验证。
-- **r16**（Codex）：音频启动加 3 秒超时，卡住也不会冻住 App。麦克风不可用时降级成只录屏幕，每 30 秒重试。锁屏时不开 voice processing。
+- **r16**（Codex，额度用完后 05:33 重试）：音频启动加 3 秒超时，卡住也不会冻住 App。麦克风不可用时降级成只录屏幕，每 30 秒重试。锁屏时不开 voice processing。
 - 新增诊断命令：`open -W -n -g build/Updraft.app --args --audio-probe`，结果写在 `~/Library/Logs/Updraft/audio-probe.log`。它会测试四种音频图（回声消除开/关 × 有没有播放）能不能启动。
 
 ## 需要你知道的
