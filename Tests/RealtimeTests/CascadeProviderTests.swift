@@ -77,14 +77,16 @@ final class CascadeProviderTests: XCTestCase {
         XCTAssertEqual(b, " 还有半句")
         var short = "好。嗯。这样就行了。"
         XCTAssertEqual(SentenceCutter.take(&short), ["好。嗯。这样就行了。"])   // too-short pieces merge
+        var first = "好的我来看看，屏幕上有什么。"
+        XCTAssertEqual(SentenceCutter.take(&first, soft: true), ["好的我来看看，", "屏幕上有什么。"])
     }
 
     func testVADEdges() {
         var v = EnergyVAD()
         XCTAssertEqual(v.process(tone(ms: 400, amplitude: 50), assistantTalking: false), [])
         XCTAssertEqual(v.process(tone(ms: 200, amplitude: 3000), assistantTalking: false), [.start])
-        XCTAssertEqual(v.process(tone(ms: 400, amplitude: 50), assistantTalking: false), [])
-        XCTAssertEqual(v.process(tone(ms: 400, amplitude: 50), assistantTalking: false), [.end])
+        XCTAssertEqual(v.process(tone(ms: 300, amplitude: 50), assistantTalking: false), [])
+        XCTAssertEqual(v.process(tone(ms: 300, amplitude: 50), assistantTalking: false), [.end])
         // Barge-in needs louder, longer speech while the assistant talks.
         XCTAssertEqual(v.process(tone(ms: 120, amplitude: 1000), assistantTalking: true), [])
         XCTAssertEqual(v.process(tone(ms: 200, amplitude: 3000), assistantTalking: true), [.start])

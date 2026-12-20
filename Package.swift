@@ -32,7 +32,7 @@ let package = Package(
                                                          "-Xlinker", "__info_plist", "-Xlinker", "Sources/UpdraftApp/Info.plist"])]),
         .executableTarget(name: "UpdraftCUAMCP", dependencies: ["CUA", "UpdraftCore"]),
         .executableTarget(name: "UpdraftDemo",
-                          dependencies: ["UpdraftCore", "RingBuffer", "Capture", "CUA", "Overlay", "Executors"]),
+                          dependencies: ["UpdraftCore", "RingBuffer", "Capture", "CUA", "Overlay", "Executors", "Realtime"]),
         // Tests
         .testTarget(name: "UpdraftCoreTests", dependencies: ["UpdraftCore"]),
         .testTarget(name: "TriggersTests", dependencies: ["Triggers", "UpdraftCore"]),

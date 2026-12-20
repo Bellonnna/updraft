@@ -24,7 +24,7 @@ public struct EnergyVAD: Sendable {
     public enum Edge: Equatable, Sendable { case none, start, end }
     public var minSpeechRMS: Double = 450          // ≈ -37 dBFS
     public var startFrames = 4                     // 80 ms above threshold
-    public var endFrames = 35                      // 700 ms below threshold
+    public var endFrames = 25                      // 500 ms below threshold
     public var bargeInFactor = 1.8
     public var bargeInFrames = 8                   // 160 ms while assistant talks
     public private(set) var inSpeech = false
@@ -72,8 +72,10 @@ public struct EnergyVAD: Sendable {
 /// Cuts streamed text into speakable sentences.
 public enum SentenceCutter {
     static let enders: Set<Character> = ["。", "！", "？", "!", "?", "；", ";", "…", "\n"]
+    static let softEnders: Set<Character> = ["，", ",", "、", "：", ":"]
     /// Returns complete sentences from the front of `buffer` and leaves the rest.
-    public static func take(_ buffer: inout String, minLength: Int = 6) -> [String] {
+    /// `soft` also cuts at commas (used for the first phrase of a turn, to start talking sooner).
+    public static func take(_ buffer: inout String, minLength: Int = 6, soft: Bool = false) -> [String] {
         var out: [String] = []
         var start = buffer.startIndex
         var i = buffer.startIndex
@@ -82,6 +84,7 @@ public enum SentenceCutter {
             let next = buffer.index(after: i)
             // "." ends a sentence only before whitespace (not 3.14 or a URL).
             let isEnd = enders.contains(c) || (c == "." && next < buffer.endIndex && buffer[next].isWhitespace)
+                || (soft && softEnders.contains(c) && out.isEmpty)
             if isEnd, buffer.distance(from: start, to: next) >= minLength {
                 let s = buffer[start..<next].trimmingCharacters(in: .whitespacesAndNewlines)
                 if !s.isEmpty { out.append(s) }
@@ -238,13 +241,14 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
             }
         }
         var full = "", pending = ""
+        var spokeFirst = false
         for await event in stream {
             if Task.isCancelled { break }
             switch event {
             case .textDelta(let d):
                 full += d; pending += d
                 emit(.assistantTranscript(text: d, final: false))
-                for s in SentenceCutter.take(&pending) { sentenceSink.yield(s) }
+                for s in SentenceCutter.take(&pending, soft: !spokeFirst) { sentenceSink.yield(s); spokeFirst = true }
             case .toolCall(let id, let name, let args):
                 emit(.toolCall(callID: id, name: name, argumentsJSON: args))
             case .error(let e):
