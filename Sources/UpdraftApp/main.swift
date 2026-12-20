@@ -100,7 +100,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
                 _ = await withCheckedContinuation { c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }
             }
-            do { try await startStandby(); appLog.write("待机缓冲已启动，mode=\(recorder.mode) 唤醒词错误=\(String(describing: recorder.wakeWordError))") }
+            do { try await startStandby(); appLog.write("待机缓冲已启动，mode=\(recorder.mode) 屏幕=\(recorder.screenError.map { "不可用(\($0))" } ?? "正常") 唤醒词错误=\(String(describing: recorder.wakeWordError))") }
             catch { appLog.write("待机缓冲启动失败：\(error)"); overlay.toast("本地缓冲未启动：\(error.localizedDescription)（检查录屏/麦克风权限）") }
         }
 
