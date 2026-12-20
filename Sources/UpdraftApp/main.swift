@@ -34,6 +34,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         // Exec mode: run one of the tools bundled next to us, so it inherits Updraft's permissions
         // (TCC attributes a child to its responsible app). Only bundled tools, never arbitrary commands.
+        // Status mode: write permission status (as seen by Updraft itself) to ~/Library/Logs/Updraft/permissions.txt.
+        if CommandLine.arguments.contains("--status") {
+            let logs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Updraft")
+            try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+            let text = Permissions.status().map { "\($0.granted ? "OK" : "MISSING") \($0.name)" }.joined(separator: "\n")
+            try? (text + "\n").write(to: logs.appendingPathComponent("permissions.txt"), atomically: true, encoding: .utf8)
+            NSApp.terminate(nil)
+            return
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--exec") {
             runBundledTool(Array(CommandLine.arguments[(i + 1)...]))
             return
