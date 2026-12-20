@@ -63,6 +63,8 @@ public protocol RealtimeProvider: AnyObject, Sendable {
     var id: String { get }
     /// Whether pre-roll audio may be pushed faster than realtime.
     var acceptsFasterThanRealtimeAudio: Bool { get }
+    /// Requirement (not just an extension member) so calls on `any RealtimeProvider` dispatch dynamically.
+    var wantsLiveVideo: Bool { get }
     var events: AsyncStream<RealtimeEvent> { get }
     func connect(_ config: RealtimeSessionConfig) async throws
     func sendAudio(_ pcm16k: Data)

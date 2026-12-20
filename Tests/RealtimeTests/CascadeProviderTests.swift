@@ -96,6 +96,11 @@ final class CascadeProviderTests: XCTestCase {
         Task { for await e in p.events { await log.add(e) } }
     }
 
+    func testWantsLiveVideoDispatchesThroughExistential() {
+        let p: any RealtimeProvider = CascadeProvider(brain: FakeBrain(), stt: FakeSTT(), tts: FakeTTS())
+        XCTAssertFalse(p.wantsLiveVideo)
+    }
+
     func testFullTurnSpeaksAndForwardsTools() async throws {
         let brain = FakeBrain(), stt = FakeSTT(), tts = FakeTTS()
         brain.script = [.textDelta("好的，我来打开计算器。"), .toolCall(callID: "c1", name: "delegate_task", argumentsJSON: "{}"),

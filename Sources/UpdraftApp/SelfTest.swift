@@ -39,26 +39,48 @@ final class LoggingProvider: RealtimeProvider, @unchecked Sendable {
     let base: any RealtimeProvider
     let log: AppLog
     let turns = TurnCounter()
+    /// false: only latency, tool names and errors (normal use); true: every event (self-test).
+    let verbose: Bool
     var id: String { base.id }
     var acceptsFasterThanRealtimeAudio: Bool { base.acceptsFasterThanRealtimeAudio }
     var wantsLiveVideo: Bool { base.wantsLiveVideo }
 
-    init(base: any RealtimeProvider, log: AppLog) { self.base = base; self.log = log }
+    init(base: any RealtimeProvider, log: AppLog, verbose: Bool = true) {
+        self.base = base; self.log = log; self.verbose = verbose
+    }
 
     var events: AsyncStream<RealtimeEvent> {
         let upstream = base.events
-        let log = self.log, turns = self.turns
+        let log = self.log, turns = self.turns, verbose = self.verbose
         return AsyncStream { cont in
             let t = Task {
                 var audioBytes = 0
+                // Latency: user stopped speaking → final transcript → first reply audio.
+                var stoppedAt: Date?, transcriptAt: Date?, firstAudioLogged = true
+                func ms(_ d: Date?) -> String { d.map { "\(Int(Date().timeIntervalSince($0) * 1000))ms" } ?? "?" }
                 for await e in upstream {
                     switch e {
-                    case .audioOut(let d, _): audioBytes += d.count
+                    case .userStoppedSpeaking:
+                        stoppedAt = Date()
+                        if verbose { log.write("事件 userStoppedSpeaking") }
+                    case .userTranscript(let text, true):
+                        transcriptAt = Date(); firstAudioLogged = false
+                        log.write(verbose ? "事件 \(String(describing: e).prefix(300))"
+                                          : "用户说完→转写 \(ms(stoppedAt))（\(text.count) 字）")
+                    case .audioOut(let d, _):
+                        audioBytes += d.count
+                        if !firstAudioLogged {
+                            firstAudioLogged = true
+                            log.write("延迟：用户说完→首音 \(ms(stoppedAt))，转写→首音 \(ms(transcriptAt))")
+                        }
                     case .assistantTranscript(_, false), .userTranscript(_, false): break
                     case .assistantTurnDone:
-                        log.write("事件 assistantTurnDone（本轮合成音频 \(audioBytes / 1000) KB）"); audioBytes = 0
+                        if verbose { log.write("事件 assistantTurnDone（本轮合成音频 \(audioBytes / 1000) KB）") }
+                        audioBytes = 0; stoppedAt = nil
                         turns.bump()
-                    default: log.write("事件 \(String(describing: e).prefix(300))")
+                    case .toolCall(_, let name, _) where !verbose: log.write("工具 \(name)")
+                    case .error, .disconnected: log.write("事件 \(String(describing: e).prefix(300))")
+                    default: if verbose { log.write("事件 \(String(describing: e).prefix(300))") }
                     }
                     cont.yield(e)
                 }
@@ -74,22 +96,23 @@ final class LoggingProvider: RealtimeProvider, @unchecked Sendable {
     }
     func sendAudio(_ pcm16k: Data) { base.sendAudio(pcm16k) }
     func sendFrame(_ frame: EncodedFrame) {
-        log.write("sendFrame \(frame.pixelWidth)×\(frame.pixelHeight) jpeg=\(frame.jpeg.count / 1000)KB")
+        if verbose { log.write("sendFrame \(frame.pixelWidth)×\(frame.pixelHeight) jpeg=\(frame.jpeg.count / 1000)KB")
+        }
         base.sendFrame(frame)
     }
     func injectContext(_ pack: ContextPack) async {
-        log.write("injectContext frames=\(pack.frames.count) preRoll=\((pack.preRollAudio?.count ?? 0) / 32)ms")
+        if verbose { log.write("injectContext frames=\(pack.frames.count) preRoll=\((pack.preRollAudio?.count ?? 0) / 32)ms") }
         await base.injectContext(pack)
     }
     func injectNotice(_ text: String, priority: NoticePriority) async {
-        log.write("injectNotice[\(priority)] \(text.prefix(200))")
+        if verbose { log.write("injectNotice[\(priority)] \(text.prefix(200))") }
         await base.injectNotice(text, priority: priority)
     }
     func sendToolResult(callID: String, outputJSON: String) async {
-        log.write("toolResult \(callID) \(outputJSON.prefix(300))")
+        if verbose || outputJSON.contains("\"error\"") { log.write("toolResult \(callID) \(outputJSON.prefix(300))") }
         await base.sendToolResult(callID: callID, outputJSON: outputJSON)
     }
-    func interrupt() { log.write("interrupt"); base.interrupt() }
+    func interrupt() { log.write("interrupt（插话打断）"); base.interrupt() }
     func close() async { log.write("close"); await base.close() }
 }
 

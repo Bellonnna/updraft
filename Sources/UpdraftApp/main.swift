@@ -106,7 +106,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         var selfTestLog: AppLog?
         var selfTestMic: SyntheticMic?
-        var chosen = makeProvider()
+        var chosen: (any RealtimeProvider)? = makeProvider().map { LoggingProvider(base: $0, log: appLog, verbose: false) }
         if selftest {
             let log = AppLog(name: "selftest", truncate: true)
             let model = UserDefaults.standard.string(forKey: "subscriptionModel") ?? "gpt-6-luna"
@@ -133,7 +133,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        audio: selfTestMic ?? SpeakerAndMic(recorder: recorder),
                                        confirmUI: AlertConfirmationUI(),
                                        ledger: ledger,
-                                       vision: RecorderVision(recorder: recorder, includeH264: provider is MossLiveProvider))
+                                       vision: RecorderVision(recorder: recorder, includeH264: ((provider as? LoggingProvider)?.base ?? provider) is MossLiveProvider))
         await ic.start()
         appLog.write("模型：\(Self.label(provider.id))")
         overlay.toast("Updraft 已就绪：\(Self.label(provider.id))")

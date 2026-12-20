@@ -156,11 +156,13 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
             return await leases.isValid(lease)
         })
         func schema(_ name: String) -> String {
-            let t = CUAToolSchema.tools.first { ($0["name"] as? String) == name }?["inputSchema"] ?? [:]
+            var t = CUAToolSchema.tools.first { ($0["name"] as? String) == name }?["inputSchema"] as? [String: Any] ?? [:]
+            // Voice path attaches images via look_screen(app:), not inside the quick_state text result.
+            if var props = t["properties"] as? [String: Any] { props["screenshot"] = nil; t["properties"] = props }
             return String(decoding: (try? JSONSerialization.data(withJSONObject: t)) ?? Data("{}".utf8), as: UTF8.self)
         }
         tools = [
-            ToolSpec(name: "quick_state", description: "读取某个应用前台窗口的可交互元素（带 index 和 version）。用于快速定位要点击或指向的元素。",
+            ToolSpec(name: "quick_state", description: "读取某个应用前台窗口的可交互元素（带 index 和 version）。用于快速定位要点击或指向的元素。要看这个应用的画面用 look_screen 并传 app。",
                      parametersJSON: schema("get_app_state")),
             ToolSpec(name: "quick_act", description: "在一个应用里立即执行 1–5 步简单操作并本地校验（press/set_value 优先）。发送、删除、付款等需要确认的操作不要用这个，改用 delegate_task。",
                      parametersJSON: schema("act")),
