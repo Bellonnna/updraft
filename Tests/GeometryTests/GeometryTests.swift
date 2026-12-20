@@ -6,6 +6,23 @@ final class GeometryTests: XCTestCase {
     private let left = CGRect(x: -1920, y: -180, width: 1920, height: 1080)
     private let below = CGRect(x: 0, y: 900, width: 1280, height: 800)
 
+    func testGenerationTracksDisplayTransitionsNotPointerMotionWithinDisplay() throws {
+        let fence = DisplayFrameFence()
+        func layout(_ x: CGFloat, scale: CGFloat = 2) throws -> DisplayLayout {
+            try DisplayLayout(primaryID: 2, screens: [(1, left, 1), (2, main, scale)],
+                              pointer: CGPoint(x: x, y: 100), fence: fence)
+        }
+        let initial = try layout(50)
+        XCTAssertEqual(try layout(0).generation, initial.generation)
+        let moved = try layout(-1)
+        XCTAssertEqual(moved.pointerDisplay.displayID, 1)
+        XCTAssertEqual(moved.layoutVersion, initial.layoutVersion)
+        XCTAssertEqual(moved.generation, initial.generation + 1)
+        XCTAssertEqual(try layout(50).generation, initial.generation + 2)
+        XCTAssertEqual(try layout(50, scale: 1).generation, initial.generation + 3)
+        XCTAssertEqual(try layout(50).generation, initial.generation + 4)
+    }
+
     func testMixedScalesAndNegativeOrigins() throws {
         let layout = try DisplayLayout(primaryID: 2, screens: [(1, left, 1), (2, main, 2), (3, below, 2)])
         XCTAssertEqual(layout.primary.displayID, 2)

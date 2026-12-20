@@ -4,7 +4,7 @@ import Synchronization
 import UpdraftCore
 import XCTest
 
-private final class RecorderAudio: AudioCapturing {
+final class RecorderAudio: AudioCapturing {
     struct State {
         var bytes = Data()
         var data: (@Sendable (Data) -> Void)?
@@ -42,6 +42,7 @@ final class RecorderScreen: ScreenCapturing {
         var denied = Set<String>()
         var fail = false
         var stopped = false
+        var frames = [UInt32: RawFrame]()
     }
     let state = Mutex(State())
 
@@ -58,8 +59,9 @@ final class RecorderScreen: ScreenCapturing {
 
     func setActive(_ active: Bool) async throws {}
     func stop() async { state.withLock { $0.stopped = true } }
-    func wipe() { state.withLock { $0.callback = nil } }
-    func latestRaw() -> RawFrame? { nil }
+    func wipe() { state.withLock { $0.callback = nil; $0.frames.removeAll() } }
+    func latestRaw() -> RawFrame? { state.withLock { $0.frames.values.first } }
+    func latestRawFrames() -> [UInt32: RawFrame] { state.withLock { $0.frames } }
 }
 
 @MainActor

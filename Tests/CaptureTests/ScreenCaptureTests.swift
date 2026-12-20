@@ -11,6 +11,7 @@ private final class FakeScreen: ScreenSource {
         var rates: [Int] = []
         var idle: (@Sendable (Date, UInt64) -> Void)?
         var callbacks: [@Sendable (RawFrame) -> Void] = []
+        var stops = 0
     }
     let state = Mutex(State())
 
@@ -26,7 +27,7 @@ private final class FakeScreen: ScreenSource {
     }
 
     func setFPS(_ fps: Int) async throws { state.withLock { $0.rates.append(fps) } }
-    func stop() async {}
+    func stop() async { state.withLock { $0.stops += 1 } }
 }
 
 private final class SlowJPEG: ScreenEncoding {
@@ -58,6 +59,48 @@ final class ScreenCaptureTests: XCTestCase {
         let deadline = ContinuousClock.now + .seconds(1)
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
         XCTAssertTrue(condition())
+    }
+
+    func testPointerSwitchesRatesWithoutLosingSecondaryRawFrame() async throws {
+        let main = FakeScreen(), left = FakeScreen(), encoder = SlowJPEG()
+        encoder.resume.signal()
+        let pointer = Mutex(CGPoint(x: 10, y: 10))
+        let connected = Mutex(true)
+        let fence = DisplayFrameFence()
+        let layout: @Sendable () throws -> DisplayLayout = {
+            var screens: [(UInt32, CGRect, CGFloat)] = [(1, CGRect(x: 0, y: 0, width: 64, height: 32), 1)]
+            if connected.withLock({ $0 }) {
+                screens.append((7, CGRect(x: -64, y: 0, width: 64, height: 32), 1))
+            }
+            return try DisplayLayout(primaryID: 1, screens: screens, pointer: pointer.withLock { $0 }, fence: fence)
+        }
+        let capture = ScreenCapture(layout: layout, factory: { $0 == 1 ? main : left }, encoder: encoder)
+        try await capture.start(active: false, excluding: ["secret"]) { _ in }
+        XCTAssertEqual(main.state.withLock { $0.rates }, [2])
+        XCTAssertEqual(left.state.withLock { $0.rates }, [1])
+        XCTAssertEqual(left.state.withLock { $0.exclusions }, ["secret"])
+        let displays = try layout().displays
+        let raw = try frame(1)
+        for (display, source) in zip(displays, [main, left]) {
+            let meta = try FrameMeta(pixelSize: display.frame.size, quartzRegion: display.frame,
+                                     displayID: display.displayID, layoutVersion: display.layoutVersion)
+            let push = source.state.withLock { $0.callbacks[0] }
+            push(RawFrame(buffer: raw.buffer, meta: meta, capturedAt: raw.capturedAt))
+        }
+        XCTAssertEqual(capture.latestRawFrames().count, 2)
+        XCTAssertEqual(capture.latestRaw()?.meta.displayID, 1)
+        pointer.withLock { $0.x = -1 }
+        try await waitUntil { main.state.withLock { $0.rates.last == 1 } }
+        XCTAssertEqual(left.state.withLock { $0.rates }, [1, 2])
+        XCTAssertEqual(capture.latestRaw()?.meta.displayID, 7)
+        try await capture.setActive(true)
+        XCTAssertEqual(main.state.withLock { $0.rates }, [2, 1])
+        XCTAssertEqual(left.state.withLock { $0.rates }, [1, 2, 5])
+        connected.withLock { $0 = false }
+        try await waitUntil { main.state.withLock { $0.callbacks.count == 2 } }
+        XCTAssertEqual(left.state.withLock { $0.stops }, 1)
+        XCTAssertTrue(capture.latestRawFrames().isEmpty)
+        await capture.stop()
     }
 
     func testQueueKeepsNewestAndRawBypassesBlockedJPEG() async throws {

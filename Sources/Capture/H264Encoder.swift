@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import VideoToolbox
 
 public protocol H264Encoding: AnyObject, Sendable {
@@ -26,7 +27,7 @@ public struct H264Packet: Sendable {
     // An AVCC access unit can contain several length-prefixed NALs. Preserve
     // all of them, including SEI, and prefix each sync sample with SPS/PPS.
     init(avcc: Data, lengthBytes: Int, parameterSets: [Data], timestamp: CMTime,
-         isKeyFrame: Bool) throws {
+         isKeyFrame: Bool, requireIDR: Bool = false) throws {
         guard [1, 2, 4].contains(lengthBytes), !avcc.isEmpty else {
             throw H264EncoderError.malformedSample
         }
@@ -43,6 +44,7 @@ public struct H264Packet: Sendable {
             }
         }
         var offset = avcc.startIndex
+        var hasIDR = false
         while offset < avcc.endIndex {
             guard avcc.endIndex - offset >= lengthBytes else { throw H264EncoderError.malformedSample }
             var size = 0
@@ -51,10 +53,12 @@ public struct H264Packet: Sendable {
                 offset += 1
             }
             guard size > 0, size <= avcc.endIndex - offset else { throw H264EncoderError.malformedSample }
+            if avcc[offset] & 0x1f == 5 { hasIDR = true }
             output.append(contentsOf: startCode)
             output.append(avcc[offset..<(offset + size)])
             offset += size
         }
+        guard !requireIDR || (isKeyFrame && hasIDR) else { throw H264EncoderError.malformedSample }
         self.init(annexB: output, timestamp: timestamp, isKeyFrame: isKeyFrame)
     }
 }
@@ -99,6 +103,30 @@ public final class H264Encoder: H264Encoding, @unchecked Sendable {
             VTCompressionSessionInvalidate(created)
             throw error
         }
+    }
+
+    /// A private session makes the image independently decodable, without disturbing
+    /// the timestamp sequence or reference frames of an ongoing video stream.
+    public static func encodeStill(_ buffer: CVPixelBuffer) throws -> Data {
+        let encoder = try H264Encoder(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer),
+                                      fps: 1, bitRate: 4_000_000)
+        guard let session = encoder.session else { throw H264EncoderError.closed }
+        let result = Mutex<Result<Data, Error>?>(nil)
+        try check(VTCompressionSessionEncodeFrame(
+            session, imageBuffer: buffer, presentationTimeStamp: .zero, duration: .invalid,
+            frameProperties: [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary, infoFlagsOut: nil
+        ) { status, flags, sample in
+            let output = Result<Data, Error> {
+                try check(status)
+                guard let sample, !flags.contains(.frameDropped) else { throw H264EncoderError.malformedSample }
+                return try packet(from: sample, requireIDR: true).annexB
+            }
+            result.withLock { $0 = output }
+        })
+        // CompleteFrames synchronously drains callbacks, including delayed output.
+        try encoder.finish()
+        guard let data = result.withLock({ $0 }) else { throw H264EncoderError.malformedSample }
+        return try data.get()
     }
 
     public func encode(_ buffer: CVPixelBuffer, at timestamp: CMTime, forceKeyFrame: Bool = false) throws {
@@ -149,7 +177,7 @@ public final class H264Encoder: H264Encoding, @unchecked Sendable {
         if status != noErr { throw H264EncoderError.videoToolbox(status) }
     }
 
-    private static func packet(from sample: CMSampleBuffer) throws -> H264Packet {
+    private static func packet(from sample: CMSampleBuffer, requireIDR: Bool = false) throws -> H264Packet {
         guard let format = CMSampleBufferGetFormatDescription(sample),
               let block = CMSampleBufferGetDataBuffer(sample) else { throw H264EncoderError.malformedSample }
         let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
@@ -180,6 +208,7 @@ public final class H264Encoder: H264Encoding, @unchecked Sendable {
             try check(CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length, destination: address))
         }
         return try H264Packet(avcc: data, lengthBytes: Int(headerSize), parameterSets: parameters,
-                              timestamp: CMSampleBufferGetPresentationTimeStamp(sample), isKeyFrame: key)
+                              timestamp: CMSampleBufferGetPresentationTimeStamp(sample), isKeyFrame: key,
+                              requireIDR: requireIDR)
     }
 }

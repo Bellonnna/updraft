@@ -40,6 +40,17 @@ public protocol ScreenCapturing: Sendable {
     func stop() async
     func wipe()
     func latestRaw() -> RawFrame?
+    func latestRawFrames() -> [UInt32: RawFrame]
+    func rawFrames() -> AsyncStream<RawFrame>
+}
+
+public extension ScreenCapturing {
+    func latestRawFrames() -> [UInt32: RawFrame] {
+        guard let raw = latestRaw() else { return [:] }
+        return [raw.meta.displayID: raw]
+    }
+
+    func rawFrames() -> AsyncStream<RawFrame> { AsyncStream { $0.finish() } }
 }
 
 enum ScreenError: Error { case alreadyRunning, missingDisplay, noAllowedApplications, notRunning }
@@ -58,26 +69,35 @@ protocol ScreenEncoding: Sendable {
 
 public final class ScreenCapture: ScreenCapturing {
     private let displayID: UInt32?
-    private let source: any ScreenSource
+    private let source: DisplayStreams
     private let encoder: any ScreenEncoding
+    private let rawFeed = MediaStream<RawFrame>(capacity: 2)
     private let worker = DispatchQueue(label: "updraft.screen.jpeg", qos: .utility)
 
     private struct State {
         var session: UUID?
-        var latest: RawFrame?
+        var latest: [UInt32: RawFrame] = [:]
+        var selected: UInt32?
+        var layoutVersion: UInt64?
         var encoded: CapturedFrame?
         var pending: RawFrame?
         var busy = false
     }
     private let state = Mutex(State())
 
-    public convenience init(displayID: UInt32? = nil) {
-        self.init(displayID: displayID, source: KitScreenSource(), encoder: JPEGEncoder())
+    public convenience init(displayID: UInt32? = nil,
+                            layout: @escaping @Sendable () throws -> DisplayLayout = { try DisplayLayout.current() }) {
+        self.init(displayID: displayID, layout: layout, factory: { _ in KitScreenSource() }, encoder: JPEGEncoder())
     }
 
-    init(displayID: UInt32? = nil, source: any ScreenSource, encoder: any ScreenEncoding) {
+    convenience init(displayID: UInt32? = nil, source: any ScreenSource, encoder: any ScreenEncoding) {
+        self.init(displayID: displayID, layout: nil, factory: { _ in source }, encoder: encoder)
+    }
+
+    init(displayID: UInt32? = nil, layout: (@Sendable () throws -> DisplayLayout)?,
+         factory: @escaping @Sendable (UInt32?) -> any ScreenSource, encoder: any ScreenEncoding) {
         self.displayID = displayID
-        self.source = source
+        self.source = DisplayStreams(layout: layout, factory: factory)
         self.encoder = encoder
     }
 
@@ -90,24 +110,29 @@ public final class ScreenCapture: ScreenCapturing {
         }
         do {
             try await source.start(displayID: displayID, fps: active ? 5 : 2, excluding: excluding,
-                                   idle: { [weak self] date, layout in
-                if let frame = self?.unchanged(at: date, layout: layout, session: id) { onFrame(frame) }
+                                   select: { [weak self] display, version in
+                self?.select(display, version: version, session: id, onFrame: onFrame)
+            }, idle: { [weak self] display, date, layout in
+                if let frame = self?.unchanged(display: display, at: date, layout: layout, session: id) {
+                    onFrame(frame)
+                }
             }) { [weak self] raw in
                 self?.receive(raw, session: id, onFrame: onFrame)
             }
             guard state.withLock({ $0.session == id }) else { throw CancellationError() }
         } catch {
-            state.withLock { if $0.session == id { $0 = State() } }
+            state.withLock { if $0.session == id { $0 = State(); rawFeed.finish() } }
             throw error
         }
     }
 
     // An SCK idle sample explicitly reports unchanged pixels. Reuse the
     // completed JPEG without re-encoding or inventing frames during silence.
-    private func unchanged(at date: Date, layout: UInt64, session: UUID) -> CapturedFrame? {
+    private func unchanged(display: UInt32?, at date: Date, layout: UInt64, session: UUID) -> CapturedFrame? {
         state.withLock { s in
             guard s.session == session, !s.busy, let last = s.encoded,
-                  last.meta.layoutVersion == layout, last.frame.capturedAt == s.latest?.capturedAt
+                  display == nil || display == s.selected, last.meta.layoutVersion == layout,
+                  last.frame.capturedAt == s.latest[last.meta.displayID]?.capturedAt
             else { return nil }
             var frame = last.frame
             frame.capturedAt = date
@@ -115,18 +140,46 @@ public final class ScreenCapture: ScreenCapturing {
         }
     }
 
+    private func select(_ display: UInt32?, version: UInt64?, session: UUID,
+                        onFrame: @escaping @Sendable (CapturedFrame) -> Void) {
+        let schedule = state.withLock { s in
+            guard s.session == session else { return false }
+            if s.layoutVersion != version {
+                s.latest.removeAll()
+                rawFeed.clear()
+            }
+            s.layoutVersion = version
+            s.selected = display
+            s.encoded = nil
+            // Static screens may only produce idle samples after the pointer crosses.
+            s.pending = display.flatMap { s.latest[$0] }
+            guard s.pending != nil, !s.busy else { return false }
+            s.busy = true
+            return true
+        }
+        if schedule { encodePending(session: session, onFrame: onFrame) }
+    }
+
     private func receive(_ raw: RawFrame, session: UUID,
                          onFrame: @escaping @Sendable (CapturedFrame) -> Void) {
         // A single pending slot replaces stale frames, including while JPEG is in flight.
         let schedule = state.withLock { s in
             guard s.session == session else { return false }
-            s.latest = raw
+            guard s.layoutVersion == nil || s.layoutVersion == raw.meta.layoutVersion else { return false }
+            let display = raw.meta.displayID
+            s.latest[display] = raw
+            rawFeed.yield(raw)
+            if s.selected == nil { s.selected = display }
+            guard s.selected == display else { return false }
             s.pending = raw
             guard !s.busy else { return false }
             s.busy = true
             return true
         }
-        guard schedule else { return }
+        if schedule { encodePending(session: session, onFrame: onFrame) }
+    }
+
+    private func encodePending(session: UUID, onFrame: @escaping @Sendable (CapturedFrame) -> Void) {
         worker.async { [weak self] in
             guard let self else { return }
             while let raw = state.withLock({ s -> RawFrame? in
@@ -137,7 +190,8 @@ public final class ScreenCapture: ScreenCapturing {
             }) {
                 let result = autoreleasepool { encoder.encode(raw) }
                 let current = state.withLock { s in
-                    guard s.session == session else { return false }
+                    guard s.session == session, s.selected == raw.meta.displayID,
+                          s.layoutVersion == nil || s.layoutVersion == raw.meta.layoutVersion else { return false }
                     s.encoded = result
                     return true
                 }
@@ -146,9 +200,13 @@ public final class ScreenCapture: ScreenCapturing {
         }
     }
 
-    public func latestRaw() -> RawFrame? { state.withLock { $0.latest } }
+    public func latestRaw() -> RawFrame? {
+        state.withLock { s in s.selected.flatMap { s.latest[$0] } }
+    }
+    public func latestRawFrames() -> [UInt32: RawFrame] { state.withLock { $0.latest } }
+    public func rawFrames() -> AsyncStream<RawFrame> { rawFeed.stream() }
     public func setActive(_ active: Bool) async throws { try await source.setFPS(active ? 5 : 2) }
-    public func wipe() { state.withLock { $0 = State() } }
+    public func wipe() { state.withLock { $0 = State(); rawFeed.finish() } }
     public func stop() async {
         wipe()
         await source.stop()
@@ -162,13 +220,7 @@ final class JPEGEncoder: ScreenEncoding, @unchecked Sendable {
     func encode(_ raw: RawFrame) -> CapturedFrame? {
         let image = CIImage(cvPixelBuffer: raw.buffer)
         let size = raw.meta.pixelSize
-        let thumb = image.transformed(by: CGAffineTransform(scaleX: 32 / size.width, y: 32 / size.height))
-        var gray = [UInt8](repeating: 0, count: 32 * 32)
-        gray.withUnsafeMutableBytes { bytes in
-            context.render(thumb, toBitmap: bytes.baseAddress!, rowBytes: 32,
-                           bounds: CGRect(x: 0, y: 0, width: 32, height: 32),
-                           format: .L8, colorSpace: CGColorSpaceCreateDeviceGray())
-        }
+        guard let gray = GraySample.make(raw, rect: raw.meta.quartzRegion) else { return nil }
         let quality = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
         guard let jpeg = context.jpegRepresentation(of: image, colorSpace: CGColorSpaceCreateDeviceRGB(),
                                                     options: [quality: 0.75]) else { return nil }
@@ -197,14 +249,14 @@ struct ScreenPolicy: Sendable {
 }
 
 private final class ScreenOutput: NSObject, SCStreamOutput, Sendable {
-    let displayID: UInt32
+    let screen: DisplayInfo
     let deliver: @Sendable (RawFrame) -> Void
     let idle: @Sendable (Date, UInt64) -> Void
     private let valid = Mutex(false)
 
-    init(displayID: UInt32, idle: @escaping @Sendable (Date, UInt64) -> Void,
+    init(screen: DisplayInfo, idle: @escaping @Sendable (Date, UInt64) -> Void,
          deliver: @escaping @Sendable (RawFrame) -> Void) {
-        self.displayID = displayID
+        self.screen = screen
         self.idle = idle
         self.deliver = deliver
     }
@@ -213,8 +265,7 @@ private final class ScreenOutput: NSObject, SCStreamOutput, Sendable {
         guard type == .screen, sample.isValid,
               let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
                 as? [[SCStreamFrameInfo: Any]],
-              let status = attachments.first?[.status] as? Int,
-              let screen = try? DisplayLayout.current().displays.first(where: { $0.displayID == displayID })
+              let status = attachments.first?[.status] as? Int
         else { return }
         if status == SCFrameStatus.idle.rawValue {
             if valid.withLock({ $0 }) { idle(Date(), screen.layoutVersion) }
@@ -224,7 +275,7 @@ private final class ScreenOutput: NSObject, SCStreamOutput, Sendable {
         guard status == SCFrameStatus.complete.rawValue, let image = sample.imageBuffer else { return }
         let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
         guard size == ScreenPolicy.size(for: screen),
-              let meta = try? FrameMeta(pixelSize: size, quartzRegion: screen.frame, displayID: displayID,
+              let meta = try? FrameMeta(pixelSize: size, quartzRegion: screen.frame, displayID: screen.displayID,
                                         layoutVersion: screen.layoutVersion) else { return }
         valid.withLock { $0 = true }
         deliver(RawFrame(buffer: image, meta: meta, capturedAt: Date()))
@@ -236,7 +287,6 @@ private actor KitScreenSource: ScreenSource {
     private var output: ScreenOutput?
     private var session: UUID?
     private var watch: Task<Void, Never>?
-    private var fps = 2
 
     private static func filter(for displayID: UInt32, policy: ScreenPolicy) async throws -> SCContentFilter {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
@@ -282,9 +332,8 @@ private actor KitScreenSource: ScreenSource {
             guard session == id else { throw CancellationError() }
             guard let display = try DisplayLayout.current().displays.first(where: { $0.displayID == target })
             else { throw ScreenError.missingDisplay }
-            self.fps = fps
             let stream = SCStream(filter: filter, configuration: Self.config(display: display, fps: fps), delegate: nil)
-            let output = ScreenOutput(displayID: target, idle: idle, deliver: deliver)
+            let output = ScreenOutput(screen: display, idle: idle, deliver: deliver)
             try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: DispatchQueue(label: "updraft.screen"))
             self.stream = stream
             self.output = output
@@ -293,20 +342,14 @@ private actor KitScreenSource: ScreenSource {
                 try? await stream.stopCapture()
                 throw CancellationError()
             }
-            watch = Task { [weak self] in
+            watch = Task {
                 var known = pids
-                var layout = display.layoutVersion
                 while !Task.isCancelled {
                     do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                    guard let self else { return }
                     let next = Self.runningPIDs()
                     if next != known, let filter = try? await Self.filter(for: target, policy: policy),
                        !Task.isCancelled, (try? await stream.updateContentFilter(filter)) != nil {
                         known = next
-                    }
-                    if let latest = try? DisplayLayout.current(), latest.layoutVersion != layout,
-                       !Task.isCancelled, (try? await self.refreshSize(id: id)) != nil {
-                        layout = latest.layoutVersion
                     }
                 }
             }
@@ -316,17 +359,9 @@ private actor KitScreenSource: ScreenSource {
         }
     }
 
-    private func refreshSize(id: UUID) async throws {
-        guard session == id else { throw CancellationError() }
-        try await setFPS(fps)
-    }
-
     func setFPS(_ fps: Int) async throws {
         guard let stream, let output else { throw ScreenError.notRunning }
-        guard let display = try DisplayLayout.current().displays.first(where: { $0.displayID == output.displayID })
-        else { throw ScreenError.missingDisplay }
-        try await stream.updateConfiguration(Self.config(display: display, fps: fps))
-        self.fps = fps
+        try await stream.updateConfiguration(Self.config(display: output.screen, fps: fps))
     }
 
     func stop() async {
@@ -338,4 +373,6 @@ private actor KitScreenSource: ScreenSource {
         output = nil
         try? await previous?.stopCapture()
     }
+
+    deinit { watch?.cancel() }
 }

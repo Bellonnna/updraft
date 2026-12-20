@@ -1,4 +1,5 @@
 import Foundation
+import Geometry
 import RingBuffer
 import Synchronization
 import UpdraftCore
@@ -76,6 +77,8 @@ public final class PreRollRecorder {
     public private(set) var mode: InteractionMode = .off
     private let audio: any AudioCapturing
     private let screen: any ScreenCapturing
+    private let displayLayout: @Sendable () throws -> DisplayLayout
+    private let renderer = VisionRenderer()
     private let monitor: any TimelineMonitoring
     private let excluding: Set<String>
     private let buffers: RecordingBuffers
@@ -92,11 +95,13 @@ public final class PreRollRecorder {
 
     public init(excluding: Set<String> = SafetyGate().deniedApps,
                 seconds: Double = 10, changeThreshold: Double = 0.06,
-                audio: (any AudioCapturing)? = nil, screen: any ScreenCapturing = ScreenCapture(),
+                audio: (any AudioCapturing)? = nil, screen: (any ScreenCapturing)? = nil,
                 monitor: any TimelineMonitoring = TimelineMonitor(),
-                wakeWords: WakeWordDetector.Config? = nil) {
+                wakeWords: WakeWordDetector.Config? = nil,
+                layout: @escaping @Sendable () throws -> DisplayLayout = { try DisplayLayout.current() }) {
         self.audio = audio ?? AudioCapture(seconds: seconds)
-        self.screen = screen
+        self.displayLayout = layout
+        self.screen = screen ?? ScreenCapture(layout: layout)
         self.monitor = monitor
         self.excluding = excluding
         self.seconds = seconds
@@ -189,6 +194,23 @@ public final class PreRollRecorder {
 
     public func recentFrames() -> [CapturedFrame] { buffers.frames.snapshot() }
     public func latestRaw() -> RawFrame? { mode == .off ? nil : screen.latestRaw() }
+    public func shot(_ request: VisionRequest, maxLongEdge: Int = 1280, quality: Double = 0.7) async throws -> VisionShot {
+        guard mode != .off, let session = id else { throw VisionError.missingFrame }
+        let layout = try displayLayout()
+        let shot = try await renderer.render(request, maxLongEdge: maxLongEdge, quality: quality,
+                                             layout: layout, frames: screen.latestRawFrames(), currentLayout: displayLayout)
+        try Task.checkCancellation()
+        guard id == session else { throw CancellationError() }
+        guard try displayLayout().generation == shot.generation else { throw VisionError.staleDisplay }
+        return shot
+    }
+
+    public func watchRegion(_ rect: CGRect, threshold: Double = 0.08,
+                            minInterval: Duration = .milliseconds(500)) -> AsyncStream<RegionChange> {
+        guard mode != .off else { return AsyncStream { $0.finish() } }
+        return RegionWatch.stream(rect: rect, threshold: threshold, minInterval: minInterval,
+                                  frames: screen.rawFrames(), initial: screen.latestRawFrames())
+    }
     public func liveFrames() -> AsyncStream<CapturedFrame> { buffers.video.stream() }
     public func micStream() -> AsyncStream<Data> { buffers.audio.stream() }
     public func voiceEvents() -> AsyncStream<VoiceEvent> { buffers.voice.stream() }

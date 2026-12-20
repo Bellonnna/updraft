@@ -1,0 +1,199 @@
+import CoreVideo
+import Geometry
+import ImageIO
+import Synchronization
+import VideoToolbox
+import UpdraftCore
+import XCTest
+@testable import Capture
+
+private final class TestDisplays: Sendable {
+    let pointer = Mutex(CGPoint(x: 20, y: 30))
+    let fence = DisplayFrameFence()
+    let left = CGRect(x: -640, y: -80, width: 640, height: 360)
+    let main = CGRect(x: 0, y: 0, width: 640, height: 400)
+    let below = CGRect(x: 0, y: 400, width: 200, height: 400)
+
+    func layout() throws -> DisplayLayout {
+        try DisplayLayout(primaryID: 1, screens: [(1, main, 2), (2, left, 1), (3, below, 1)],
+                          pointer: pointer.withLock { $0 }, fence: fence)
+    }
+
+    func frames() throws -> [UInt32: RawFrame] {
+        var frames: [UInt32: RawFrame] = [:]
+        for d in try layout().displays {
+            let size = ScreenPolicy.size(for: d)
+            let w = Int(size.width), h = Int(size.height)
+            var pixel: CVPixelBuffer?
+            XCTAssertEqual(CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, nil, &pixel), kCVReturnSuccess)
+            let buffer = try XCTUnwrap(pixel)
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(buffer, []), kCVReturnSuccess)
+            let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(buffer))
+            for y in 0..<h {
+                // Opaque red upper half, blue lower half.
+                let line = base.advanced(by: y * CVPixelBufferGetBytesPerRow(buffer))
+                line.assumingMemoryBound(to: UInt32.self).update(repeating: y < h / 2 ? 0xffff0000 : 0xff0000ff, count: w)
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            let meta = try FrameMeta(pixelSize: size, quartzRegion: d.frame, displayID: d.displayID,
+                                     layoutVersion: d.layoutVersion)
+            frames[d.displayID] = RawFrame(buffer: buffer, meta: meta, capturedAt: .now)
+        }
+        return frames
+    }
+}
+
+@MainActor
+final class VisionShotTests: XCTestCase {
+    private let displays = TestDisplays()
+    private let screen = RecorderScreen()
+
+    private func start() async throws -> PreRollRecorder {
+        let frames = try displays.frames()
+        screen.state.withLock { $0.frames = frames }
+        let recorder = PreRollRecorder(audio: RecorderAudio(), screen: screen, monitor: RecorderTimeline(),
+                                       layout: { [displays] in try displays.layout() })
+        try await recorder.start(mode: .standby)
+        return recorder
+    }
+
+    private func decoded(_ shot: VisionShot) throws -> CGImage {
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(shot.jpeg as CFData, nil))
+        let image = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertEqual(CGSize(width: image.width, height: image.height), shot.pixelSize)
+        return image
+    }
+
+    func testStandbyCornerClipsAndUsesTopLeftPixels() async throws {
+        let recorder = try await start()
+        let shot = try await recorder.shot(.aroundPoint(.zero))
+        XCTAssertEqual(shot.regions.first?.quartzRegion, CGRect(x: 0, y: 0, width: 320, height: 200))
+        XCTAssertEqual(shot.pixelSize, CGSize(width: 640, height: 400))
+        XCTAssertEqual(try shot.toGlobal(CGPoint(x: 60, y: 20)), CGPoint(x: 30, y: 10))
+        let image = try decoded(shot)
+        let context = try XCTUnwrap(CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                             space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        let pixel = try XCTUnwrap(context.data?.assumingMemoryBound(to: UInt8.self))
+        XCTAssertGreaterThan(pixel[0], 225)
+        XCTAssertLessThan(pixel[2], 30)
+        XCTAssertEqual(recorder.mode, .standby)
+        try await recorder.start(mode: .active)
+        let edge = try await recorder.shot(.rect(CGRect(x: -48, y: 250, width: 40, height: 40), padding: 12))
+        XCTAssertEqual(edge.regions.first?.quartzRegion, CGRect(x: -60, y: 238, width: 60, height: 42))
+        await recorder.stop()
+        do {
+            _ = try await recorder.shot(.composite)
+            XCTFail("Stopped recorder exposed a frame")
+        } catch VisionError.missingFrame {}
+    }
+
+    func testCompositeMappingPaddingAndFence() async throws {
+        displays.pointer.withLock { $0 = CGPoint(x: -50, y: 0) }
+        let recorder = try await start()
+        let shot = try await recorder.shot(.composite, maxLongEdge: 480)
+        _ = try decoded(shot)
+        XCTAssertEqual(shot.regions.map(\.displayID), [2, 1, 3])
+        XCTAssertEqual(shot.regions.map(\.imageRect), [
+            CGRect(x: 0, y: 0, width: 480, height: 270),
+            CGRect(x: 480, y: 0, width: 288, height: 180),
+            CGRect(x: 480, y: 180, width: 90, height: 180)
+        ])
+        for tile in shot.regions {
+            let point = try shot.toGlobal(CGPoint(x: tile.imageRect.midX, y: tile.imageRect.midY))
+            XCTAssertEqual(point.x, tile.quartzRegion.midX, accuracy: 0.001)
+            XCTAssertEqual(point.y, tile.quartzRegion.midY, accuracy: 0.001)
+        }
+        XCTAssertThrowsError(try shot.toGlobal(CGPoint(x: 700, y: 300))) {
+            XCTAssertEqual($0 as? VisionError, .outsideImage)
+        }
+        displays.pointer.withLock { $0 = CGPoint(x: 100, y: 50) }
+        XCTAssertThrowsError(try shot.toGlobal(.zero)) { XCTAssertEqual($0 as? VisionError, .staleDisplay) }
+        displays.pointer.withLock { $0 = CGPoint(x: -50, y: 0) }
+        XCTAssertThrowsError(try shot.toGlobal(.zero)) { XCTAssertEqual($0 as? VisionError, .staleDisplay) }
+        let current = try await recorder.shot(.display())
+        XCTAssertEqual(current.regions.first?.displayID, 2)
+        let explicit = try await recorder.shot(.display(containing: .zero))
+        XCTAssertEqual(explicit.regions.first?.displayID, 1)
+        await recorder.stop()
+    }
+
+    func testMissingAndInvalidRequestsFailClosed() async throws {
+        let recorder = try await start()
+        screen.state.withLock { $0.frames[2] = nil }
+        do {
+            _ = try await recorder.shot(.composite)
+            XCTFail("Missing display silently dropped")
+        } catch VisionError.missingFrame {}
+        do {
+            _ = try await recorder.shot(.rect(.zero))
+            XCTFail("Empty crop")
+        } catch VisionError.invalidRequest {}
+        do {
+            _ = try await recorder.shot(.display(containing: CGPoint(x: 5000, y: 100)))
+            XCTFail("Outside all displays")
+        } catch VisionError.outsideImage {}
+        await recorder.stop()
+    }
+
+    func testRepeatedShotsReuseStandbyFrames() async throws {
+        let recorder = try await start()
+        for request in [VisionRequest.aroundPoint(.zero), .display(), .composite] {
+            let first = try await recorder.shot(request)
+            let start = ContinuousClock.now
+            for _ in 0..<10 {
+                let next = try await recorder.shot(request)
+                XCTAssertEqual(next.regions, first.regions)
+            }
+            print("VisionShot \(first.pixelSize) mean \(start.duration(to: .now) / 10)")
+        }
+        await recorder.stop()
+    }
+
+    func testOnDemandEncodedFrameAndIDRValidation() async throws {
+        let recorder = try await start()
+        let shot = try await recorder.shot(.display(), maxLongEdge: 640)
+        let jpeg = try shot.encodedFrame(includeH264: false)
+        XCTAssertNil(jpeg.h264AnnexB)
+        XCTAssertEqual(jpeg.jpeg, shot.jpeg)
+        XCTAssertEqual(jpeg.pointsPerPixel, 1)
+        XCTAssertEqual(jpeg.pixelWidth, 640)
+        XCTAssertEqual(jpeg.pixelHeight, 400)
+        let mock = try shot.encodedFrame(includeH264: true) { buffer in
+            XCTAssertEqual(CVPixelBufferGetWidth(buffer), 640)
+            XCTAssertEqual(CVPixelBufferGetHeight(buffer), 400)
+            func packet(_ nal: UInt8) throws -> H264Packet {
+                try H264Packet(avcc: Data([0, 0, 0, 2, nal, 9]), lengthBytes: 4,
+                               parameterSets: [Data([0x67, 1]), Data([0x68, 2])],
+                               timestamp: .zero, isKeyFrame: true, requireIDR: true)
+            }
+            XCTAssertThrowsError(try packet(0x41))
+            return try packet(0x65).annexB
+        }
+        XCTAssertEqual(mock.h264AnnexB, Data([0, 0, 0, 1, 0x67, 1, 0, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 9]))
+        await recorder.stop()
+    }
+
+    func testVideoToolboxStillContainsSPSPPSAndIDR() async throws {
+        let recorder = try await start()
+        let shot = try await recorder.shot(.display(), maxLongEdge: 640)
+        await recorder.stop()
+        let frame: EncodedFrame
+        do {
+            frame = try shot.encodedFrame(includeH264: true)
+        } catch H264EncoderError.videoToolbox(kVTCouldNotFindVideoEncoderErr) {
+            throw XCTSkip("No VideoToolbox H.264 encoder in this environment")
+        }
+        let bytes = try XCTUnwrap(frame.h264AnnexB)
+        var types = [UInt8]()
+        var offset = 0
+        while let start = bytes.range(of: Data([0, 0, 0, 1]), in: offset..<bytes.count) {
+            offset = start.upperBound
+            types.append(bytes[offset] & 0x1f)
+        }
+        XCTAssertEqual(Array(types.prefix(2)), [7, 8])
+        XCTAssertTrue(types.contains(5))
+        XCTAssertFalse(types.contains(1))
+    }
+}

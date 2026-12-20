@@ -1,4 +1,5 @@
 import CoreGraphics
+import Synchronization
 
 public enum GeometryError: Error {
     case invalidFrame, invalidLayout, displayQueryFailed(CGError)
@@ -47,8 +48,36 @@ public struct FrameMeta: Sendable, Equatable {
     }
 }
 
+/// Tracks observed transitions, including A -> B -> A. The layout hash alone
+/// cannot distinguish a returned configuration from a never-changed one.
+public final class DisplayFrameFence: Sendable {
+    private struct State {
+        var version: UInt64?
+        var pointerID: CGDirectDisplayID?
+        var generation: UInt64 = 0
+    }
+    private let state = Mutex(State())
+    public init() {}
+
+    fileprivate func observe(version: UInt64, pointerID: CGDirectDisplayID) -> UInt64 {
+        state.withLock {
+            if $0.version != version || $0.pointerID != pointerID {
+                $0.version = version
+                $0.pointerID = pointerID
+                $0.generation += 1
+            }
+            return $0.generation
+        }
+    }
+
+    public static let synthetic = DisplayFrameFence()
+    fileprivate static let live = DisplayFrameFence()
+}
+
 public struct DisplayLayout: Sendable {
     public let displays: [DisplayInfo]
+    public let pointerDisplay: DisplayInfo
+    public let generation: UInt64
     public var primary: DisplayInfo { displays[0] }
     public var layoutVersion: UInt64 { primary.layoutVersion }
 
@@ -66,11 +95,13 @@ public struct DisplayLayout: Sendable {
             }
             return (id, CGDisplayBounds(id), CGFloat(mode.pixelWidth) / CGFloat(mode.width))
         }
-        return try DisplayLayout(primaryID: CGMainDisplayID(), screens: screens)
+        return try DisplayLayout(primaryID: CGMainDisplayID(), screens: screens,
+                                 pointer: CGEvent(source: nil)?.location, fence: .live)
     }
 
     public init(primaryID: CGDirectDisplayID,
-                screens: [(id: CGDirectDisplayID, frame: CGRect, scale: CGFloat)]) throws {
+                screens: [(id: CGDirectDisplayID, frame: CGRect, scale: CGFloat)],
+                pointer: CGPoint? = nil, fence: DisplayFrameFence = .synthetic) throws {
         guard let primary = screens.first(where: { $0.id == primaryID }),
               Set(screens.map(\.id)).count == screens.count,
               screens.allSatisfy({ $0.frame.isUsable && $0.scale.isFinite && $0.scale > 0 })
@@ -86,9 +117,12 @@ public struct DisplayLayout: Sendable {
                 version = (version ^ Double(v).bitPattern) &* 0x100000001b3
             }
         }
-        displays = ordered.map {
+        let displays = ordered.map {
             DisplayInfo(displayID: $0.id, frame: $0.frame, backingScale: $0.scale, layoutVersion: version)
         }
+        self.displays = displays
+        pointerDisplay = pointer.flatMap { point in displays.first { $0.frame.contains(point) } } ?? displays[0]
+        generation = fence.observe(version: version, pointerID: pointerDisplay.displayID)
     }
 
     public func isCurrent(_ frame: FrameMeta) -> Bool {

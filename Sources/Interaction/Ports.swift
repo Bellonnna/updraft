@@ -25,6 +25,31 @@ public protocol HUDSink: Sendable {
 }
 
 /// Fast-path actions the realtime model may call directly (single, unambiguous steps).
+/// On-demand vision ("voice always on, vision on demand"). Nothing is sent to a model unless a look is taken.
+public enum LookTarget: String, Sendable, CaseIterable {
+    case pointer      // crop around the mouse: for "this / here"
+    case focus        // the focused AX element plus margin
+    case screen       // the display under the mouse
+    case all          // multi-display composite (main display large, others as thumbnails)
+}
+
+public struct LookShot: Sendable {
+    public let id: String
+    public let frame: EncodedFrame
+    /// Human/model-readable note on what the image covers.
+    public let note: String
+    public init(id: String, frame: EncodedFrame, note: String) { self.id = id; self.frame = frame; self.note = note }
+}
+
+public protocol VisionSource: Sendable {
+    /// Grab from the in-memory latest frame(s); does not start a new capture.
+    func look(_ target: LookTarget) async throws -> LookShot
+    /// Map a pixel in a previous shot to global screen points. Throws if the display layout changed since.
+    func toGlobal(shotID: String, x: Double, y: Double) async throws -> (x: Double, y: Double)
+    /// Local sentinel: yields whenever the target region changes visibly. Cancel the consuming task to stop.
+    func watch(_ target: LookTarget, threshold: Double) -> AsyncStream<Void>
+}
+
 public protocol QuickActions: Sendable {
     var tools: [ToolSpec] { get }
     /// Returns a JSON string result for the model.

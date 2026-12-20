@@ -33,6 +33,8 @@ public final class MossLiveProvider: RealtimeProvider, @unchecked Sendable {
     private var awaitingOutputAck = Set<String>()
     private var sendQueue: [WSMessage] = []
     private var sending = false
+    /// 16 kHz samples sent so far: the media clock MOSS uses to align video with audio.
+    private var sentSamples: UInt64 = 0
 
     public init(options: Options, connectionFactory: (@Sendable (URLRequest) -> WSConnection)? = nil) {
         self.options = options
@@ -118,12 +120,18 @@ public final class MossLiveProvider: RealtimeProvider, @unchecked Sendable {
 
     public func sendAudio(_ pcm16k: Data) {
         var d = Data([0x00]); d.append(pcm16k)
+        lock.withLock { sentSamples += UInt64(pcm16k.count / 2) }
         enqueue(.binary(d))
     }
 
-    /// MOSS needs encoded VP8/VP9/H.264 video; JPEG frames go in as images via `injectContext`.
-    /// Live video streaming is wired once Capture ships the H.264 encoder (see `sendEncodedVideo`).
-    public func sendFrame(_ frame: EncodedFrame) {}
+    /// MOSS only takes encoded video. An on-demand still arrives as a one-frame H.264 IDR
+    /// (`frame.h264AnnexB`), stamped with the audio sample clock so it lines up with speech.
+    /// Frames without H.264 cannot be sent to MOSS and are dropped.
+    public func sendFrame(_ frame: EncodedFrame) {
+        guard let annexB = frame.h264AnnexB, !annexB.isEmpty else { return }
+        let clock = lock.withLock { sentSamples }
+        sendEncodedVideo(annexB, keyframe: true, captureSamples: clock)
+    }
 
     /// Tagged-v1 screen video: 0x06 + uint64 LE capture sample count (16 kHz clock) + flags + Annex-B bytes.
     public func sendEncodedVideo(_ annexB: Data, keyframe: Bool, captureSamples: UInt64) {

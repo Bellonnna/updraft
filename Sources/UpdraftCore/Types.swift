@@ -30,9 +30,13 @@ public struct EncodedFrame: Sendable, Codable {
     public var pixelHeight: Int
     /// Points-per-pixel scale used to map model pixel coords back to screen points.
     public var pointsPerPixel: Double
-    public init(jpeg: Data, capturedAt: Date, displayID: UInt32, pixelWidth: Int, pixelHeight: Int, pointsPerPixel: Double) {
+    /// Optional single-frame H.264 IDR (Annex-B) of the same image, for providers that only take video (MOSS-Live).
+    public var h264AnnexB: Data?
+    public init(jpeg: Data, capturedAt: Date, displayID: UInt32, pixelWidth: Int, pixelHeight: Int, pointsPerPixel: Double,
+                h264AnnexB: Data? = nil) {
         self.jpeg = jpeg; self.capturedAt = capturedAt; self.displayID = displayID
         self.pixelWidth = pixelWidth; self.pixelHeight = pixelHeight; self.pointsPerPixel = pointsPerPixel
+        self.h264AnnexB = h264AnnexB
     }
 }
 
