@@ -47,6 +47,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             runBundledTool(Array(CommandLine.arguments[(i + 1)...]))
             return
         }
+        // Relay mode: serve the bundled CUA MCP on a private unix socket (see CUARelay).
+        if let i = CommandLine.arguments.firstIndex(of: "--serve-cua") {
+            let idle = CommandLine.arguments.dropFirst(i + 1).first.flatMap(Double.init) ?? 1800
+            startCUARelay(idleSeconds: idle)
+            return
+        }
         // Permission-only mode: request every TCC prompt, show status, then exit. Use via tools/make-app.sh --permissions.
         if CommandLine.arguments.contains("--permissions") {
             Task { @MainActor in
@@ -250,6 +256,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         do { try p.run() } catch {
             log.write(Data("exit=65 (\(error))\n".utf8))
+            NSApp.terminate(nil)
+        }
+    }
+
+    private var cuaRelay: CUARelay?
+
+    private func startCUARelay(idleSeconds: Double) {
+        let logs = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Updraft")
+        try? FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let logURL = logs.appendingPathComponent("serve-cua.log")
+        FileManager.default.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        let handle = try? FileHandle(forWritingTo: logURL)
+        let lock = NSLock()
+        let log: (String) -> Void = { msg in
+            lock.lock(); defer { lock.unlock() }
+            handle?.write(Data("\(Date().formatted(date: .omitted, time: .standard)) \(msg)\n".utf8))
+        }
+        let exe = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("updraft-cua-mcp")
+        let relay = CUARelay(exe: exe, idleSeconds: idleSeconds, log: log)
+        do {
+            try relay.start { DispatchQueue.main.async { NSApp.terminate(nil) } }
+            cuaRelay = relay
+        } catch {
+            log("failed: \(error)")
             NSApp.terminate(nil)
         }
     }

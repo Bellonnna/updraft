@@ -34,6 +34,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSMicrophoneUsageDescription</key><string>Updraft 在内存中缓冲最近几秒的声音，用于唤醒和对话；除非你开始录制，否则不会写入磁盘。</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Updraft 只在本机识别唤醒词（不上传云端）。</string>
   <key>NSScreenCaptureUsageDescription</key><string>Updraft 需要按需看屏幕来理解你在做什么。</string>
+  <key>NSAppleEventsUsageDescription</key><string>Updraft 的基准测试会控制 TextEdit 来测量操作速度；只有你明确运行测试时才会发送。</string>
 </dict></plist>
 PLIST
 # Prefer the local self-signed identity (stable designated requirement → permissions survive rebuilds).

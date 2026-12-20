@@ -6,3 +6,4 @@ DerivedData/
 .collab/*.jsonl
 .collab/*.err
 build/
+__pycache__/

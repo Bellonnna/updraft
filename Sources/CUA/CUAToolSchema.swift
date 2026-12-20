@@ -26,24 +26,25 @@ public enum CUAToolSchema {
             ["name": "act",
              "description": """
              在一个应用里按顺序执行一批动作，每步执行后在本地校验 expect，偏离即停止并返回已完成步数和界面差异。\
-             尽量一次提交多步并写上 expect，这比逐步调用快得多。优先用 press/set_value（辅助功能直达，不动鼠标），click 坐标仅作兜底。
+             尽量一次提交多步并写上 expect，这比逐步调用快得多。优先用 press/set_value（辅助功能直达，不动鼠标）。\
+             定位元素：index+version（来自 get_app_state），或 selector；click 可以给元素，也可以给坐标 x/y。\
+             例：[{"type":"click","selector":{"role":"AXTextArea"}},{"type":"type_text","value":"你好"},\
+             {"type":"press_key","value":"cmd+s"}]
              """,
              "inputSchema": ["type": "object", "required": ["app", "steps"], "properties": [
                 "app": ["type": "string"],
-                "steps": ["type": "array", "items": ["type": "object", "required": ["action"], "properties": [
-                    "action": ["type": "object", "required": ["type"], "properties": [
-                        "type": ["type": "string", "enum": ["press", "set_value", "focus", "click", "type_text",
-                                                           "press_key", "scroll", "drag", "ax_action"]],
-                        "index": ["type": "integer", "description": "元素 index（需同时给 version）"],
-                        "version": ["type": "integer"],
-                        "selector": selectorSchema,
-                        "value": ["type": "string", "description": "set_value 的值 / type_text 的文本 / press_key 的组合键如 cmd+s"],
-                        "x": ["type": "number"], "y": ["type": "number"],
-                        "to_x": ["type": "number"], "to_y": ["type": "number"],
-                        "button": ["type": "string", "enum": ["left", "right", "middle"]],
-                        "count": ["type": "integer"], "dx": ["type": "integer"], "dy": ["type": "integer"],
-                        "name": ["type": "string", "description": "ax_action 的动作名，如 AXShowMenu"],
-                    ]],
+                "steps": ["type": "array", "items": ["type": "object", "required": ["type"], "properties": [
+                    "type": ["type": "string", "enum": ["press", "set_value", "focus", "click", "type_text",
+                                                       "press_key", "scroll", "drag", "ax_action"]],
+                    "index": ["type": "integer", "description": "元素 index（需同时给 version）"],
+                    "version": ["type": "integer"],
+                    "selector": selectorSchema,
+                    "value": ["type": "string", "description": "set_value 的值 / type_text 的文本 / press_key 的组合键如 cmd+s"],
+                    "x": ["type": "number"], "y": ["type": "number"],
+                    "to_x": ["type": "number"], "to_y": ["type": "number"],
+                    "button": ["type": "string", "enum": ["left", "right", "middle"]],
+                    "count": ["type": "integer"], "dx": ["type": "integer"], "dy": ["type": "integer"],
+                    "name": ["type": "string", "description": "ax_action 的动作名，如 AXShowMenu"],
                     "expect": ["type": "object", "properties": [
                         "type": ["type": "string", "enum": ["none", "exists", "gone", "value_equals",
                                                            "selected_text_equals", "window_title_contains", "focused"]],
@@ -64,8 +65,10 @@ public enum CUAToolSchema {
         return .name(s)
     }
 
+    static let selectorKeys = ["role", "title_contains", "identifier", "value_contains", "description_contains"]
+
     public static func selector(_ o: Any?) -> UISelector? {
-        guard let d = o as? [String: Any] else { return nil }
+        guard let d = o as? [String: Any], selectorKeys.contains(where: { d[$0] is String }) else { return nil }
         return UISelector(role: d["role"] as? String, titleContains: d["title_contains"] as? String,
                           identifier: d["identifier"] as? String, valueContains: d["value_contains"] as? String,
                           descriptionContains: d["description_contains"] as? String)
@@ -76,7 +79,7 @@ public enum CUAToolSchema {
             guard let v = (a["version"] as? NSNumber)?.uint64Value else { throw BadArgs(description: "index 需要同时给 version") }
             return .ref(ElementRef(index: i, stateVersion: v))
         }
-        if let s = selector(a["selector"]) { return .selector(s) }
+        if let s = selector(a["selector"]) ?? selector(a) { return .selector(s) }   // selector keys may sit on the step itself
         throw BadArgs(description: "需要 index+version 或 selector")
     }
 
@@ -88,7 +91,8 @@ public enum CUAToolSchema {
     }
 
     public static func action(_ a: [String: Any]) throws -> CUAAction {
-        let value = a["value"] as? String
+        // Models often name the payload after the action; accept the common aliases.
+        let value = (a["value"] ?? a["text"] ?? a["key"] ?? a["keys"]) as? String
         switch a["type"] as? String {
         case "press": return .press(try target(a))
         case "focus": return .focus(try target(a))
@@ -97,7 +101,11 @@ public enum CUAToolSchema {
             return .setValue(try target(a), value)
         case "click":
             let b = MouseButton(rawValue: a["button"] as? String ?? "left") ?? .left
-            return .click(try point(a), button: b, count: (a["count"] as? NSNumber)?.intValue ?? 1)
+            let count = (a["count"] as? NSNumber)?.intValue ?? 1
+            if a["x"] == nil, a["y"] == nil, b == .left, count == 1, let t = try? target(a) {
+                return .press(t)   // the engine falls back to clicking the element's center if AXPress is unsupported
+            }
+            return .click(try point(a), button: b, count: count)
         case "type_text":
             guard let value else { throw BadArgs(description: "type_text 需要 value") }
             return .typeText(value)
@@ -137,7 +145,18 @@ public enum CUAToolSchema {
     public static func steps(_ o: Any?) throws -> [ActStep] {
         guard let arr = o as? [[String: Any]], !arr.isEmpty else { throw BadArgs(description: "steps 不能为空") }
         return try arr.map { s in
-            guard let a = s["action"] as? [String: Any] else { throw BadArgs(description: "step 缺少 action") }
+            // Flat steps ({"type": …}) are the documented form; the nested {"action": {…}} form and
+            // {"action": "click", …} are accepted for compatibility.
+            let a: [String: Any]
+            if let nested = s["action"] as? [String: Any] {
+                a = nested
+            } else if let name = s["action"] as? String {
+                a = s.merging(["type": name]) { _, new in new }
+            } else if s["type"] is String {
+                a = s
+            } else {
+                throw BadArgs(description: "step 缺少 type")
+            }
             return ActStep(try action(a), expect: try expectation(s["expect"]),
                            timeoutMs: (s["timeout_ms"] as? NSNumber)?.intValue ?? 1500)
         }
