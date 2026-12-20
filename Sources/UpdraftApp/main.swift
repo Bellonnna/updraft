@@ -69,7 +69,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         overlay = OverlayController()
         adapter = OverlayAdapter(controller: overlay)
-        recorder = PreRollRecorder(wakeWords: .init())
+        // Echo cancellation (system voice processing) is opt-in until verified on this Mac: on 12-21 at night,
+        // enabling it with the screen locked failed and CoreAudio input stopped responding afterwards.
+        recorder = PreRollRecorder(wakeWords: .init(), voiceProcessing: UserDefaults.standard.bool(forKey: "echoCancellation"))
         adapter.onStandby = { [weak self] in
             guard let self, ProcessInfo.processInfo.environment["UPDRAFT_NO_CAPTURE"] != "1" else { return }
             Task { try? await self.startStandby(); self.toggleItem.title = "唤醒  ⌃⌥Space" }
@@ -100,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
                 _ = await withCheckedContinuation { c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }
             }
-            do { try await startStandby(); appLog.write("待机缓冲已启动，mode=\(recorder.mode) 屏幕=\(recorder.screenError.map { "不可用(\($0))" } ?? "正常") 唤醒词错误=\(String(describing: recorder.wakeWordError))") }
+            do { try await startStandby(); appLog.write("待机缓冲已启动，mode=\(recorder.mode) 屏幕=\(recorder.screenError.map { "不可用(\($0))" } ?? "正常") 唤醒词错误=\(String(describing: recorder.wakeWordError)) 回声消除=\(!UserDefaults.standard.bool(forKey: "echoCancellation") ? "关" : recorder.voiceProcessingError.map { "失败(\($0))" } ?? "开")") }
             catch { appLog.write("待机缓冲启动失败：\(error)"); overlay.toast("本地缓冲未启动：\(error.localizedDescription)（检查录屏/麦克风权限）") }
         }
 
@@ -316,6 +318,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc func toggleEchoCancellation(_ sender: NSMenuItem) {
+        let on = !UserDefaults.standard.bool(forKey: "echoCancellation")
+        UserDefaults.standard.set(on, forKey: "echoCancellation")
+        sender.state = on ? .on : .off
+        overlay.toast("回声消除已\(on ? "打开" : "关闭")，重启 Updraft 后生效")
+    }
+
     @objc func pauseBuffer() {
         recorder.pause()
         overlay.toast("已暂停并清空本地缓冲")
@@ -438,11 +447,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "设置自定义模型 API…", action: #selector(setCustomAPI), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "设置 MOSS-Live Key…", action: #selector(setMossKey), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "设置 OpenAI Key…", action: #selector(setOpenAIKey), keyEquivalent: ""))
+        let echo = NSMenuItem(title: "回声消除（实验，外放时用）", action: #selector(toggleEchoCancellation(_:)), keyEquivalent: "")
+        echo.state = UserDefaults.standard.bool(forKey: "echoCancellation") ? .on : .off
+        menu.addItem(echo)
         menu.addItem(NSMenuItem(title: "权限…", action: #selector(showPermissions), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "退出 Updraft", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         for item in menu.items where item.action != nil && item.action != #selector(NSApplication.terminate(_:)) { item.target = self }
         statusItem.menu = menu
     }
+}
+
+if CommandLine.arguments.contains("--audio-probe") {
+    // Off the main thread so a CoreAudio stall cannot wedge anything else; bounded at 30 s.
+    Thread.detachNewThread { AudioProbe.run(); exit(0) }
+    Thread.sleep(forTimeInterval: 30)
+    AppLog(name: "audio-probe", truncate: false).write("超时：30 秒内没有完成（CoreAudio 卡住）")
+    exit(2)
 }
 
 let app = NSApplication.shared

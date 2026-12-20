@@ -87,6 +87,8 @@ private final class RecordingBuffers: Sendable {
 public final class PreRollRecorder {
     public private(set) var mode: InteractionMode = .off
     private let audio: any AudioCapturing
+    public nonisolated var playback: any AudioPlayback { audio }
+    public var voiceProcessingError: Error? { audio.voiceProcessingError }
     private let screen: any ScreenCapturing
     private let windowSource: any WindowCaptureSource
     private let displayLayout: @Sendable () throws -> DisplayLayout
@@ -114,9 +116,10 @@ public final class PreRollRecorder {
                 audio: (any AudioCapturing)? = nil, screen: (any ScreenCapturing)? = nil,
                 monitor: any TimelineMonitoring = TimelineMonitor(),
                 wakeWords: WakeWordDetector.Config? = nil,
+                voiceProcessing: Bool = true,
                 windowSource: (any WindowCaptureSource)? = nil,
                 layout: @escaping @Sendable () throws -> DisplayLayout = { try DisplayLayout.current() }) {
-        self.audio = audio ?? AudioCapture(seconds: seconds)
+        self.audio = audio ?? AudioCapture(seconds: seconds, voiceProcessing: voiceProcessing)
         self.displayLayout = layout
         self.screen = screen ?? ScreenCapture(layout: layout)
         self.windowSource = windowSource ?? KitWindowSource()
@@ -331,7 +334,7 @@ public final class PreRollRecorder {
 
     /// Invalidate synchronously, then let ScreenCaptureKit finish stopping asynchronously.
     public func pause() {
-        guard id != nil else { return }
+        guard id != nil else { playback.flush(); return }
         id = nil
         mode = .off
         screenRecovery.stop()

@@ -74,15 +74,16 @@ final class RecorderContext: ContextSource {
     }
 }
 
-/// Mic comes from the recorder's shared AudioCapture; playback through AVAudioEngine.
+/// Mic and speaker share the recorder's one audio engine, with system voice processing (echo cancellation):
+/// the assistant's own voice is removed from the mic signal, so it does not barge in on itself.
 final class SpeakerAndMic: AudioIO, @unchecked Sendable {
     private let recorder: PreRollRecorder
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
-    private let lock = NSLock()
-    private var format: AVAudioFormat?
+    private let playback: any AudioPlayback
 
-    @MainActor init(recorder: PreRollRecorder) { self.recorder = recorder }
+    @MainActor init(recorder: PreRollRecorder) {
+        self.recorder = recorder
+        playback = recorder.playback
+    }
 
     func micStream() -> AsyncStream<Data> {
         AsyncStream { cont in
@@ -94,37 +95,9 @@ final class SpeakerAndMic: AudioIO, @unchecked Sendable {
         }
     }
 
-    func play(_ pcm: Data, sampleRate: Int) {
-        lock.withLock {
-            if format?.sampleRate != Double(sampleRate) {
-                engine.stop()
-                if format != nil { engine.disconnectNodeOutput(player) } else { engine.attach(player) }
-                let f = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Double(sampleRate), channels: 1, interleaved: false)!
-                engine.connect(player, to: engine.mainMixerNode, format: f)
-                format = f
-                try? engine.start()
-                player.play()
-            }
-            guard let f = format else { return }
-            let n = pcm.count / 2
-            guard n > 0, let buf = AVAudioPCMBuffer(pcmFormat: f, frameCapacity: AVAudioFrameCount(n)) else { return }
-            buf.frameLength = AVAudioFrameCount(n)
-            pcm.withUnsafeBytes { raw in
-                let src = raw.bindMemory(to: Int16.self)
-                let dst = buf.floatChannelData![0]
-                for i in 0..<n { dst[i] = Float(Int16(littleEndian: src[i])) / 32768 }
-            }
-            if !engine.isRunning { try? engine.start(); player.play() }
-            player.scheduleBuffer(buf)
-        }
-    }
+    func play(_ pcm: Data, sampleRate: Int) { playback.play(pcm, sampleRate: sampleRate) }
 
-    func flushPlayback() {
-        lock.withLock {
-            player.stop()
-            if engine.isRunning { player.play() }
-        }
-    }
+    func flushPlayback() { playback.flush() }
 }
 
 // MARK: - CUA quick path

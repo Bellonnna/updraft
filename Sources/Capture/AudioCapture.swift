@@ -1,17 +1,30 @@
 import AVFAudio
-import AVFoundation
 import Foundation
 import RingBuffer
 import Synchronization
 
 public enum VoiceEvent: Sendable, Equatable { case speechStart, speechEnd }
 
-public protocol AudioCapturing: Sendable {
+public protocol AudioPlayback: Sendable {
+    /// Signed little-endian PCM16, one channel. The rate may change between calls.
+    func play(_ pcm16: Data, sampleRate: Int)
+    func flush()
+}
+
+public protocol AudioCapturing: AudioPlayback {
+    var voiceProcessingError: Error? { get }
     func start(active: Bool, onAudio: @escaping @Sendable (Data) -> Void,
                onVoice: @escaping @Sendable (VoiceEvent) -> Void) throws
     func setActive(_ active: Bool)
     func stop()
     func snapshot(lastSeconds: Double) -> Data
+}
+
+// Existing capture-only adapters can opt into playback independently.
+public extension AudioCapturing {
+    var voiceProcessingError: Error? { nil }
+    func play(_ pcm16: Data, sampleRate: Int) {}
+    func flush() {}
 }
 
 /// Borrowed float PCM, valid only until receive returns. start returns the native sample rate.
@@ -28,32 +41,6 @@ public enum AudioCaptureError: LocalizedError {
         case .format: "没有可用的麦克风，或不支持当前采样格式。"
         case .alreadyStarted: "音频采集已启动。"
         }
-    }
-}
-
-/// Owned and called exclusively by AudioCapture's serial worker.
-private final class EngineInput: MicrophoneInput, @unchecked Sendable {
-    private var engine: AVAudioEngine?
-    func start(_ receive: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws -> Double {
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-            throw AudioCaptureError.permission
-        }
-        let engine = AVAudioEngine()
-        let node = engine.inputNode
-        let format = node.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0, format.commonFormat == .pcmFormatFloat32 else {
-            throw AudioCaptureError.format
-        }
-        node.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in receive(buffer) }
-        self.engine = engine
-        try engine.start()
-        return format.sampleRate
-    }
-
-    func stop() {
-        engine?.inputNode.removeTap(onBus: 0)
-        engine?.stop()
-        engine = nil
     }
 }
 
@@ -175,9 +162,22 @@ private struct EnergyVAD {
     }
 }
 
-/// The worker owns all mutable state except for the SPSC input and PCMRing snapshot.
+/// The worker owns the audio graph, microphone conversion and VAD. Playback
+/// conversion runs separately so a long utterance cannot delay the tap drain.
 public final class AudioCapture: AudioCapturing, WakeSegmentSource, @unchecked Sendable {
     private let input: any MicrophoneInput
+    private let output: any DuplexAudioDevice
+    private let voiceProcessing: Bool
+    private var processingError: Error?
+    public private(set) var voiceProcessingError: Error? {
+        get { serialized { processingError } }
+        set { serialized { processingError = newValue } }
+    }
+    private let playbackWorker = DispatchQueue(label: "updraft.playback", qos: .userInitiated)
+    private let generation = Atomic<UInt64>(0)
+    // These two fields are confined to playbackWorker.
+    private var playbackGeneration: UInt64 = 0
+    private var playbackConverter = PlaybackConverter()
     private let ring: PCMRing
     private let worker = DispatchQueue(label: "updraft.microphone", qos: .userInitiated)
     private let workerKey = DispatchSpecificKey<Bool>()
@@ -196,8 +196,11 @@ public final class AudioCapture: AudioCapturing, WakeSegmentSource, @unchecked S
     private let audioStream = MediaStream<Data>(capacity: 10)
     private let voiceStream = MediaStream<VoiceEvent>(capacity: 4)
 
-    public init(input: (any MicrophoneInput)? = nil, seconds: Double = 10) {
-        self.input = input ?? EngineInput()
+    public init(input: (any MicrophoneInput)? = nil, seconds: Double = 10, voiceProcessing: Bool = true) {
+        let device = (input as? any DuplexAudioDevice) ?? EngineInput()
+        self.input = input ?? device
+        self.output = device
+        self.voiceProcessing = voiceProcessing
         ring = PCMRing(seconds: seconds)
         worker.setSpecific(key: workerKey, value: true)
     }
@@ -211,11 +214,24 @@ public final class AudioCapture: AudioCapturing, WakeSegmentSource, @unchecked S
                       onVoice: @escaping @Sendable (VoiceEvent) -> Void = { _ in }) throws {
         try serialized {
             guard self.fifo == nil else { throw AudioCaptureError.alreadyStarted }
-            let fifo = MicrophoneFIFO()
-            self.fifo = fifo
+            voiceProcessingError = nil
             do {
-                let rate = try input.start { buffer in fifo.push(buffer) }
-                converter = try PCMConverter(rate: rate)
+                if voiceProcessing, input is any DuplexAudioDevice {
+                    do {
+                        try startInput(processed: true)
+                    } catch AudioCaptureError.permission {
+                        throw AudioCaptureError.permission
+                    } catch {
+                        voiceProcessingError = error
+                        // A partially started graph may have delivered samples at a
+                        // different rate. Discard it and fence any late tap callbacks.
+                        fifo?.close()
+                        input.stop()
+                        try startInput(processed: false)
+                    }
+                } else {
+                    try startInput(processed: false)
+                }
             } catch {
                 stop()
                 throw error
@@ -228,6 +244,47 @@ public final class AudioCapture: AudioCapturing, WakeSegmentSource, @unchecked S
             timer.setEventHandler { [weak self] in self?.drain() }
             self.timer = timer
             timer.resume()
+        }
+    }
+
+    private func startInput(processed: Bool) throws {
+        let fifo = MicrophoneFIFO()
+        self.fifo = fifo
+        let rate: Double
+        if let device = input as? any DuplexAudioDevice {
+            rate = try device.start(voiceProcessing: processed) { fifo.push($0) }
+        } else {
+            rate = try input.start { fifo.push($0) }
+        }
+        converter = try PCMConverter(rate: rate)
+    }
+
+    public func play(_ pcm16: Data, sampleRate: Int) {
+        let ticket = generation.load(ordering: .acquiring)
+        playbackWorker.async { [weak self] in
+            guard let self, generation.load(ordering: .acquiring) == ticket else { return }
+            if playbackGeneration != ticket {
+                playbackConverter = PlaybackConverter()
+                playbackGeneration = ticket
+            }
+            playbackConverter.convert(pcm16, sampleRate: sampleRate) { buffer in
+                serialized {
+                    guard generation.load(ordering: .acquiring) == ticket else { return false }
+                    do {
+                        try output.schedule(buffer)
+                        return true
+                    } catch {
+                        return false
+                    }
+                }
+            }
+        }
+    }
+
+    public func flush() {
+        serialized {
+            generation.wrappingAdd(1, ordering: .releasing)
+            output.flush()
         }
     }
 
@@ -293,6 +350,8 @@ public final class AudioCapture: AudioCapturing, WakeSegmentSource, @unchecked S
 
     public func stop() {
         serialized {
+            generation.wrappingAdd(1, ordering: .releasing)
+            if !(input is any DuplexAudioDevice) { output.flush() }
             timer?.cancel()
             timer = nil
             fifo?.close()
