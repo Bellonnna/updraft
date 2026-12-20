@@ -9,6 +9,7 @@ import UpdraftCore
 private final class RecordingBuffers: Sendable {
     private struct State {
         var id: UUID?
+        var audioID: UUID?
         var screenID: UUID?
         var active = false
     }
@@ -55,13 +56,17 @@ private final class RecordingBuffers: Sendable {
         }
     }
 
+    func enableAudio(_ attempt: UUID) {
+        state.withLock { $0.audioID = attempt }
+    }
+
     func receive(_ block: Data, id: UUID) {
-        state.withLock { if $0.id == id && $0.active { audio.yield(block) } }
+        state.withLock { if $0.audioID == id && $0.active { audio.yield(block) } }
     }
 
     func receive(_ event: VoiceEvent, id: UUID) {
         state.withLock {
-            guard $0.id == id else { return }
+            guard $0.audioID == id else { return }
             let detail = event == .speechStart ? "speechStart" : "speechEnd"
             let now = Date()
             timeline.append(.init(kind: .userSpeech, at: now, detail: detail), at: now)
@@ -104,6 +109,11 @@ public final class PreRollRecorder {
     private var screenWork: Task<Void, Never>?
     var screenRecovery = ScreenRecoveryMonitor()
     public private(set) var screenError: Error?
+    public private(set) var audioError: Error?
+    private let audioRetryInterval: Duration
+    private var audioWork: Task<Void, Never>?
+    private var audioRetry: Task<Void, Never>?
+    private var audioRunning = false
     private let detector: WakeWordDetector?
     private let hits = MediaStream<WakeHit>(capacity: 1)
     private var detection: Task<Void, Never>?
@@ -117,9 +127,11 @@ public final class PreRollRecorder {
                 monitor: any TimelineMonitoring = TimelineMonitor(),
                 wakeWords: WakeWordDetector.Config? = nil,
                 voiceProcessing: Bool = true,
+                audioRetryInterval: Duration = .seconds(30),
                 windowSource: (any WindowCaptureSource)? = nil,
                 layout: @escaping @Sendable () throws -> DisplayLayout = { try DisplayLayout.current() }) {
         self.audio = audio ?? AudioCapture(seconds: seconds, voiceProcessing: voiceProcessing)
+        self.audioRetryInterval = audioRetryInterval
         self.displayLayout = layout
         self.screen = screen ?? ScreenCapture(layout: layout)
         self.windowSource = windowSource ?? KitWindowSource()
@@ -141,7 +153,6 @@ public final class PreRollRecorder {
         let session = id ?? UUID()
         id = session
         do {
-            var wakeReady = false
             if active {
                 stopDetection()
             } else if let detector {
@@ -149,11 +160,11 @@ public final class PreRollRecorder {
                 do {
                     guard audio is any WakeSegmentSource else { throw WakeWordError.unsupportedInput }
                     try detector.validate()
-                    wakeReady = true
                     wakeWordError = nil
                 } catch { wakeWordError = error }
             }
             if isNew {
+                await audioWork?.value
                 await screenWork?.value
                 guard id == session else { throw CancellationError() }
                 try Task.checkCancellation()
@@ -164,8 +175,6 @@ public final class PreRollRecorder {
                     if self?.id == session { self?.pause() }
                 })
                 guard id == session else { throw CancellationError() }
-                try audio.start(active: active, onAudio: { [buffers] in buffers.receive($0, id: session) },
-                                onVoice: { [buffers] in buffers.receive($0, id: session) })
                 screenRecovery.start(sleep: { [weak self] in
                     guard let self, id == session, let screenID else { return }
                     loseScreen(VisionError.screenUnavailable, attempt: screenID)
@@ -175,16 +184,16 @@ public final class PreRollRecorder {
                 })
             } else {
                 buffers.setActive(active)
-                audio.setActive(active)
+                if audioRunning { audio.setActive(active) }
             }
             try Task.checkCancellation()
             guard id == session else { throw CancellationError() }
             mode = requested
-            if !active, wakeReady, detection == nil, let detector, let source = audio as? any WakeSegmentSource {
-                startDetection(detector, source: source)
-            }
+            resumeDetectionIfNeeded()
             if isNew {
                 startScreen()
+                startAudio(session)
+                await audioWork?.value
                 await screenWork?.value
             } else if screenError == nil, let attempt = screenID {
                 // A simultaneous display loss must close this stream only after
@@ -199,10 +208,55 @@ public final class PreRollRecorder {
             }
             try Task.checkCancellation()
             guard id == session else { throw CancellationError() }
+            if let audioError, screenError != nil { throw audioError }
         } catch {
             if id == session { pause() }
             await screenWork?.value
             throw error
+        }
+    }
+
+    private func startAudio(_ session: UUID) {
+        let attempt = UUID()
+        let active = mode == .active
+        audioWork = Task { [weak self, audio, buffers, audioRetryInterval] in
+            guard self?.id == session else { return }
+            // Even the bounded wait for AudioCapture.start belongs off the main actor.
+            let result: Result<Void, Error> = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(returning: Result {
+                        try audio.start(active: active, onAudio: { buffers.receive($0, id: attempt) },
+                                        onVoice: { buffers.receive($0, id: attempt) })
+                    })
+                }
+            }
+            guard let self, id == session else {
+                // A new session waits for this work before reusing the input.
+                if case .success = result { audio.stop() }
+                return
+            }
+            switch result {
+            case .success:
+                if active != (mode == .active) { audio.setActive(mode == .active) }
+                buffers.enableAudio(attempt)
+                audioRunning = true
+                audioError = nil
+                resumeDetectionIfNeeded()
+            case .failure(let error):
+                audioError = error
+                audioRetry = Task { [weak self] in
+                    do { try await Task.sleep(for: audioRetryInterval) } catch { return }
+                    guard let self, id == session, mode != .off else { return }
+                    startAudio(session)
+                }
+            }
+        }
+    }
+
+    private func resumeDetectionIfNeeded() {
+        if audioRunning, mode == .standby, wakeWordError == nil, detection == nil,
+           let detector, let source = audio as? any WakeSegmentSource {
+            startDetection(detector, source: source)
         }
     }
 
@@ -260,7 +314,7 @@ public final class PreRollRecorder {
     public func contextPack(wakeSource: WakeSource) async -> ContextPack {
         let now = Date()
         guard mode != .off else { return ContextPack(wakeSource: wakeSource, wokeAt: now) }
-        let pcm = audio.snapshot(lastSeconds: seconds)
+        let pcm = audioRunning ? audio.snapshot(lastSeconds: seconds) : Data()
         let transcript = wakeSource == .wakeWord ? pendingTranscript : nil
         pendingTranscript = nil
         return ContextPack(wakeSource: wakeSource, wokeAt: now, preRollAudio: pcm.isEmpty ? nil : pcm,
@@ -337,6 +391,10 @@ public final class PreRollRecorder {
         guard id != nil else { playback.flush(); return }
         id = nil
         mode = .off
+        audioRetry?.cancel()
+        audioRetry = nil
+        audioRunning = false
+        audioError = nil
         screenRecovery.stop()
         screenError = nil
         stopScreen()
@@ -350,11 +408,13 @@ public final class PreRollRecorder {
 
     public func stop() async {
         pause()
+        await audioWork?.value
         await screenWork?.value
     }
 
     deinit {
         guard id != nil else { return }
+        audioRetry?.cancel()
         detection?.cancel()
         if screenID != nil { screenWork?.cancel() }
         hits.finish()

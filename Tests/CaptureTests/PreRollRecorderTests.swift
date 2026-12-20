@@ -379,9 +379,29 @@ final class PreRollRecorderTests: XCTestCase {
         await recorder.stop()
     }
 
-    func testAudioFailureRollsBackMonitorAndDoesNotRetry() async throws {
+    func testAudioFailureKeepsFramesAndPauseOrOffCancelsRetry() async throws {
+        let recorder = PreRollRecorder(audio: mic, screen: screen, monitor: timeline,
+                                       audioRetryInterval: .milliseconds(40))
+        for pause in [true, false] {
+            mic.state.withLock { $0.fail = true }
+            try await recorder.start(mode: .standby)
+            XCTAssertTrue(recorder.audioError is RecorderAudio.Failure)
+            let send = try XCTUnwrap(screen.state.withLock { $0.callback })
+            send(try frame(3))
+            let pack = await recorder.contextPack(wakeSource: .hotkey)
+            XCTAssertEqual(pack.frames.first?.jpeg.first, 3)
+            XCTAssertNil(pack.preRollAudio)
+            if pause { recorder.pause() } else { try await recorder.start(mode: .off) }
+            try await Task.sleep(for: .milliseconds(100))
+            XCTAssertTrue(mic.state.withLock { $0.modes.isEmpty })
+            XCTAssertEqual(recorder.mode, .off)
+        }
+    }
+
+    func testFailureOfBothSourcesRollsBackMonitorAndDoesNotRetry() async throws {
         let recorder = recorder()
         mic.state.withLock { $0.fail = true }
+        screen.state.withLock { $0.fail = true }
         do {
             try await recorder.start(mode: .active)
             XCTFail("Expected startup failure")
@@ -390,6 +410,6 @@ final class PreRollRecorderTests: XCTestCase {
         XCTAssertNil(timeline.event)
         XCTAssertNil(mic.state.withLock { $0.data })
         XCTAssertTrue(screen.state.withLock { $0.stopped })
-        XCTAssertTrue(screen.state.withLock { $0.starts.isEmpty })
+        XCTAssertEqual(screen.state.withLock { $0.starts }, [true])
     }
 }

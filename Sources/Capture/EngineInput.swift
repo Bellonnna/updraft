@@ -21,17 +21,28 @@ final class EngineInput: DuplexAudioDevice, @unchecked Sendable {
     private var player: AVAudioPlayerNode?
 
     func start(voiceProcessing: Bool, receive: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws -> Double {
+        try start(voiceProcessing: voiceProcessing, checkCancellation: {}, receive: receive)
+    }
+
+    // HAL calls cannot be preempted. If one returns late, don't proceed to
+    // enable processing, install a tap, or start a graph that has been retired.
+    func start(voiceProcessing: Bool, checkCancellation: () throws -> Void,
+               receive: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws -> Double {
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             throw AudioCaptureError.permission
         }
         // Voice processing must be configured on a stopped graph. Drop any
         // output-only graph, including its outstanding scheduled speech.
         stop()
+        try checkCancellation()
         let engine = AVAudioEngine()
         self.engine = engine
+        try checkCancellation()
         let input = engine.inputNode
+        try checkCancellation()
         if voiceProcessing {
             try input.setVoiceProcessingEnabled(true)
+            try checkCancellation()
             guard input.isVoiceProcessingEnabled else { throw AudioCaptureError.format }
             // The public API has no "off" level. Disable adaptive ducking and
             // request the least attenuation supported by VoiceProcessingIO.
@@ -45,8 +56,10 @@ final class EngineInput: DuplexAudioDevice, @unchecked Sendable {
         guard format.sampleRate > 0, format.channelCount > 0, format.commonFormat == .pcmFormatFloat32 else {
             throw AudioCaptureError.format
         }
+        try checkCancellation()
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in receive(buffer) }
         tapped = input
+        try checkCancellation()
         try engine.start()
         return format.sampleRate
     }

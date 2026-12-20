@@ -12,6 +12,8 @@ private final class FakeDuplex: DuplexAudioDevice {
         var starts = [Bool]()
         var taps = [@Sendable (AVAudioPCMBuffer) -> Void]()
         var processingFailure: Error?
+        var onStart: (@Sendable () -> Void)?
+        var onSchedule: (@Sendable () -> Void)?
         var stops = 0
         var flushes = 0
         var output = [Float]()
@@ -25,6 +27,7 @@ private final class FakeDuplex: DuplexAudioDevice {
             $0.taps.append(receive)
             if voiceProcessing, let error = $0.processingFailure { throw error }
         }
+        state.withLock { $0.onStart }?()
         return voiceProcessing ? 48_000 : 16_000
     }
 
@@ -43,6 +46,7 @@ private final class FakeDuplex: DuplexAudioDevice {
     }
 
     func schedule(_ buffer: AVAudioPCMBuffer) throws {
+        state.withLock { $0.onSchedule }?()
         let samples = try XCTUnwrap(buffer.floatChannelData?[0])
         state.withLock {
             $0.output += UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength))
@@ -79,7 +83,7 @@ final class DuplexAudioTests: XCTestCase {
 
     func testOffModePlaybackNeverStartsMicEvenAfterRecorderStop() async throws {
         let io = FakeDuplex()
-        let capture = AudioCapture(input: io)
+        let capture = AudioCapture(input: io, isScreenLocked: { false })
         let recorder = PreRollRecorder(audio: capture, screen: RecorderScreen(), monitor: RecorderTimeline())
         let speaker = recorder.playback
         speaker.play(pcm(4096, frames: 960), sampleRate: 48_000)
@@ -98,7 +102,7 @@ final class DuplexAudioTests: XCTestCase {
 
     func testDuplexRateChangesDoNotRestartMultichannelInput() async throws {
         let io = FakeDuplex()
-        let capture = AudioCapture(input: io)
+        let capture = AudioCapture(input: io, isScreenLocked: { false })
         defer { capture.stop() }
         let blocks = Mutex([Data]())
         try capture.start(active: true, onAudio: { block in blocks.withLock { $0.append(block) } })
@@ -119,7 +123,7 @@ final class DuplexAudioTests: XCTestCase {
 
     func testFlushDropsScheduledAndPendingSpeechWithoutStoppingInput() async throws {
         let io = FakeDuplex()
-        let capture = AudioCapture(input: io)
+        let capture = AudioCapture(input: io, isScreenLocked: { false })
         defer { capture.stop() }
         try capture.start(active: true)
         let speech = pcm(8192, frames: 48_000)
@@ -140,7 +144,7 @@ final class DuplexAudioTests: XCTestCase {
     func testFailureRetriesPlainCaptureWithFreshFIFOAndClearsErrorOnRestart() async throws {
         let io = FakeDuplex()
         io.state.withLock { $0.processingFailure = FakeDuplex.Failure.unsupported }
-        let capture = AudioCapture(input: io)
+        let capture = AudioCapture(input: io, isScreenLocked: { false })
         let recorder = PreRollRecorder(audio: capture, screen: RecorderScreen(), monitor: RecorderTimeline())
         try await recorder.start(mode: .active)
         XCTAssertTrue(recorder.voiceProcessingError is FakeDuplex.Failure)
@@ -172,9 +176,128 @@ final class DuplexAudioTests: XCTestCase {
         plain.stop()
         let denied = FakeDuplex()
         denied.state.withLock { $0.processingFailure = AudioCaptureError.permission }
-        let capture = AudioCapture(input: denied)
+        let capture = AudioCapture(input: denied, isScreenLocked: { false })
         XCTAssertThrowsError(try capture.start(active: true))
         XCTAssertNil(capture.voiceProcessingError)
         XCTAssertEqual(denied.state.withLock { $0.starts }, [true])
+    }
+
+    func testLockedUsesPlainInputUntilRestart() throws {
+        let io = FakeDuplex()
+        let locked = Mutex(true)
+        let capture = AudioCapture(input: io, isScreenLocked: { locked.withLock { $0 } })
+        defer { capture.stop() }
+        try capture.start(active: false)
+        locked.withLock { $0 = false }
+        capture.setActive(true)
+        XCTAssertEqual(io.state.withLock { $0.starts }, [false])
+        capture.stop()
+        try capture.start(active: true)
+        XCTAssertEqual(io.state.withLock { $0.starts }, [false, true])
+    }
+
+    func testTimeoutFencesLateTapAndTearsDownDevice() async throws {
+        let io = FakeDuplex()
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        io.state.withLock { $0.onStart = { gate.wait() } }
+        let capture = AudioCapture(input: io, deviceTimeout: .milliseconds(60), isScreenLocked: { false })
+        let start = ContinuousClock.now
+        XCTAssertThrowsError(try capture.start(active: true)) {
+            XCTAssertEqual($0 as? AudioCaptureError, .deviceTimeout)
+        }
+        XCTAssertEqual(io.state.withLock { $0.starts }, [true])
+        capture.setActive(false)
+        capture.stop()
+        XCTAssertLessThan(start.duration(to: .now), .seconds(1))
+        gate.signal()
+        try await eventually { io.state.withLock { $0.stops == 1 } }
+        XCTAssertEqual(io.state.withLock { $0.starts }, [true])
+        try io.feed(tap: 0, rate: 48_000, frames: 4800, levels: [1])
+        XCTAssertTrue(capture.snapshot().isEmpty)
+    }
+
+    func testStopCancelsPendingStartWithoutWaitingForDriver() async throws {
+        let io = FakeDuplex()
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        io.state.withLock { $0.onStart = { gate.wait() } }
+        let capture = AudioCapture(input: io, voiceProcessing: false)
+        let opening = Task.detached { try capture.start(active: true) }
+        try await eventually { io.state.withLock { !$0.starts.isEmpty } }
+        let start = ContinuousClock.now
+        capture.stop()
+        do {
+            try await opening.value
+            XCTFail("Expected cancellation")
+        } catch is CancellationError {}
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(500))
+        gate.signal()
+        try await eventually { io.state.withLock { $0.stops == 1 } }
+        XCTAssertTrue(capture.snapshot().isEmpty)
+    }
+
+    func testStuckScheduleDoesNotBlockDrainOrControls() async throws {
+        let io = FakeDuplex()
+        let gate = DispatchSemaphore(value: 0)
+        let entered = Mutex(false)
+        defer { gate.signal() }
+        io.state.withLock {
+            $0.onSchedule = { entered.withLock { $0 = true }; gate.wait() }
+        }
+        let capture = AudioCapture(input: io, voiceProcessing: false)
+        try capture.start(active: true)
+        capture.play(pcm(1024, frames: 960), sampleRate: 48_000)
+        try await eventually { entered.withLock { $0 } }
+        try io.feed(tap: 0, rate: 16_000, frames: 320, levels: [0.5])
+        try await eventually { capture.snapshot().count == 640 }
+        let start = ContinuousClock.now
+        capture.play(pcm(1024, frames: 960), sampleRate: 48_000)
+        capture.flush()
+        capture.setActive(false)
+        capture.stop()
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(500))
+        gate.signal()
+        try await eventually { io.state.withLock { $0.stops == 1 } }
+    }
+
+    func testRecorderKeepsScreenAndSubscriptionsAcrossTimeoutAndRecovery() async throws {
+        let stuck = FakeDuplex()
+        let healthy = TestMicrophone()
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        stuck.state.withLock { $0.onStart = { gate.wait() } }
+        let first = Mutex(true)
+        let capture = AudioCapture(voiceProcessing: false, deviceTimeout: .milliseconds(100), inputFactory: {
+            if first.withLock({ let value = $0; $0 = false; return value }) { return stuck }
+            return healthy
+        })
+        let screen = RecorderScreen()
+        let recorder = PreRollRecorder(audio: capture, screen: screen, monitor: RecorderTimeline(),
+                                       audioRetryInterval: .milliseconds(60))
+        try await recorder.start(mode: .standby)
+        XCTAssertEqual(recorder.audioError as? AudioCaptureError, .deviceTimeout)
+        XCTAssertEqual(recorder.mode, .standby)
+        XCTAssertNil(recorder.screenError)
+        XCTAssertEqual(screen.state.withLock { $0.starts }, [false])
+        let pack = await recorder.contextPack(wakeSource: .hotkey)
+        XCTAssertNil(pack.preRollAudio)
+        var audio = recorder.micStream().makeAsyncIterator()
+        var voice = recorder.voiceEvents().makeAsyncIterator()
+        try await recorder.start(mode: .active)
+        XCTAssertEqual(screen.state.withLock { $0.modeChanges }, [true])
+        try await eventually { recorder.audioError == nil }
+        gate.signal()
+        try await eventually { stuck.state.withLock { $0.stops == 1 } }
+        try stuck.feed(tap: 0, rate: 16_000, frames: 960, levels: [1])
+        try healthy.feed(960, left: -0.25, right: -0.25)
+        let timeout = Task { try await Task.sleep(for: .seconds(2)); recorder.pause() }
+        defer { timeout.cancel(); recorder.pause() }
+        let chunk = await audio.next()
+        let event = await voice.next()
+        XCTAssertEqual(event, .speechStart)
+        XCTAssertLessThan(try XCTUnwrap(chunk).withUnsafeBytes { $0.loadUnaligned(as: Int16.self) }, 0)
+        XCTAssertEqual(capture.snapshot().count, 1920)
+        XCTAssertEqual(recorder.mode, .active)
     }
 }

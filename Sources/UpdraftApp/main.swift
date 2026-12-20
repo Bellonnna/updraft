@@ -102,7 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
                 _ = await withCheckedContinuation { c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }
             }
-            do { try await startStandby(); appLog.write("待机缓冲已启动，mode=\(recorder.mode) 屏幕=\(recorder.screenError.map { "不可用(\($0))" } ?? "正常") 唤醒词错误=\(String(describing: recorder.wakeWordError)) 回声消除=\(!UserDefaults.standard.bool(forKey: "echoCancellation") ? "关" : recorder.voiceProcessingError.map { "失败(\($0))" } ?? "开")") }
+            do { try await startStandby(); reportAudio(); appLog.write("待机缓冲已启动，mode=\(recorder.mode) 屏幕=\(recorder.screenError.map { "不可用(\($0))" } ?? "正常") 唤醒词错误=\(String(describing: recorder.wakeWordError)) 麦克风=\(recorder.audioError.map { "不可用(\($0))" } ?? "正常") 回声消除=\(!UserDefaults.standard.bool(forKey: "echoCancellation") ? "关" : recorder.voiceProcessingError.map { "失败(\($0))" } ?? "开")") }
             catch { appLog.write("待机缓冲启动失败：\(error)"); overlay.toast("本地缓冲未启动：\(error.localizedDescription)（检查录屏/麦克风权限）") }
         }
 
@@ -316,6 +316,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             overlay.clear()
             overlay.toast("已全部停止")
         }
+    }
+
+    /// The recorder keeps running without a microphone (screen only) and retries; tell the user once.
+    private func reportAudio() {
+        guard let e = recorder.audioError else { return }
+        appLog.write("麦克风不可用：\(e)（每 30 秒自动重试）")
+        overlay.toast("麦克风暂时没有响应：语音唤醒不可用，可以用 ⌃⌥Space 唤醒。会每 30 秒自动重试；一直不行就在终端运行 sudo killall coreaudiod")
     }
 
     @objc func toggleEchoCancellation(_ sender: NSMenuItem) {
