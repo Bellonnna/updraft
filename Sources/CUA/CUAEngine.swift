@@ -127,24 +127,41 @@ public actor CUAEngine {
                     }
                     defer { poller.cancel() }
                     var changes = signals.makeAsyncIterator()
+                    var checkSelection: String?
+                    if case .selectText(_, let text, _, let before, let after) = plan.action {
+                        checkSelection = before || after ? "" : text
+                    }
                     while true {
                         try Task.checkCancellation()
-                        if case .none = step.expect { break }
+                        if checkSelection == nil, case .none = step.expect { break }
                         let checking = ContinuousClock.now
                         do {
                             defer { timing.verifyMs += checking.duration(to: .now).millisecondsDouble }
-                            timing.probeCount += 1
-                            if let result = try await backend.probe(step.expect, pid: app.pid, hint: hint) {
-                                dirty = true
-                                if result { break }
-                            } else {
-                                timing.fullReads += 1
-                                latest = try await backend.read(app, maxElements: limit)
-                                dirty = false
-                                if try await satisfied(step.expect, in: latest) { break }
+                            if let text = checkSelection, let ref = plan.ref {
+                                timing.probeCount += 1
+                                if try await backend.selectionMatches(ref, pid: app.pid, text: text) {
+                                    checkSelection = nil
+                                } else {
+                                    guard ContinuousClock.now < deadline else { throw CUAError.failure("选区校验失败") }
+                                }
+                            }
+                            if checkSelection == nil {
+                                if case .none = step.expect { break }
+                                timing.probeCount += 1
+                                if let result = try await backend.probe(step.expect, pid: app.pid, hint: hint) {
+                                    dirty = true
+                                    if result { break }
+                                } else {
+                                    timing.fullReads += 1
+                                    latest = try await backend.read(app, maxElements: limit)
+                                    dirty = false
+                                    if try await satisfied(step.expect, in: latest) { break }
+                                }
                             }
                         }
-                        guard ContinuousClock.now < deadline else { throw CUAError.failure("等待后置条件超时") }
+                        guard ContinuousClock.now < deadline else {
+                            throw CUAError.failure(checkSelection == nil ? "等待后置条件超时" : "选区校验失败")
+                        }
                         _ = await changes.next()
                     }
                     report.completed += 1
@@ -239,6 +256,24 @@ public actor CUAEngine {
             let e = try resolveElement(t)
             try e.requireWritableValue()
             return plan("set_value", .setValue(.ref(s.ref(e.index)), value), e, text: value)
+        case .selectText(let target, let text, let occurrence, let before, let after):
+            guard occurrence > 0, !text.isEmpty, !(before && after) else {
+                throw CUAError.failure("select_text 参数无效")
+            }
+            let e: UIElementInfo
+            if let target {
+                e = try resolveElement(target)
+            } else {
+                let focused = s.elements.filter { $0.focused && ($0.isText || $0.isSecure) }
+                guard focused.count == 1, let match = focused.first, match.enabled else {
+                    throw CUAError.failure("没有唯一可用的聚焦文本元素，请指定 selector")
+                }
+                e = match
+            }
+            guard !e.isSecure else { throw CUAError.failure("安全文本框禁止选取文本") }
+            let resolved = CUAAction.selectText(.ref(s.ref(e.index)), text, occurrence: occurrence,
+                                                before: before, after: after)
+            return plan("select_text", resolved, e, text: text)
         case .focus(let t):
             let e = try resolveElement(t)
             return plan("focus", .focus(.ref(s.ref(e.index))), e)
@@ -301,7 +336,8 @@ public actor CUAEngine {
 private extension CUAAction {
     var explicitRef: ElementRef? {
         switch self {
-        case .press(.ref(let ref)), .focus(.ref(let ref)), .setValue(.ref(let ref), _), .axAction(let ref, _):
+        case .press(.ref(let ref)), .focus(.ref(let ref)), .setValue(.ref(let ref), _), .axAction(let ref, _),
+             .selectText(.ref(let ref), _, _, _, _):
             return ref
         default: return nil
         }
@@ -329,6 +365,7 @@ extension StateDiff {
             guard let a = old[key], let b = new[key] else { continue }
             var fields = [String]()
             if a.value != b.value { fields.append("value") }
+            if a.selectionRange != b.selectionRange || a.selectedText != b.selectedText { fields.append("selection") }
             if a.focused != b.focused { fields.append("focused") }
             if a.enabled != b.enabled { fields.append("enabled") }
             if a.title != b.title { fields.append("title") }

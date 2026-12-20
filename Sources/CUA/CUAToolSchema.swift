@@ -28,6 +28,8 @@ public enum CUAToolSchema {
              在一个应用里按顺序执行一批动作，每步执行后在本地校验 expect，偏离即停止并返回已完成步数和界面差异。\
              尽量一次提交多步并写上 expect，这比逐步调用快得多。优先用 press/set_value（辅助功能直达，不动鼠标）。\
              定位元素：index+version（来自 get_app_state），或 selector；click 可以给元素，也可以给坐标 x/y。\
+             select_text 默认在聚焦文本框内选中 value 并自动校验，可直接接 press_key cmd+b。\
+             value_equals 和 selected_text_equals 省略 selector 时检查聚焦元素。\
              例：[{"type":"click","selector":{"role":"AXTextArea"}},{"type":"type_text","value":"你好"},\
              {"type":"press_key","value":"cmd+s"}]。\
              返回结果末尾附带执行后的最新界面状态（新的 version），可以直接用它规划下一批动作，不需要再调用 get_app_state。
@@ -37,11 +39,14 @@ public enum CUAToolSchema {
                 "return_state": ["type": "boolean", "default": true, "description": "结果末尾附带最新界面状态"],
                 "steps": ["type": "array", "items": ["type": "object", "required": ["type"], "properties": [
                     "type": ["type": "string", "enum": ["press", "set_value", "focus", "click", "type_text",
-                                                       "press_key", "scroll", "drag", "ax_action"]],
+                                                       "select_text", "press_key", "scroll", "drag", "ax_action"]],
                     "index": ["type": "integer", "description": "元素 index（需同时给 version）"],
                     "version": ["type": "integer"],
                     "selector": selectorSchema,
-                    "value": ["type": "string", "description": "set_value 的值 / type_text 的文本 / press_key 的组合键如 cmd+s"],
+                    "value": ["type": "string", "description": "set_value 的值 / type_text 或 select_text 的文本 / press_key 的组合键如 cmd+s"],
+                    "occurrence": ["type": "integer", "minimum": 1, "default": 1, "description": "select_text 匹配第几次出现"],
+                    "before": ["type": "boolean", "description": "将光标置于匹配前，与 after 互斥"],
+                    "after": ["type": "boolean", "description": "将光标置于匹配后，与 before 互斥"],
                     "x": ["type": "number"], "y": ["type": "number"],
                     "to_x": ["type": "number"], "to_y": ["type": "number"],
                     "button": ["type": "string", "enum": ["left", "right", "middle"]],
@@ -101,6 +106,25 @@ public enum CUAToolSchema {
         case "set_value":
             guard let value else { throw BadArgs(description: "set_value 需要 value") }
             return .setValue(try target(a), value)
+        case "select_text":
+            guard let value, !value.isEmpty else { throw BadArgs(description: "select_text 需要非空 value") }
+            let number = (a["occurrence"] ?? 1) as? NSNumber
+            guard let number, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  let occurrence = Int(exactly: number), occurrence > 0 else {
+                throw BadArgs(description: "occurrence 必须是从 1 开始的整数")
+            }
+            func flag(_ key: String) throws -> Bool {
+                guard let raw = a[key] else { return false }
+                guard let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else {
+                    throw BadArgs(description: "\(key) 必须是布尔值")
+                }
+                return n.boolValue
+            }
+            let before = try flag("before"), after = try flag("after")
+            guard !(before && after) else { throw BadArgs(description: "before 和 after 不能同时为 true") }
+            let explicit = (selectorKeys + ["index", "version", "selector"]).contains { a[$0] != nil }
+            return .selectText(explicit ? try target(a) : nil, value, occurrence: occurrence,
+                               before: before, after: after)
         case "click":
             let b = MouseButton(rawValue: a["button"] as? String ?? "left") ?? .left
             let count = (a["count"] as? NSNumber)?.intValue ?? 1
@@ -137,8 +161,9 @@ public enum CUAToolSchema {
         case "exists": return .exists(try needSel())
         case "gone": return .gone(try needSel())
         case "focused": return .focused(try needSel())
-        case "value_equals": return .valueEquals(try needSel(), try needVal())
-        case "selected_text_equals": return .selectedTextEquals(try needSel(), try needVal())
+        case "value_equals", "selected_text_equals":
+            let target = e["selector"] == nil ? UISelector(focused: true) : try needSel()
+            return t == "value_equals" ? .valueEquals(target, try needVal()) : .selectedTextEquals(target, try needVal())
         case "window_title_contains": return .windowTitleContains(try needVal())
         default: throw BadArgs(description: "未知 expect 类型 \(t)")
         }

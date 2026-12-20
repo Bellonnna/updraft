@@ -18,14 +18,16 @@ public struct AppSummary: Codable, Sendable {
 
 public struct UISelector: Codable, Sendable {
     public var role, titleContains, identifier, valueContains, descriptionContains: String?
+    public var focused: Bool?
 
     public init(role: String? = nil, titleContains: String? = nil, identifier: String? = nil,
-                valueContains: String? = nil, descriptionContains: String? = nil) {
+                valueContains: String? = nil, descriptionContains: String? = nil, focused: Bool? = nil) {
         self.role = role
         self.titleContains = titleContains
         self.identifier = identifier
         self.valueContains = valueContains
         self.descriptionContains = descriptionContains
+        self.focused = focused
     }
 
     func matches(_ e: UIElementInfo) -> Bool {
@@ -36,6 +38,7 @@ public struct UISelector: Codable, Sendable {
         return (role == nil || role == e.role) && (identifier == nil || identifier == e.identifier)
             && contains(e.title, titleContains) && contains(e.value, valueContains)
             && contains(e.desc, descriptionContains)
+            && (focused == nil || focused == e.focused)
     }
 }
 
@@ -62,11 +65,14 @@ public struct UIElementInfo: Codable, Sendable, Equatable {
     public let frame: CGRect
     public let enabled, focused: Bool
     public let actions: [String]
+    public let selectedText: String?
+    /// AX character offsets and lengths are in UTF-16 code units.
+    public let selectionRange: NSRange?
 
     public init(index: Int, role: String, subrole: String? = nil, title: String? = nil,
                 value: String? = nil, desc: String? = nil, identifier: String? = nil,
                 frame: CGRect = .zero, enabled: Bool = true, focused: Bool = false, actions: [String] = [],
-                depth: Int = 0, url: String? = nil) {
+                depth: Int = 0, url: String? = nil, selectedText: String? = nil, selectionRange: NSRange? = nil) {
         self.index = index
         self.depth = depth
         self.role = role
@@ -80,9 +86,15 @@ public struct UIElementInfo: Codable, Sendable, Equatable {
         self.focused = focused
         self.actions = actions
         self.url = url
+        let show = focused && role != "AXSecureTextField" && subrole != "AXSecureTextField"
+        self.selectedText = show ? selectedText.map { String($0.prefix(60)) } : nil
+        self.selectionRange = show ? selectionRange : nil
     }
 
     var isSecure: Bool { role == "AXSecureTextField" || subrole == "AXSecureTextField" }
+    var isText: Bool {
+        ["AXTextArea", "AXTextField", "AXSearchField", "AXComboBox"].contains(role) || selectionRange != nil
+    }
     func requireWritableValue() throws {
         if isSecure { throw CUAError.failure("目标为安全文本框，已拒绝 AXSetValue") }
     }
@@ -121,6 +133,7 @@ public enum MouseButton: String, Codable, Sendable { case left, right, middle }
 
 public enum CUAAction: Codable, Sendable {
     case press(ElementTarget), setValue(ElementTarget, String), focus(ElementTarget)
+    case selectText(ElementTarget?, String, occurrence: Int = 1, before: Bool = false, after: Bool = false)
     case click(CGPoint, button: MouseButton = .left, count: Int = 1)
     case typeText(String), pressKey(String), scroll(dx: Int32, dy: Int32)
     case drag(from: CGPoint, to: CGPoint), axAction(ElementRef, name: String)
@@ -194,11 +207,16 @@ public protocol AXBackend: Sendable {
     func dispatch(_ action: CUAAction, pid: pid_t) async throws
     func hitTest(_ point: CGPoint, pid: pid_t) async throws -> UIElementInfo?
     func textEquals(_ ref: ElementRef, pid: pid_t, text: String, selected: Bool) async throws -> Bool
+    /// Verify the just-dispatched selection, including the precise range if available.
+    func selectionMatches(_ ref: ElementRef, pid: pid_t, text: String) async throws -> Bool
 }
 
 public extension AXBackend {
     func close() async {}
     func secureInputEnabled() async -> Bool { false }
+    func selectionMatches(_ ref: ElementRef, pid: pid_t, text: String) async throws -> Bool {
+        try await textEquals(ref, pid: pid, text: text, selected: true)
+    }
     func probe(_ e: Expectation, pid: pid_t, hint: ElementRef?) async throws -> Bool? { nil }
     func canReuse(_ ref: ElementRef, after hint: ElementRef, pid: pid_t) async throws -> Bool { false }
 }

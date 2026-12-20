@@ -91,6 +91,14 @@ enum Outline {
             String(repeating: "  ", count: min(12, depth)) + "[\(element.index)] \(element.role)"
         }
 
+        var selection: String? {
+            let e = element
+            guard e.focused, !e.isSecure else { return nil }
+            if let range = e.selectionRange, range.length == 0 { return "caret=\(range.location)" }
+            guard let text = e.selectedText, !text.isEmpty else { return nil }
+            return "selected=" + String(text.prefix(60)).debugDescription
+        }
+
         var line: String {
             let e = element
             var text = prefix
@@ -106,6 +114,7 @@ enum Outline {
                 text += " " + String(field.prefix(100)).debugDescription
             }
             if e.focused { text += " *" }
+            if let selection { text += " " + selection }
             if !e.enabled { text += " disabled" }
             return text
         }
@@ -130,9 +139,9 @@ enum Outline {
         while i < rows.count {
             let first = rows[i]
             var end = i + 1
-            if first.title == nil {
+            if first.title == nil, first.selection == nil {
                 while end < rows.count, rows[end].depth == first.depth,
-                      rows[end].element.role == first.element.role, rows[end].title == nil {
+                      rows[end].element.role == first.element.role, rows[end].title == nil, rows[end].selection == nil {
                     end += 1
                 }
             }
@@ -177,7 +186,9 @@ enum Outline {
         var changes = [String]()
         for (i, row) in new.enumerated() {
             if let j = matches[i] {
-                if row.value != old[j].value || row.url != old[j].url { changes.append("~ " + row.line) }
+                if row.value != old[j].value || row.url != old[j].url || row.selection != old[j].selection {
+                    changes.append("~ " + row.line)
+                }
             } else {
                 changes.append("+ " + row.line)
             }

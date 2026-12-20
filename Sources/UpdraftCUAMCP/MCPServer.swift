@@ -1,6 +1,7 @@
 import Foundation
 import CoreGraphics
 import ApplicationServices
+import AppKit
 import CUA
 import UpdraftCore
 
@@ -162,8 +163,22 @@ final class MCPServer: @unchecked Sendable {
         return types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
     }
 
+    /// Bundle id of the app that currently has keyboard focus (asked via AX, which stays fresh without a run loop).
+    static func focusedBundleID() -> String? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString,
+                                            &value) == .success, let v = value,
+              CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(v as! AXUIElement, &pid) == .success else { return nil }
+        return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+    }
+
     func preflight(_ d: ActionDescriptor) async -> Bool {
-        if Self.secondsSinceUserInput() < userGraceSeconds {
+        // Events go to the target pid (postToPid / AX), never to whatever is frontmost, and never move the
+        // real cursor. So user activity only conflicts when the target app is the one the user is in.
+        let targetIsFront = d.appBundleID == nil || d.appBundleID == Self.focusedBundleID()
+        if targetIsFront, Self.secondsSinceUserInput() < userGraceSeconds {
             log("refused \(d.kind): user is using the computer")
             return false
         }

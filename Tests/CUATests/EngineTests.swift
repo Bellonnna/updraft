@@ -1,5 +1,5 @@
 import XCTest
-import CUA
+@testable import CUA
 import UpdraftCore
 
 private actor MockAX: AXBackend {
@@ -13,6 +13,10 @@ private actor MockAX: AXBackend {
     private(set) var probes: [ElementRef?] = []
     private var version: UInt64 = 1
     private var text = ""
+    private(set) var selection: NSRange?
+    private var selected: String? {
+        selection.map { (text as NSString).substring(with: $0) }
+    }
     private var moved = false
     private var truncated = false
     private var secure = false
@@ -50,6 +54,7 @@ private actor MockAX: AXBackend {
     }
 
     func replaceElements() { version += 1 }
+    func load(_ value: String) { text = value; selection = nil }
     func moveButton() { moved = true }
     func truncate() { truncated = true }
     func makeSecure() { secure = true }
@@ -61,7 +66,7 @@ private actor MockAX: AXBackend {
         let editor = UIElementInfo(index: 0, role: "AXTextArea", subrole: secure ? "AXSecureTextField" : nil,
                                    value: String(text.prefix(8)),
                                    identifier: "body", frame: CGRect(x: 0, y: 100, width: 200, height: 200),
-                                   focused: true)
+                                   focused: true, selectedText: selected, selectionRange: selection)
         return AppState(app: app, windowTitle: "Draft", stateVersion: version,
                         elements: Array([editor, button].prefix(maxElements)), truncated: truncated || maxElements < 2)
     }
@@ -99,8 +104,12 @@ private actor MockAX: AXBackend {
         case .press(.ref) where effect == .unsupportedPress: throw CUAError.unsupportedPress
         case .setValue(.ref(let ref), let value):
             guard ref == ElementRef(index: 0, stateVersion: version) else { throw CUAError.stale }
-            text = value
+            load(value)
             if invalidateAfterWrite { version += 1 }
+        case .selectText(.ref(let ref), let needle, let occurrence, let before, let after):
+            guard ref == ElementRef(index: 0, stateVersion: version) else { throw CUAError.stale }
+            selection = try TextSelection.range(in: text, text: needle, occurrence: occurrence,
+                                                before: before, after: after)
         case .click, .press(.ref), .pressKey: break
         default: throw CUAError.failure("Unexpected or unresolved mock action")
         }
@@ -115,7 +124,9 @@ private actor MockAX: AXBackend {
             return false
         case .silent where checks.count == 1: return false
         case .never: return false
-        default: return ref.index == 0 && text == self.text
+        default:
+            if ref.index == 1 { return text == "unfocused" }
+            return ref.index == 0 && text == (selected ? self.selected ?? self.text : self.text)
         }
     }
 }
@@ -126,6 +137,88 @@ final class EngineTests: XCTestCase {
     private let editor = UISelector(role: "AXTextArea", identifier: "body")
     private let send = CUAAction.press(.selector(.init(role: "AXButton", titleContains: "send")))
     private let sample = "Longer than the preview"
+
+    func testSelectTextUsesFullUTF16AndVerifiesBeforeBold() async throws {
+        let ax = MockAX(), prefix = String(repeating: "甲", count: 180) + "🌊行\n中👩‍💻"
+        await ax.load(prefix + "🌊行")
+        let engine = ax.engine()
+        let steps = try CUAToolSchema.steps([
+            ["type": "select_text", "text": "🌊行", "occurrence": 2],
+            ["type": "press_key", "value": "cmd+b"]
+        ])
+        let report = await engine.act(steps, in: app)
+        XCTAssertEqual(report.completed, 2, report.reason ?? "")
+        let range = await ax.selection
+        XCTAssertEqual(range, NSRange(location: prefix.utf16.count, length: 3))
+        let checks = await ax.checks, approvals = await ax.approvals
+        XCTAssertEqual(checks, [true])
+        XCTAssertEqual(approvals.map(\.kind), ["select_text", "press_key"])
+        let state = try await engine.state(of: app)
+        XCTAssertTrue(engine.describe(state).contains("selected=\"🌊行\""))
+    }
+
+    func testBeforeAfterPlaceCaretAndDescribeOffset() async throws {
+        let ax = MockAX()
+        await ax.load("甲🌊乙")
+        let engine = ax.engine()
+        for (key, offset) in [("before", 1), ("after", 3)] {
+            let action = try CUAToolSchema.action(["type": "select_text", "value": "🌊", key: true,
+                                                   "selector": ["identifier": "body"]])
+            let report = try await engine.perform(action, in: app)
+            XCTAssertEqual(report.completed, 1, report.reason ?? "")
+            let state = try await engine.state(of: app)
+            XCTAssertEqual(state.elements[0].selectionRange, NSRange(location: offset, length: 0))
+            XCTAssertTrue(engine.describe(state).contains("caret=\(offset)"))
+            XCTAssertFalse(engine.describe(state).contains("selected="))
+        }
+    }
+
+    func testSelectionMissHasBoundedPreviewAndSecureTextStaysHidden() async {
+        let ax = MockAX(), prefix = String(repeating: "好", count: 80)
+        await ax.load(prefix + "private")
+        let engine = ax.engine()
+        let steps = [ActStep(.selectText(nil, "missing"))]
+        let miss = await engine.act(steps, in: app)
+        XCTAssertEqual(miss.failedIndex, 0)
+        XCTAssertTrue(miss.reason?.contains("未找到文本") == true)
+        XCTAssertTrue(miss.reason?.contains(prefix) == true)
+        XCTAssertFalse(miss.reason?.contains("private") == true)
+        await ax.makeSecure()
+        let secure = await engine.act(steps, in: app)
+        XCTAssertEqual(secure.failedIndex, 0)
+        XCTAssertFalse(secure.reason?.contains(prefix) == true)
+        let writes = await ax.writes
+        XCTAssertEqual(writes.count, 1)
+    }
+
+    func testImplicitSelectionCheckStopsBatchAndCannotBeBypassedByExpect() async {
+        let ax = MockAX(.never)
+        await ax.load("second")
+        let report = await ax.engine().act([
+            ActStep(.selectText(nil, "second"), expect: .exists(editor), timeoutMs: 0),
+            ActStep(.pressKey("cmd+b"))
+        ], in: app)
+        XCTAssertEqual(report.failedIndex, 0)
+        XCTAssertEqual(report.reason, "选区校验失败")
+        let writes = await ax.writes
+        XCTAssertEqual(writes.count, 1)
+    }
+
+    func testTextExpectationsDefaultToFocusedAndDescriptionTruncates() async throws {
+        let ax = MockAX(), needle = String(repeating: "🌊", count: 61)
+        let engine = ax.engine()
+        await ax.load(needle + "x")
+        for (type, value) in [("selected_text_equals", needle), ("value_equals", needle + "x")] {
+            let expectation = try CUAToolSchema.expectation(["type": type, "value": value])
+            let result = await engine.act([ActStep(.selectText(nil, needle), expect: expectation, timeoutMs: 0)], in: app)
+            XCTAssertEqual(result.completed, 1)
+            let invalid = try CUAToolSchema.expectation(["type": type, "value": "unfocused"])
+            let failure = await engine.act([ActStep(.pressKey("cmd+a"), expect: invalid, timeoutMs: 0)], in: app)
+            XCTAssertEqual(failure.failedIndex, 0)
+        }
+        let state = try await engine.state(of: app)
+        XCTAssertTrue(engine.describe(state).contains("selected=\"\(needle.prefix(60))\""))
+    }
 
     private func write(timeout: Int = 500) -> ActStep {
         ActStep(.setValue(.selector(editor), sample), expect: .valueEquals(editor, sample), timeoutMs: timeout)

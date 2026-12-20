@@ -12,6 +12,7 @@ public actor LiveAXBackend: AXBackend {
         let labels: [Int: AXUIElement]
     }
     private var snapshot: Snapshot?
+    private var lastSelection: (ref: ElementRef, range: NSRange)?
     private var version = UInt64.random(in: 1 ... (1 << 52))
     private var windowID = UInt64.random(in: 1 ... (1 << 52))
     private let writer: any AXAttributeWriter
@@ -107,7 +108,8 @@ public actor LiveAXBackend: AXBackend {
     private static let fields = [
         kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXValueAttribute,
         kAXDescriptionAttribute, kAXIdentifierAttribute, kAXPositionAttribute, kAXSizeAttribute,
-        kAXEnabledAttribute, kAXFocusedAttribute, "AXHidden", kAXMinimizedAttribute, kAXURLAttribute
+        kAXEnabledAttribute, kAXFocusedAttribute, "AXHidden", kAXMinimizedAttribute, kAXURLAttribute,
+        kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute
     ]
     private static let editable: Set<String> = [
         "AXTextArea", "AXTextField", "AXSecureTextField", "AXComboBox", "AXSlider", "AXPopUpButton", "AXCheckBox",
@@ -122,6 +124,14 @@ public actor LiveAXBackend: AXBackend {
         return CGRect(origin: origin, size: size)
     }
 
+    private func selectionRange(_ value: AnyObject) -> NSRange? {
+        var range = CFRange()
+        guard CFGetTypeID(value) == AXValueGetTypeID(),
+              AXValueGetValue(value as! AXValue, .cfRange, &range),
+              range.location >= 0, range.length >= 0 else { return nil }
+        return NSRange(location: range.location, length: range.length)
+    }
+
     private func info(_ fields: [AnyObject], at index: Int, actions: [String], depth: Int = 0) -> UIElementInfo {
         let subrole = fields[1] as? String
         let secure = subrole == "AXSecureTextField" || fields[0] as? String == "AXSecureTextField"
@@ -130,7 +140,8 @@ public actor LiveAXBackend: AXBackend {
             title: fields[2] as? String, value: value.map { String($0.prefix(160)) },
             desc: fields[4] as? String, identifier: fields[5] as? String, frame: frame(fields),
             enabled: fields[8] as? Bool ?? true, focused: fields[9] as? Bool ?? false, actions: actions, depth: depth,
-            url: (fields[12] as? URL)?.absoluteString ?? fields[12] as? String)
+            url: (fields[12] as? URL)?.absoluteString ?? fields[12] as? String,
+            selectedText: fields[14] as? String, selectionRange: selectionRange(fields[13]))
     }
 
     private func actionNames(_ node: AXUIElement) throws -> [String] {
@@ -315,17 +326,25 @@ public actor LiveAXBackend: AXBackend {
                 let title = try attributes(root, [kAXTitleAttribute])[0] as? String
                 return title?.localizedCaseInsensitiveContains(part)
             case .valueEquals(let selector, let text), .selectedTextEquals(let selector, let text):
-                guard let hint else { return nil }
-                let (node, prior) = try lookup(hint, pid: pid)
-                guard !prior.isSecure else { return nil }
+                let values: [AnyObject]
+                let current: UIElementInfo
+                if selector.focused == true {
+                    guard let node = try focused(kAXFocusedUIElementAttribute, pid: pid) else { return nil }
+                    values = try attributes(node, Self.fields)
+                    current = info(values, at: -1, actions: [])
+                } else {
+                    guard let hint else { return nil }
+                    let (node, prior) = try lookup(hint, pid: pid)
+                    guard !prior.isSecure else { return nil }
+                    values = try attributes(node, Self.fields)
+                    current = try currentInfo(values, prior: prior)
+                }
                 let selected: Bool
                 if case .selectedTextEquals = e { selected = true } else { selected = false }
-                let fields = selected ? Self.fields + [kAXSelectedTextAttribute] : Self.fields
-                let values = try attributes(node, fields)
-                let current = try currentInfo(values, prior: prior)
                 guard !current.isSecure, selector.matches(current),
                       values[10] as? Bool != true else { return nil }
-                let full = values[selected ? Self.fields.count : 3]
+                let full = values[selected ? 14 : 3]
+                if selected, text.isEmpty, current.selectionRange?.length == 0 { return true }
                 guard let value = full as? String ?? (full as? NSNumber)?.stringValue else { return nil }
                 return value == text
             case .exists(let selector), .gone(let selector):
@@ -402,8 +421,23 @@ public actor LiveAXBackend: AXBackend {
         let (node, e) = try lookup(ref, pid: pid)
         guard !e.isSecure else { return false }
         let key = selected ? kAXSelectedTextAttribute : kAXValueAttribute
-        let value = try attributes(node, [key])[0]
+        let values = try attributes(node, [key, kAXRoleAttribute, kAXSubroleAttribute, kAXSelectedTextRangeAttribute])
+        guard values[1] as? String != "AXSecureTextField", values[2] as? String != "AXSecureTextField" else { return false }
+        if selected, text.isEmpty, selectionRange(values[3])?.length == 0 { return true }
+        let value = values[0]
         return (value as? String ?? (value as? NSNumber)?.stringValue) == text
+    }
+
+    public func selectionMatches(_ ref: ElementRef, pid: pid_t, text: String) async throws -> Bool {
+        touch(pid)
+        let (node, prior) = try lookup(ref, pid: pid)
+        guard !prior.isSecure, let expected = lastSelection, expected.ref == ref else { throw CUAError.stale }
+        let values = try attributes(node, [kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute,
+                                           kAXRoleAttribute, kAXSubroleAttribute])
+        guard values[2] as? String == prior.role, values[3] as? String == prior.subrole else { throw CUAError.stale }
+        guard selectionRange(values[0]) == expected.range else { return false }
+        // Some AX implementations return no value for a zero-length selection.
+        return (values[1] as? String ?? "") == text
     }
 
     // The only cross-actor use of these immutable CF handles is notification registration.
@@ -426,9 +460,9 @@ public actor LiveAXBackend: AXBackend {
         guard let snapshot, snapshot.state.pid == pid, try window(pid) == snapshot.window else {
             throw CUAError.stale
         }
-        func validated(_ ref: ElementRef) throws -> AXUIElement {
+        func validated(_ ref: ElementRef, fields: [AnyObject]? = nil) throws -> AXUIElement {
             let (node, prior) = try lookup(ref, pid: pid)
-            let now = try currentInfo(attributes(node, Self.fields), prior: prior)
+            let now = try currentInfo(fields ?? attributes(node, Self.fields), prior: prior)
             if case .setValue = action { try now.requireWritableValue() }
             guard now.enabled, now.role == prior.role, now.identifier == prior.identifier,
                   now.subrole == prior.subrole, now.url == prior.url,
@@ -448,10 +482,27 @@ public actor LiveAXBackend: AXBackend {
         case .setValue(.ref(let ref), let value):
             try check(AXUIElementSetAttributeValue(try validated(ref), kAXValueAttribute as CFString,
                                                    value as CFString), "AXSetValue")
+        case .selectText(.ref(let ref), let text, let occurrence, let before, let after):
+            let (node, prior) = try lookup(ref, pid: pid)
+            guard !prior.isSecure else { throw CUAError.failure("安全文本框禁止选取文本") }
+            let fields = try attributes(node, Self.fields)
+            _ = try validated(ref, fields: fields)
+            if prior.focused {
+                guard fields[9] as? Bool == true, try focused(kAXFocusedUIElementAttribute, pid: pid) == node
+                else { throw CUAError.stale }
+            }
+            guard let value = fields[3] as? String else { throw CUAError.failure("无法读取文本元素的 AXValue") }
+            let range = try TextSelection.range(in: value, text: text, occurrence: occurrence, before: before, after: after)
+            var cfRange = CFRange(location: range.location, length: range.length)
+            guard let selection = AXValueCreate(.cfRange, &cfRange) else { throw CUAError.failure("无法创建选区") }
+            try Task.checkCancellation()
+            try check(AXUIElementSetAttributeValue(node, kAXSelectedTextRangeAttribute as CFString, selection),
+                      "AXSelectedTextRange")
+            lastSelection = (ref, range)
         case .focus(.ref(let ref)):
             try check(AXUIElementSetAttributeValue(try validated(ref), kAXFocusedAttribute as CFString,
                                                    kCFBooleanTrue), "AXFocus")
-        case .press, .setValue, .focus: throw CUAError.failure("需要已解析的元素编号")
+        case .press, .setValue, .focus, .selectText: throw CUAError.failure("需要已解析的元素编号")
         case .typeText, .pressKey:
             if let focused = snapshot.state.elements.first(where: \.focused) {
                 let expected = try validated(snapshot.state.ref(focused.index))
