@@ -48,6 +48,16 @@ public protocol VisionSource: Sendable {
     func toGlobal(shotID: String, x: Double, y: Double) async throws -> (x: Double, y: Double)
     /// Local sentinel: yields whenever the target region changes visibly. Cancel the consuming task to stop.
     func watch(_ target: LookTarget, threshold: Double) -> AsyncStream<Void>
+    /// Capture one app's own window (works for background windows and under Stage Manager; never activates the app).
+    func lookApp(_ app: String) async throws -> LookShot
+}
+
+public struct VisionUnsupported: Error, CustomStringConvertible {
+    public var description: String { "这个截图来源不支持按应用窗口截图" }
+}
+
+public extension VisionSource {
+    func lookApp(_ app: String) async throws -> LookShot { throw VisionUnsupported() }
 }
 
 public protocol QuickActions: Sendable {

@@ -101,8 +101,8 @@ public actor InteractionController {
 
     /// Vision tools: only offered when a vision source is attached.
     public static let visionTools: [ToolSpec] = [
-        ToolSpec(name: "look_screen", description: "需要看屏幕时调用（平时你看不到屏幕）。target: pointer=鼠标附近, focus=当前焦点控件, screen=鼠标所在整块屏, all=所有屏幕拼图。尽量用最小的范围。图片会附在对话里，返回 shot_id。",
-                 parametersJSON: #"{"type":"object","properties":{"target":{"type":"string","enum":["pointer","focus","screen","all"]},"why":{"type":"string"}},"required":["target"]}"#),
+        ToolSpec(name: "look_screen", description: "需要看屏幕时调用（平时你看不到屏幕）。target: pointer=鼠标附近, focus=当前焦点控件, screen=鼠标所在整块屏, all=所有屏幕拼图。给 app（应用名或 bundle id）时只截那个应用的窗口：在后台、被遮挡或台前调度里也能截完整窗口，且不会把它调到前台。尽量用最小的范围。图片会附在对话里，返回 shot_id。",
+                 parametersJSON: #"{"type":"object","properties":{"target":{"type":"string","enum":["pointer","focus","screen","all"]},"app":{"type":"string","description":"只看这个应用的窗口（可选）"},"why":{"type":"string"}},"required":["target"]}"#),
         ToolSpec(name: "watch_screen", description: "布置一个本地哨兵：某个区域发生明显变化时通知你（不花 token）。用于“盯着进度条/等弹窗/等页面加载完”。then=look 时会自动附上变化后的画面。返回 watch_id。",
                  parametersJSON: #"{"type":"object","properties":{"target":{"type":"string","enum":["pointer","focus","screen"]},"then":{"type":"string","enum":["look","tell"]},"timeout_s":{"type":"number","description":"默认 600，最大 3600"},"note":{"type":"string","description":"触发时提醒你要做什么"}},"required":["target"]}"#),
         ToolSpec(name: "cancel_watch", description: "取消哨兵。watch_id 为 all 时全部取消。",
@@ -354,6 +354,7 @@ public actor InteractionController {
             }
             return ok(["status": "shown"])
         case "look_screen":
+            if let app = a["app"] as? String, !app.isEmpty { return ok(await lookApp(app)) }
             guard let target = LookTarget(rawValue: a["target"] as? String ?? "pointer") else { return ok(["error": "未知 target"]) }
             return ok(await look(target, reason: "model"))
         case "watch_screen":
@@ -433,6 +434,19 @@ public actor InteractionController {
             if reason == "deixis" {
                 await provider.injectNotice("（用户在指代屏幕上的东西，已附上鼠标附近的截图 shot_id=\(shot.id)：\(shot.note)）", priority: .ambient)
             }
+            return ["status": "attached", "shot_id": shot.id, "covers": shot.note,
+                    "size": "\(shot.frame.pixelWidth)x\(shot.frame.pixelHeight)"]
+        } catch {
+            return ["error": "截图失败：\(error)"]
+        }
+    }
+
+    func lookApp(_ app: String) async -> [String: Any] {
+        guard let vision else { return ["error": "没有可用的截图来源"] }
+        do {
+            let shot = try await vision.lookApp(app)
+            lastLookAt = Date()
+            provider.sendFrame(shot.frame)
             return ["status": "attached", "shot_id": shot.id, "covers": shot.note,
                     "size": "\(shot.frame.pixelWidth)x\(shot.frame.pixelHeight)"]
         } catch {

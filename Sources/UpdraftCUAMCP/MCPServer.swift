@@ -93,7 +93,11 @@ final class MCPServer: @unchecked Sendable {
             let name = params["name"] as? String ?? ""
             let args = params["arguments"] as? [String: Any] ?? [:]
             let (text, isError) = await call(name, args)
-            reply(id, result: ["content": [["type": "text", "text": text]], "isError": isError])
+            var content: [[String: Any]] = [["type": "text", "text": text]]
+            if !isError, let jpeg = await screenshotIfAsked(name, args) {
+                content.append(["type": "image", "mimeType": "image/jpeg", "data": jpeg.base64EncodedString()])
+            }
+            reply(id, result: ["content": content, "isError": isError])
         default:
             replyError(id, -32601, "method not found: \(method)")
         }
@@ -133,6 +137,19 @@ final class MCPServer: @unchecked Sendable {
         } catch {
             return ("\(error)", true)
         }
+    }
+
+    /// Per-window capture for `get_app_state(screenshot:true)`: works under Stage Manager and for background windows.
+    func screenshotIfAsked(_ name: String, _ a: [String: Any]) async -> Data? {
+        guard name == "get_app_state", (a["screenshot"] as? Bool) == true, let app = a["app"] as? String,
+              let pid = engine.listApps().first(where: { summary in
+                  switch CUAToolSchema.app(app) {
+                  case .pid(let p): summary.pid == p
+                  case .bundleID(let b): summary.bundleID == b
+                  case .name(let n): summary.name.caseInsensitiveCompare(n) == .orderedSame
+                  }
+              })?.pid else { return nil }
+        return try? await engine.windowSnapshot(pid: pid)
     }
 
     // MARK: Safety

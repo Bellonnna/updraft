@@ -299,7 +299,23 @@ final class RecorderVision: VisionSource, @unchecked Sendable {
 
     func look(_ target: LookTarget) async throws -> LookShot {
         let (req, what) = Self.request(for: target)
-        let shot = try await recorder.shot(req)
+        return try await keep(try await recorder.shot(req), what: what)
+    }
+
+    func lookApp(_ app: String) async throws -> LookShot {
+        let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
+        guard let target = apps.first(where: { $0.bundleIdentifier == app })
+            ?? apps.first(where: { $0.localizedName?.caseInsensitiveCompare(app) == .orderedSame })
+            ?? apps.first(where: { $0.localizedName?.localizedCaseInsensitiveContains(app) == true })
+        else { throw CUAError.failure("找不到正在运行的应用：\(app)") }
+        if let b = target.bundleIdentifier, SafetyGate().deniedApps.contains(b) {
+            throw CUAError.failure("\(b) 在敏感应用名单中，不截图")
+        }
+        let shot = try await recorder.shot(.window(pid: target.processIdentifier))
+        return try keep(shot, what: "\(target.localizedName ?? app) 的窗口")
+    }
+
+    private func keep(_ shot: VisionShot, what: String) throws -> LookShot {
         let frame = try shot.encodedFrame(includeH264: includeH264)
         let id = lock.withLock { () -> String in
             counter += 1

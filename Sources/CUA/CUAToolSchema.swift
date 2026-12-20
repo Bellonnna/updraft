@@ -22,6 +22,8 @@ public enum CUAToolSchema {
              "inputSchema": ["type": "object", "required": ["app"], "properties": [
                 "app": ["type": "string", "description": "bundle id（推荐）、应用名或 pid"],
                 "max_elements": ["type": "integer", "default": 300],
+                "screenshot": ["type": "boolean", "default": false,
+                               "description": "附带该应用窗口的截图（按窗口截取，台前调度/被遮挡/在后台也不会截成缩略图，不会把应用调到前台）"],
              ]]],
             ["name": "act",
              "description": """

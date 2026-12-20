@@ -22,6 +22,13 @@ final class FakeVision: VisionSource, @unchecked Sendable {
         return (x + 100, y + 200)
     }
     func watch(_ target: LookTarget, threshold: Double) -> AsyncStream<Void> { changes }
+    var appLooks: [String] = []
+    func lookApp(_ app: String) async throws -> LookShot {
+        lock.withLock { appLooks.append(app) }
+        let f = EncodedFrame(jpeg: Data([4]), capturedAt: Date(), displayID: 1, pixelWidth: 800, pixelHeight: 600,
+                             pointsPerPixel: 1)
+        return LookShot(id: "w1", frame: f, note: "\(app) 的窗口")
+    }
 }
 
 final class RecordingOverlay: OverlaySink, @unchecked Sendable {
@@ -51,6 +58,17 @@ final class VisionToolTests: XCTestCase {
         XCTAssertEqual(v.looks, [.focus])
         let tools = await ic.allTools.map(\.name)
         XCTAssertTrue(tools.contains("look_screen") && tools.contains("watch_screen"))
+        await ic.stop()
+    }
+
+    func testLookScreenWithAppCapturesThatWindow() async throws {
+        let p = FakeProvider(), v = FakeVision()
+        let ic = InteractionController(provider: p, hub: TaskHub(), vision: v)
+        try await ic.wake(.hotkey)
+        let r = await ic.handleTool(name: "look_screen", argumentsJSON: #"{"target":"focus","app":"TextEdit"}"#)
+        XCTAssertTrue(r.contains("w1") && r.contains("TextEdit 的窗口"), r)
+        XCTAssertEqual(v.appLooks, ["TextEdit"])
+        XCTAssertEqual(v.looks, [])
         await ic.stop()
     }
 
