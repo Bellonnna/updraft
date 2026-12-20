@@ -1,20 +1,19 @@
 #!/bin/zsh
 # Ask Gemini (via the local `agy` CLI, user's Gemini subscription) for ideas. Read-only: plan mode + sandbox.
 # usage: tools/gemini-ask.sh <name> <prompt-file>   → .collab/<name>.gemini.md
-# Continuity / KV cache: every call resumes the same conversation (.collab/gemini_conversation).
-# After GEMINI_CONV_MAX_HOURS (default 24) a NEW conversation is started, seeded with
-# .collab/gemini-handoff.md (short project brief) + this prompt.
+# Continuity: every call resumes the same conversation (.collab/gemini_conversation). Gemini only
+# gives ideas, so no cache management; a new conversation (seeded with .collab/gemini-handoff.md)
+# is started only when none exists or GEMINI_NEW=1.
 # Gemini is used for ideas only (it hallucinates): never let it edit the repo.
 set -u
 ROOT="${0:A:h:h}"; C="$ROOT/.collab"; mkdir -p "$C"
 NAME="$1"; PROMPT_FILE="${2:A}"
 CONV="$C/gemini_conversation"; STARTED="$C/gemini_started"
-MAX_HOURS="${GEMINI_CONV_MAX_HOURS:-24}"
 WORK="${TMPDIR:-/tmp}/updraft-gemini"; mkdir -p "$WORK"   # empty dir: it must not read or touch the repo
 now=$(date +%s)
 args=(--mode plan --sandbox --output-format json --print-timeout 600s)
 send="$PROMPT_FILE"
-if [[ -s "$CONV" && -s "$STARTED" ]] && (( now - $(cat "$STARTED") <= MAX_HOURS * 3600 )); then
+if [[ -s "$CONV" && "${GEMINI_NEW:-0}" != "1" ]]; then
   args+=(--conversation "$(cat "$CONV")")
 else
   [[ -s "$CONV" ]] && echo "$(cat "$CONV") $(cat "$STARTED" 2>/dev/null) retired=$now" >> "$C/gemini-conversations.log"

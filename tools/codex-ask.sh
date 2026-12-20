@@ -9,8 +9,9 @@
 #  - Model / effort / sandbox are pinned per thread (.collab/thread_config). Changing them
 #    mid-thread invalidates the cache, so we refuse unless CODEX_ALLOW_CONFIG_CHANGE=1.
 #  - Prompts are short deltas that point at files by path; never paste big files.
-#  - After CODEX_THREAD_MAX_HOURS (default 24) the cache has expired anyway and the history
-#    is long, so we start a NEW thread (not a rebuild) whose first message is .collab/handoff.md + the round.
+#  - If the thread has been IDLE (no message sent) for more than CODEX_THREAD_MAX_HOURS (default 24),
+#    its cache has expired and re-reading the long history is expensive, so we start a NEW thread
+#    whose first message is .collab/handoff.md + the round. An active thread is kept however old it is.
 set -u
 ROOT="${0:A:h:h}"
 CODEX="/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
@@ -23,6 +24,7 @@ ROUND="$1"; PROMPT_FILE="$2"
 C="$ROOT/.collab"; mkdir -p "$C"
 OUT="$C/$ROUND.out.md"; EV="$C/$ROUND.jsonl"; ERR="$C/$ROUND.err"
 THREAD_FILE="$C/thread_id"; STARTED_FILE="$C/thread_started"; CONFIG_FILE="$C/thread_config"
+LAST_FILE="$C/thread_last_sent"
 cd "$ROOT"
 
 rollouts() { ls -t "$HOME"/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -5 }
@@ -55,12 +57,17 @@ if [[ -s "$THREAD_FILE" && ! -s "$STARTED_FILE" ]]; then
   [[ -n "$ts" ]] && date -j -u -f "%Y-%m-%dT%H:%M:%S" "${ts%%.*}" +%s > "$STARTED_FILE" 2>/dev/null
 fi
 [[ -s "$THREAD_FILE" && ! -s "$CONFIG_FILE" ]] && echo "$fingerprint" > "$CONFIG_FILE"
+if [[ -s "$THREAD_FILE" && ! -s "$LAST_FILE" ]]; then
+  # Backfill "last sent" from the newest round we sent on this thread.
+  last=$(ls -t "$C"/*.jsonl 2>/dev/null | head -1)
+  [[ -n "$last" ]] && stat -f %m "$last" > "$LAST_FILE"
+fi
 
 new_thread=0
 if [[ ! -s "$THREAD_FILE" ]]; then
   new_thread=1
-elif [[ -s "$STARTED_FILE" ]] && (( now - $(cat "$STARTED_FILE") > MAX_HOURS * 3600 )); then
-  echo "THREAD_EXPIRED: thread $(cat "$THREAD_FILE") is older than ${MAX_HOURS}h; starting a NEW thread seeded with .collab/handoff.md."
+elif [[ -s "$LAST_FILE" ]] && (( now - $(cat "$LAST_FILE") > MAX_HOURS * 3600 )); then
+  echo "THREAD_IDLE: no message to thread $(cat "$THREAD_FILE") for over ${MAX_HOURS}h; starting a NEW thread seeded with .collab/handoff.md."
   new_thread=1
 elif [[ "$(cat "$CONFIG_FILE")" != "$fingerprint" && "${CODEX_ALLOW_CONFIG_CHANGE:-0}" != "1" ]]; then
   echo "CONFIG_CHANGED: thread was $(cat "$CONFIG_FILE"), now $fingerprint. This breaks the KV cache;"
@@ -80,6 +87,7 @@ common=(-m "$MODEL" -c "model_reasoning_effort=\"$EFFORT\"" --json -o "$OUT" --s
         -c sandbox_mode="workspace-write" -c approval_policy="never")
 
 run_once() {
+  date +%s > "$LAST_FILE"
   if [[ -s "$THREAD_FILE" ]]; then
     "$CODEX" exec resume "$(cat "$THREAD_FILE")" "${common[@]}" - < "$SEND_FILE" > "$EV" 2>"$ERR"
     rc=$?
