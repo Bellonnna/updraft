@@ -24,6 +24,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotkey: HotKey?
     private var toggleItem: NSMenuItem!
     private var wakeListener: Task<Void, Never>?
+    private var voiceListener: Task<Void, Never>?
+    /// Local context ledger; long-term notes persist next to waiting tasks (0600).
+    private let ledger = ContextLedger(notesURL:
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Updraft/notes.json"))
     private var warnedWakeWords = false
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -73,7 +78,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        quick: CUAQuickActions(leases: leases),
                                        context: RecorderContext(recorder: recorder),
                                        audio: SpeakerAndMic(recorder: recorder),
-                                       confirmUI: AlertConfirmationUI())
+                                       confirmUI: AlertConfirmationUI(),
+                                       ledger: ledger)
         await ic.start()
         controller = ic
     }
@@ -100,6 +106,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             warnedWakeWords = true
             overlay.toast("语音唤醒未开启：\(err.localizedDescription)  仍可用 ⌃⌥Space")
         }
+        // Speech heard in standby: connect speculatively (sends nothing) so a wake right after is instant.
+        voiceListener?.cancel()
+        let voice = recorder.voiceEvents()
+        voiceListener = Task { [weak self] in
+            for await e in voice where e == .speechStart {
+                guard let c = self?.controller else { continue }
+                await c.prewarm()
+            }
+        }
         wakeListener?.cancel()
         let hits = recorder.wakeHits()
         wakeListener = Task { [weak self] in
@@ -115,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func wake(_ source: WakeSource) async {
         guard let c = controller else { overlay.toast("还没有可用的实时模型"); return }
         wakeListener?.cancel()
+        voiceListener?.cancel()
         try? await recorder.start(mode: .active)
         do { try await c.wake(source) }
         catch { overlay.toast("连接实时模型失败：\(error)") }

@@ -6,6 +6,8 @@ import UpdraftCore
 public actor InteractionController {
     public struct Settings: Sendable {
         public var idleToStandby: TimeInterval = 20
+        /// A speculative (prewarmed) connection is closed if no wake follows within this time.
+        public var prewarmTTL: TimeInterval = 30
         public var allowTaskWake = true
         public var instructions = InteractionController.defaultInstructions
         public init() {}
@@ -21,6 +23,7 @@ public actor InteractionController {
     - 后台任务的进展会以系统消息出现，用一两句话转述就行，不要念细节。
     - 后台任务需要确认时，屏幕上会弹出本地确认框，只有用户亲手点"允许"才会执行。你只需提醒用户去点；用户明确说不要时可以调用 confirm_task(approved: false) 拒绝。
     - 用户说"先这样""没事了""你休息吧"时调用 go_standby。
+    - 用户提到以前说过的事而你不记得时，用 recall_history 翻记录；用户的偏好、约定等值得长期记住的，用 remember 记下来。
     说话要短，像一个坐在旁边的同事。
     """
 
@@ -32,6 +35,7 @@ public actor InteractionController {
     private let context: (any ContextSource)?
     private let audio: (any AudioIO)?
     private let confirmUI: (any ConfirmationUI)?
+    private let ledger: ContextLedger?
     private var settings: Settings
 
     public private(set) var mode: InteractionMode = .standby
@@ -41,12 +45,18 @@ public actor InteractionController {
     private var pendingNotices: [(String, NoticePriority)] = []
     private var loops: [Task<Void, Never>] = []
     private var connected = false
+    /// Sessions started so far; from the second one on we inject a recap (provider lost its memory).
+    private var sessionCount = 0
+    /// Set when a connection was opened speculatively (speech heard in standby) and not yet used.
+    private var prewarmedAt: Date?
 
     public init(provider: any RealtimeProvider, hub: TaskHub, overlay: (any OverlaySink)? = nil,
                 hud: (any HUDSink)? = nil, quick: (any QuickActions)? = nil, context: (any ContextSource)? = nil,
-                audio: (any AudioIO)? = nil, confirmUI: (any ConfirmationUI)? = nil, settings: Settings = Settings()) {
+                audio: (any AudioIO)? = nil, confirmUI: (any ConfirmationUI)? = nil,
+                ledger: ContextLedger? = nil, settings: Settings = Settings()) {
         self.provider = provider; self.hub = hub; self.overlay = overlay; self.hud = hud
-        self.quick = quick; self.context = context; self.audio = audio; self.confirmUI = confirmUI; self.settings = settings
+        self.quick = quick; self.context = context; self.audio = audio; self.confirmUI = confirmUI
+        self.ledger = ledger; self.settings = settings
     }
 
     // MARK: Tools exposed to the realtime model
@@ -72,7 +82,15 @@ public actor InteractionController {
         ToolSpec(name: "go_standby", description: "用户不再需要你时进入待机。", parametersJSON: #"{"type":"object","properties":{}}"#),
     ]
 
-    public var allTools: [ToolSpec] { Self.coreTools + (quick?.tools ?? []) }
+    /// Memory tools: only offered when a ledger is attached.
+    public static let memoryTools: [ToolSpec] = [
+        ToolSpec(name: "recall_history", description: "翻看更早的对话记录（本地保存，新的在前）。用户提到之前说过的事、而你不记得时用。",
+                 parametersJSON: #"{"type":"object","properties":{"query":{"type":"string","description":"可选关键词"},"page":{"type":"integer","description":"从 0 开始"}}}"#),
+        ToolSpec(name: "remember", description: "把值得长期记住的事（用户偏好、约定、项目信息）写进本地笔记，下次会话自动带上。text 为空表示删除。",
+                 parametersJSON: #"{"type":"object","properties":{"key":{"type":"string","description":"简短主题，如 偏好/称呼/项目"},"text":{"type":"string"},"append":{"type":"boolean"}},"required":["key","text"]}"#),
+    ]
+
+    public var allTools: [ToolSpec] { Self.coreTools + (ledger == nil ? [] : Self.memoryTools) + (quick?.tools ?? []) }
 
     // MARK: Lifecycle
 
@@ -103,14 +121,8 @@ public actor InteractionController {
         lastActivity = Date()
         if mode == .active { return }
         let pack = await context?.snapshot(for: source)
-        if !connected {
-            try await provider.connect(RealtimeSessionConfig(instructions: settings.instructions, tools: allTools))
-            connected = true
-            loops.append(Task { [weak self] in
-                guard let self else { return }
-                for await e in self.provider.events { await self.onProvider(e) }
-            })
-        }
+        try await ensureConnected()
+        prewarmedAt = nil
         mode = .active
         await hud?.setState(.listening)
         if let pack {
@@ -119,6 +131,38 @@ public actor InteractionController {
         }
         startStreaming()
         await flushNotices()
+    }
+
+    /// Connect if needed. Every new session gets the notes; a session after the first also gets a recap,
+    /// because the provider's own conversation memory died with the old connection.
+    private func ensureConnected() async throws {
+        guard !connected else { return }
+        try await provider.connect(RealtimeSessionConfig(instructions: settings.instructions, tools: allTools))
+        connected = true
+        sessionCount += 1
+        loops.append(Task { [weak self] in
+            guard let self else { return }
+            for await e in self.provider.events { await self.onProvider(e) }
+        })
+        if let ledger {
+            let recap = await ledger.summary(maxChars: 1500, includeTurns: sessionCount > 1)
+            if !recap.isEmpty {
+                let head = sessionCount > 1 ? "（实时连接已重建，以下是之前的上下文摘要，仅供参考，不要复述）" : "（本地记住的信息，仅供参考，不要复述）"
+                await provider.injectNotice(head + "\n" + recap, priority: .ambient)
+            }
+        }
+    }
+
+    /// Speculative connect while still in standby (e.g. local VAD heard speech), to hide connection latency
+    /// if a wake follows. Sends nothing; dropped after `prewarmTTL` if no wake comes.
+    public func prewarm() async {
+        guard mode == .standby, !connected else { return }
+        do {
+            try await ensureConnected()
+            prewarmedAt = Date()
+        } catch {
+            prewarmedAt = nil
+        }
     }
 
     public func goStandby() async {
@@ -145,6 +189,12 @@ public actor InteractionController {
     }
 
     private func tickIdle() async {
+        if mode == .standby, connected, let t = prewarmedAt, Date().timeIntervalSince(t) > settings.prewarmTTL {
+            prewarmedAt = nil
+            await provider.close()
+            connected = false
+            return
+        }
         guard mode == .active, !userSpeaking, !assistantSpeaking else { return }
         if Date().timeIntervalSince(lastActivity) > settings.idleToStandby {
             let waiting = await hub.list().contains { if case .waitingConfirmation = $0.state { true } else { false } }
@@ -182,8 +232,13 @@ public actor InteractionController {
             lastActivity = Date()
             let out = await handleTool(name: name, argumentsJSON: args)
             await provider.sendToolResult(callID: callID, outputJSON: out)
+        case .userTranscript(let text, true):
+            await ledger?.record(role: "user", text: text)
+        case .assistantTranscript(let text, true):
+            await ledger?.record(role: "assistant", text: text)
         case .disconnected:
             connected = false
+            prewarmedAt = nil
             if mode == .active { mode = .standby; await hud?.setState(.standby) }
         case .error(let m):
             await hud?.toast("实时连接出错：\(m)")
@@ -221,6 +276,20 @@ public actor InteractionController {
                                         when: condition, expiresAt: Date().addingTimeInterval(hours * 3600))
             let state = await hub.snapshot(id).map { Self.describe($0.state) } ?? "?"
             return ok(["task_id": id.raw, "status": state])
+        case "recall_history":
+            guard let ledger else { return ok(["error": "未启用本地记忆"]) }
+            let page = (a["page"] as? NSNumber)?.intValue ?? 0
+            let (items, more) = await ledger.history(query: a["query"] as? String, page: page)
+            let fmt = ISO8601DateFormatter()
+            return ok(["items": items.map { ["role": $0.role, "text": $0.text, "at": fmt.string(from: $0.at)] },
+                       "has_more": more])
+        case "remember":
+            guard let ledger else { return ok(["error": "未启用本地记忆"]) }
+            guard let key = a["key"] as? String, let text = a["text"] as? String else { return ok(["error": "缺少 key / text"]) }
+            do {
+                let n = try await ledger.writeNote(key: key, text: text, append: a["append"] as? Bool ?? false)
+                return ok(["status": n.text.isEmpty ? "deleted" : "saved", "key": n.key])
+            } catch { return ok(["error": "\(error)"]) }
         case "steer_task":
             guard let id = a["task_id"] as? String, let msg = a["message"] as? String else { return ok(["error": "参数缺失"]) }
             do { try await hub.steer(TaskID(id), msg); return ok(["status": "sent"]) }
@@ -304,6 +373,7 @@ public actor InteractionController {
     // MARK: Hub events → user
 
     func onHub(_ e: HubEvent) async {
+        if case .taskChanged(let snap) = e { await ledger?.recordTask(snap) }
         if case .taskChanged = e { await hud?.showTasks(await hub.list(includeFinished: false)) }
         if case .needsConfirmation(let id, let prompt) = e, let confirmUI {
             let hub = self.hub
