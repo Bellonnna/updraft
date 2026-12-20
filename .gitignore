@@ -5,3 +5,4 @@ DerivedData/
 .DS_Store
 .collab/*.jsonl
 .collab/*.err
+build/

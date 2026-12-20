@@ -32,6 +32,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var warnedWakeWords = false
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        // Permission-only mode: request every TCC prompt, show status, then exit. Use via tools/make-app.sh --permissions.
+        if CommandLine.arguments.contains("--permissions") {
+            Task { @MainActor in
+                await Permissions.requestAll()
+                Permissions.showStatus()
+                NSApp.terminate(nil)
+            }
+            return
+        }
         overlay = OverlayController()
         adapter = OverlayAdapter(controller: overlay)
         recorder = PreRollRecorder(wakeWords: .init())
@@ -199,6 +208,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc func showPermissions() {
+        Task { @MainActor in
+            await Permissions.requestAll()
+            Permissions.showStatus()
+        }
+    }
+
     private func buildMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "🪂"
@@ -222,6 +238,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(pickItem)
         menu.addItem(NSMenuItem(title: "设置 MOSS-Live Key…", action: #selector(setMossKey), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "设置 OpenAI Key…", action: #selector(setOpenAIKey), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "权限…", action: #selector(showPermissions), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "退出 Updraft", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         for item in menu.items where item.action != nil && item.action != #selector(NSApplication.terminate(_:)) { item.target = self }
         statusItem.menu = menu
