@@ -185,6 +185,7 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
             String(decoding: (try? JSONSerialization.data(withJSONObject: [error ? "error" : "result": text])) ?? Data(), as: UTF8.self)
         }
         guard AXIsProcessTrusted() else { return out("没有辅助功能权限，无法操作界面", true) }
+        if SessionState.screenLocked { return out(SessionState.lockedMessage, true) }
         guard let app = a["app"] as? String else { return out("缺少 app", true) }
         let target = CUAToolSchema.app(app)
         if let why = deniedReason(target) { return out(why, true) }

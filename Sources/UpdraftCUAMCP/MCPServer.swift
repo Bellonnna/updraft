@@ -103,6 +103,7 @@ final class MCPServer: @unchecked Sendable {
         guard AXIsProcessTrusted() else {
             return ("updraft-cua-mcp 没有辅助功能权限：请在 系统设置 → 隐私与安全性 → 辅助功能 中允许启动它的程序。", true)
         }
+        if name != "list_apps", SessionState.screenLocked { return (SessionState.lockedMessage, true) }
         do {
             switch name {
             case "list_apps":
