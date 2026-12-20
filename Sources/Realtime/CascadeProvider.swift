@@ -224,10 +224,6 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
 
     private func runTurn(text: String, image: Data?, generation: Int) async {
         defer { lock.withLock { if turnGeneration == generation { turnActive = false } } }
-        let stream: AsyncStream<BrainEvent>
-        do { stream = try await brain.send(text: text, imageJPEG: image) } catch {
-            emit(.error("模型请求失败：\(error)")); emit(.assistantTurnDone); return
-        }
         let (sentences, sentenceSink) = AsyncStream<String>.makeStream()
         let speaker = Task { [weak self] in
             for await s in sentences {
@@ -240,8 +236,20 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
                 }
             }
         }
+        // A failed model call is said out loud: otherwise the user just hears nothing.
+        let sorry = "抱歉，模型那边暂时没有响应，请稍后再试。"
+        let stream: AsyncStream<BrainEvent>
+        do { stream = try await brain.send(text: text, imageJPEG: image) } catch {
+            emit(.error("模型请求失败：\(error)"))
+            if !Task.isCancelled { sentenceSink.yield(sorry) }
+            sentenceSink.finish()
+            await withTaskCancellationHandler { await speaker.value } onCancel: { speaker.cancel() }
+            if !Task.isCancelled { emit(.assistantTranscript(text: sorry, final: true)) }
+            emit(.assistantTurnDone); return
+        }
         var full = "", pending = ""
         var spokeFirst = false
+        var failed = false
         // Held until we know whether the reply is the silence token (speech not addressed to the assistant).
         var silent: Bool? = nil
         for await event in stream {
@@ -261,7 +269,7 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
             case .toolCall(let id, let name, let args):
                 emit(.toolCall(callID: id, name: name, argumentsJSON: args))
             case .error(let e):
-                emit(.error(e))
+                emit(.error(e)); failed = true
             case .turnDone:
                 break
             }
@@ -271,6 +279,7 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
             if silent == false { pending = full; emit(.assistantTranscript(text: full, final: false)) }
         }
         if silent != false { full = "" }   // silent or empty: nothing to speak or show
+        if failed, full.isEmpty, !Task.isCancelled { silent = false; pending = sorry; full = sorry }
         if silent == false, !Task.isCancelled {
             let rest = pending.trimmingCharacters(in: .whitespacesAndNewlines)
             if !rest.isEmpty { sentenceSink.yield(rest) }

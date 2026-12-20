@@ -123,6 +123,21 @@ final class CascadeProviderTests: XCTestCase {
         t.cancel()
     }
 
+    func testModelErrorIsSpokenNotSilent() async throws {
+        let brain = FakeBrain(), stt = FakeSTT(), tts = FakeTTS()
+        brain.script = [.error("usage limit reached"), .turnDone]
+        let p = CascadeProvider(brain: brain, stt: stt, tts: tts)
+        try await p.connect(RealtimeSessionConfig(instructions: "x", tools: []))
+        let log = EventLog(); let t = run(p, log)
+        p.sendAudio(tone(ms: 100, amplitude: 50))
+        p.sendAudio(tone(ms: 300, amplitude: 3000))
+        p.sendAudio(tone(ms: 800, amplitude: 50))
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(tts.spoken.count, 1)
+        XCTAssertTrue(tts.spoken.first?.contains("抱歉") == true)
+        t.cancel()
+    }
+
     func testWantsLiveVideoDispatchesThroughExistential() {
         let p: any RealtimeProvider = CascadeProvider(brain: FakeBrain(), stt: FakeSTT(), tts: FakeTTS())
         XCTAssertFalse(p.wantsLiveVideo)
