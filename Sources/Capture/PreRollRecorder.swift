@@ -83,16 +83,24 @@ public final class PreRollRecorder {
     private var id: UUID?
     private var changing = false
     private var shutdown: Task<Void, Never>?
+    private let detector: WakeWordDetector?
+    private let hits = MediaStream<WakeHit>(capacity: 1)
+    private var detection: Task<Void, Never>?
+    private var pendingTranscript: String?
+    /// Why local wake words are off (permission, locale), if they were requested.
+    public private(set) var wakeWordError: Error?
 
     public init(excluding: Set<String> = SafetyGate().deniedApps,
                 seconds: Double = 10, changeThreshold: Double = 0.06,
                 audio: (any AudioCapturing)? = nil, screen: any ScreenCapturing = ScreenCapture(),
-                monitor: any TimelineMonitoring = TimelineMonitor()) {
+                monitor: any TimelineMonitoring = TimelineMonitor(),
+                wakeWords: WakeWordDetector.Config? = nil) {
         self.audio = audio ?? AudioCapture(seconds: seconds)
         self.screen = screen
         self.monitor = monitor
         self.excluding = excluding
         self.seconds = seconds
+        detector = wakeWords.map { WakeWordDetector(config: $0) }
         buffers = RecordingBuffers(seconds: seconds, threshold: changeThreshold)
     }
 
@@ -107,6 +115,18 @@ public final class PreRollRecorder {
         let session = id ?? UUID()
         id = session
         do {
+            var wakeReady = false
+            if active {
+                stopDetection()
+            } else if let detector {
+                // Wake words are optional: a missing permission or locale disables them, not capture.
+                do {
+                    guard audio is any WakeSegmentSource else { throw WakeWordError.unsupportedInput }
+                    try detector.validate()
+                    wakeReady = true
+                    wakeWordError = nil
+                } catch { wakeWordError = error }
+            }
             if isNew {
                 await shutdown?.value
                 guard id == session else { throw CancellationError() }
@@ -141,6 +161,9 @@ public final class PreRollRecorder {
             try Task.checkCancellation()
             guard id == session else { throw CancellationError() }
             mode = requested
+            if !active, wakeReady, detection == nil, let detector, let source = audio as? any WakeSegmentSource {
+                startDetection(detector, source: source)
+            }
         } catch {
             let interrupted = id != session
             if !interrupted { pause() }
@@ -156,7 +179,10 @@ public final class PreRollRecorder {
         let now = Date()
         guard mode != .off else { return ContextPack(wakeSource: wakeSource, wokeAt: now) }
         let pcm = audio.snapshot(lastSeconds: seconds)
+        let transcript = wakeSource == .wakeWord ? pendingTranscript : nil
+        pendingTranscript = nil
         return ContextPack(wakeSource: wakeSource, wokeAt: now, preRollAudio: pcm.isEmpty ? nil : pcm,
+                           preRollTranscript: transcript,
                            frames: buffers.frames.context(at: now).map(\.frame),
                            timeline: buffers.timeline.snapshot(at: now))
     }
@@ -166,12 +192,40 @@ public final class PreRollRecorder {
     public func liveFrames() -> AsyncStream<CapturedFrame> { buffers.video.stream() }
     public func micStream() -> AsyncStream<Data> { buffers.audio.stream() }
     public func voiceEvents() -> AsyncStream<VoiceEvent> { buffers.voice.stream() }
+    public func wakeHits() -> AsyncStream<WakeHit> { hits.stream() }
+
+    private func startDetection(_ detector: WakeWordDetector, source: any WakeSegmentSource) {
+        pendingTranscript = nil
+        let (segments, sink) = AsyncStream<Data>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        source.setWakeHandler { sink.yield($0) }
+        detection = Task { [weak self] in
+            for await segment in segments {
+                if Task.isCancelled { return }
+                // A failed local transcription is a miss. Never retry against a remote service.
+                guard let hit = try? await detector.detect(segment), !Task.isCancelled,
+                      let self, mode == .standby else { continue }
+                pendingTranscript = hit.transcript
+                hits.yield(hit)
+            }
+        }
+    }
+
+    private func stopDetection() {
+        guard let detection else { return }
+        detection.cancel()
+        self.detection = nil
+        (audio as? any WakeSegmentSource)?.setWakeHandler(nil)
+        hits.clear()
+    }
 
     /// Invalidate synchronously, then let ScreenCaptureKit finish stopping asynchronously.
     public func pause() {
         guard id != nil else { return }
         id = nil
         mode = .off
+        stopDetection()
+        pendingTranscript = nil
+        hits.finish()
         buffers.wipe()
         screen.wipe()
         monitor.stop()
@@ -190,6 +244,8 @@ public final class PreRollRecorder {
 
     deinit {
         guard id != nil else { return }
+        detection?.cancel()
+        hits.finish()
         buffers.wipe()
         screen.wipe()
         audio.stop()

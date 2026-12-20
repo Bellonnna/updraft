@@ -24,7 +24,11 @@ let package = Package(
         .target(name: "Interaction", dependencies: ["UpdraftCore"]),
         // Executables
         .executableTarget(name: "UpdraftApp",
-                          dependencies: ["UpdraftCore", "Capture", "CUA", "Overlay", "Realtime", "Executors", "Interaction"]),
+                          dependencies: ["UpdraftCore", "Capture", "CUA", "Overlay", "Realtime", "Executors", "Interaction"],
+                          exclude: ["Info.plist"],
+                          // Embed usage descriptions so TCC (mic, speech) works for a bare SwiftPM binary.
+                          linkerSettings: [.unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
+                                                         "-Xlinker", "__info_plist", "-Xlinker", "Sources/UpdraftApp/Info.plist"])]),
         .executableTarget(name: "UpdraftCUAMCP", dependencies: ["CUA", "UpdraftCore"]),
         .executableTarget(name: "UpdraftDemo",
                           dependencies: ["UpdraftCore", "RingBuffer", "Capture", "CUA", "Overlay", "Executors"]),

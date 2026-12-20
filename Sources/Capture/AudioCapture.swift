@@ -176,7 +176,7 @@ private struct EnergyVAD {
 }
 
 /// The worker owns all mutable state except for the SPSC input and PCMRing snapshot.
-public final class AudioCapture: AudioCapturing, @unchecked Sendable {
+public final class AudioCapture: AudioCapturing, WakeSegmentSource, @unchecked Sendable {
     private let input: any MicrophoneInput
     private let ring: PCMRing
     private let worker = DispatchQueue(label: "updraft.microphone", qos: .userInitiated)
@@ -189,6 +189,8 @@ public final class AudioCapture: AudioCapturing, @unchecked Sendable {
     private var block = [Int16](repeating: 0, count: 320)
     private var index = 0
     private var vad = EnergyVAD()
+    private var segmenter = WakeWordDetector.Segmenter()
+    private var wakeHandler: (@Sendable (Data) -> Void)?
     private var audio: (@Sendable (Data) -> Void)?
     private var voice: (@Sendable (VoiceEvent) -> Void)?
     private let audioStream = MediaStream<Data>(capacity: 10)
@@ -246,7 +248,12 @@ public final class AudioCapture: AudioCapturing, @unchecked Sendable {
                 index += 1
                 guard index == block.count else { continue }
                 index = 0
-                if let event = vad.detect(block) {
+                let event = vad.detect(block)
+                if !startedActive, !active, let wakeHandler {
+                    let pcm = block.withUnsafeBytes { Data($0) }
+                    if let segment = segmenter.consume(pcm, event: event) { wakeHandler(segment) }
+                }
+                if let event {
                     voiceStream.yield(event)
                     voice?(event)
                     guard self.fifo === fifo else { return }
@@ -261,12 +268,20 @@ public final class AudioCapture: AudioCapturing, @unchecked Sendable {
         }
     }
 
+    func setWakeHandler(_ handler: (@Sendable (Data) -> Void)?) {
+        serialized {
+            wakeHandler = handler
+            segmenter = .init()
+        }
+    }
+
     public func setActive(_ active: Bool) {
         serialized {
             guard self.active != active else { return }
             if active { drain() }
             else { audioStream.clear() }
             index = 0
+            segmenter = .init()
             self.active = active
         }
     }
@@ -288,6 +303,8 @@ public final class AudioCapture: AudioCapturing, @unchecked Sendable {
             block.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
             index = 0
             vad = EnergyVAD()
+            segmenter = .init()
+            wakeHandler = nil
             audio = nil
             voice = nil
             audioStream.finish()

@@ -6,6 +6,7 @@ import Overlay
 import Capture
 import Executors
 import Realtime
+import Speech
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -18,11 +19,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controller: InteractionController?
     private var hotkey: HotKey?
     private var toggleItem: NSMenuItem!
+    private var wakeListener: Task<Void, Never>?
+    private var warnedWakeWords = false
 
     func applicationDidFinishLaunching(_ note: Notification) {
         overlay = OverlayController()
         adapter = OverlayAdapter(controller: overlay)
-        recorder = PreRollRecorder()
+        recorder = PreRollRecorder(wakeWords: .init())
+        adapter.onStandby = { [weak self] in
+            guard let self, ProcessInfo.processInfo.environment["UPDRAFT_NO_CAPTURE"] != "1" else { return }
+            Task { try? await self.startStandby(); self.toggleItem.title = "唤醒  ⌃⌥Space" }
+        }
         buildMenu()
 
         overlay.onStop = { [weak self] in self?.emergencyStop() }
@@ -44,7 +51,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if ProcessInfo.processInfo.environment["UPDRAFT_NO_CAPTURE"] == "1" {
             overlay.toast("开发模式：未启动本地采集")
         } else {
-            do { try await recorder.start(mode: .standby) }
+            if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+                _ = await withCheckedContinuation { c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }
+            }
+            do { try await startStandby() }
             catch { overlay.toast("本地缓冲未启动：\(error.localizedDescription)（检查录屏/麦克风权限）") }
         }
 
@@ -76,18 +86,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }
 
+    /// Standby keeps the local pre-roll buffer and (if allowed) on-device wake words.
+    /// Wake-hit streams end on pause/transition, so re-subscribe on every standby entry.
+    private func startStandby() async throws {
+        try await recorder.start(mode: .standby)
+        if let err = recorder.wakeWordError, !warnedWakeWords {
+            warnedWakeWords = true
+            overlay.toast("语音唤醒未开启：\(err.localizedDescription)  仍可用 ⌃⌥Space")
+        }
+        wakeListener?.cancel()
+        let hits = recorder.wakeHits()
+        wakeListener = Task { [weak self] in
+            for await _ in hits {
+                guard let self, let c = self.controller, await c.mode != .active else { continue }
+                // Separate task: wake() cancels this listener, which must not cancel the wake itself.
+                Task { await self.wake(.wakeWord) }
+                return
+            }
+        }
+    }
+
+    private func wake(_ source: WakeSource) async {
+        guard let c = controller else { overlay.toast("还没有可用的实时模型"); return }
+        wakeListener?.cancel()
+        try? await recorder.start(mode: .active)
+        do { try await c.wake(source) }
+        catch { overlay.toast("连接实时模型失败：\(error)") }
+        toggleItem.title = (await c.mode == .active) ? "进入待机  ⌃⌥Space" : "唤醒  ⌃⌥Space"
+    }
+
     // MARK: Actions
 
     @objc func toggle() {
         Task {
             guard let c = controller else { overlay.toast("还没有可用的实时模型"); return }
             if await c.mode == .active {
-                await c.goStandby()
-                try? await recorder.start(mode: .standby)
+                await c.goStandby()   // adapter.onStandby re-arms the local buffer + wake words
             } else {
-                try? await recorder.start(mode: .active)
-                do { try await c.wake(.hotkey) }
-                catch { overlay.toast("连接实时模型失败：\(error)") }
+                await wake(.hotkey)
+                return
             }
             toggleItem.title = (await c.mode == .active) ? "进入待机  ⌃⌥Space" : "唤醒  ⌃⌥Space"
         }
@@ -98,7 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await leases.emergencyStop()
             await hub.cancelAll()
             await controller?.goStandby()
-            try? await recorder.start(mode: .standby)
+            try? await startStandby()
             overlay.clear()
             overlay.toast("已全部停止")
         }

@@ -36,7 +36,7 @@ private final class RecorderAudio: AudioCapturing {
     func snapshot(lastSeconds: Double) -> Data { state.withLock { $0.bytes } }
 }
 
-private final class RecorderScreen: ScreenCapturing {
+final class RecorderScreen: ScreenCapturing {
     struct State {
         var callback: (@Sendable (CapturedFrame) -> Void)?
         var denied = Set<String>()
@@ -63,7 +63,7 @@ private final class RecorderScreen: ScreenCapturing {
 }
 
 @MainActor
-private final class RecorderTimeline: TimelineMonitoring {
+final class RecorderTimeline: TimelineMonitoring {
     var pause: (@MainActor () -> Void)?
     var event: (@MainActor (TimelineEvent) -> Void)?
     var denied = Set<String>()

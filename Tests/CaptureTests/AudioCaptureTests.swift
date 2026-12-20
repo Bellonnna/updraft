@@ -4,7 +4,7 @@ import Foundation
 import Synchronization
 import XCTest
 
-private final class TestMicrophone: MicrophoneInput {
+final class TestMicrophone: MicrophoneInput {
     private let rate: Double
     private let handler = Mutex<(@Sendable (AVAudioPCMBuffer) -> Void)?>(nil)
     init(rate: Double = 16_000) { self.rate = rate }

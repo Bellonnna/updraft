@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key><string>dev.updraft.app</string>
+	<key>CFBundleName</key><string>Updraft</string>
+	<key>NSMicrophoneUsageDescription</key><string>Updraft 在内存中缓冲最近几秒的声音，用于唤醒和对话；除非你开始录制，否则不会写入磁盘。</string>
+	<key>NSSpeechRecognitionUsageDescription</key><string>Updraft 只在本机识别唤醒词（不上传云端）。</string>
+	<key>NSScreenCaptureUsageDescription</key><string>Updraft 需要看到屏幕来理解你在做什么。</string>
+</dict>
+</plist>

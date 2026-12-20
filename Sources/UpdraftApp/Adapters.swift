@@ -14,6 +14,8 @@ final class OverlayAdapter: OverlaySink, HUDSink {
     let controller: OverlayController
     private var taskCount = 0
     private var status: HUDStatus = .standby
+    /// Fired whenever the controller enters standby (manual, idle timeout or the model's go_standby).
+    var onStandby: (@MainActor () -> Void)?
 
     init(controller: OverlayController) { self.controller = controller }
 
@@ -39,6 +41,7 @@ final class OverlayAdapter: OverlaySink, HUDSink {
         }
         controller.setActiveGlow(s != .off && s != .standby)
         controller.setHUD(status, taskCount: taskCount)
+        if s == .standby { onStandby?() }
     }
 
     func toast(_ text: String) async { controller.toast(String(text.prefix(120))) }
