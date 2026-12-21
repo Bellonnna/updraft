@@ -114,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.onEmergencyStop = { [weak self] in self?.emergencyStop() }
 
         hotkey = HotKey(keyCode: kVK_Space, modifiers: controlKey | optionKey, id: 1) { [weak self] in self?.toggle() }
-        if hotkey == nil { overlay.toast("⌃⌥空格 热键注册失败，请用菜单栏唤醒") }
+        if hotkey == nil { overlay.toast("⌃⌥Space 被其他应用占用了。可以从菜单栏唤醒") }
 
         if OnboardingWindowController.needed && !selftest {
             onboarding = OnboardingWindowController(settings: SettingsWindowController.shared.model)
@@ -130,16 +130,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         await hub.register(CodexAppServerExecutor(config: .init(cwd: workspace)))
         await hub.register(ClaudeCodeExecutor(config: .init(cwd: workspace)))
         do { try await hub.restoreWaiting() }
-        catch { appLog.write("恢复等待任务失败：\(error)"); overlay.toast("等待中的任务恢复失败：\(error.localizedDescription)") }
+        catch { appLog.write("恢复等待任务失败：\(error)"); overlay.toast("上次等待中的任务没能恢复：\(error.localizedDescription)") }
 
         if ProcessInfo.processInfo.environment["UPDRAFT_NO_CAPTURE"] == "1" {
-            overlay.toast("开发模式：未启动本地采集")
+            overlay.toast("开发模式：没有启动聆听和预录")
         } else {
             if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
                 _ = await withCheckedContinuation { c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }
             }
             do { try await startStandby(); reportAudio(); appLog.write("待机缓冲已启动，mode=\(recorder.mode) 屏幕=\(recorder.screenError.map { "不可用(\($0))" } ?? "正常") 唤醒词错误=\(String(describing: recorder.wakeWordError)) 麦克风=\(recorder.audioError.map { "不可用(\($0))" } ?? "正常") 回声消除=\(EchoMode.current.rawValue)→\(!echoOn ? "关" : recorder.voiceProcessingError.map { "失败(\($0))" } ?? "开") 输出=\(AudioRoute.outputDescription())") }
-            catch { appLog.write("待机缓冲启动失败：\(error)"); overlay.toast("本地缓冲未启动：\(error.localizedDescription)（检查录屏/麦克风权限）") }
+            catch { appLog.write("待机缓冲启动失败：\(error)"); overlay.toast("聆听没有启动：\(error.localizedDescription)。请在设置 → 权限里检查屏幕录制和麦克风") }
         }
 
         var selfTestLog: AppLog?
@@ -164,7 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         guard let provider = chosen else {
             overlay.setHUD(.standby)
-            overlay.toast("没有可用的模型：安装并登录 ChatGPT 桌面版（Codex），或在菜单栏设置模型 API")
+            overlay.toast("还没有可用的模型。登录 ChatGPT 桌面版，或在设置里填写模型 API")
             return
         }
         let quick = CUAQuickActions(leases: leases)
@@ -180,7 +180,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appLog.write("模型：\(Self.label(provider.id))")
         modelLabel = Self.label(provider.id)
         refreshStatus()
-        overlay.toast("Updraft 已就绪：\(modelLabel)")
+        overlay.toast("Updraft 已就绪 · \(modelLabel)")
         controller = ic
         if let log = selfTestLog, let mic = selfTestMic { await runSelfTest(log: log, mic: mic) }
     }
@@ -263,7 +263,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try await recorder.start(mode: .standby)
         if let err = recorder.wakeWordError, !warnedWakeWords {
             warnedWakeWords = true
-            overlay.toast("语音唤醒未开启：\(err.localizedDescription)  仍可用 ⌃⌥Space")
+            overlay.toast("唤醒词不可用：\(err.localizedDescription)。可以用 ⌃⌥Space 唤醒")
         }
         // Speech heard in standby: connect speculatively (sends nothing) so a wake right after is instant.
         voiceListener?.cancel()
@@ -287,13 +287,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func wake(_ source: WakeSource) async {
-        guard let c = controller else { overlay.toast("还没有可用的实时模型"); return }
+        guard let c = controller else { overlay.toast("还没有可用的模型。在设置里选一个"); return }
         wakeListener?.cancel()
         voiceListener?.cancel()
         do { try await recorder.start(mode: .active) } catch { appLog.write("录制切到 active 失败：\(error)") }
         appLog.write("唤醒(\(source))：recorder.mode=\(recorder.mode) 最新帧=\(recorder.latestRaw() != nil)")
         do { try await c.wake(source) }
-        catch { appLog.write("唤醒失败：\(error)"); overlay.toast("连接实时模型失败：\(error)") }
+        catch { appLog.write("唤醒失败：\(error)"); overlay.toast("连不上模型：\(error.localizedDescription)") }
         active = await c.mode == .active
     }
 
@@ -301,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func toggle() {
         Task {
-            guard let c = controller else { overlay.toast("还没有可用的实时模型"); return }
+            guard let c = controller else { overlay.toast("还没有可用的模型。在设置里选一个"); return }
             if await c.mode == .active {
                 await c.goStandby()   // adapter.onStandby re-arms the local buffer + wake words
             } else {
@@ -319,7 +319,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await controller?.goStandby()
             try? await startStandby()
             overlay.clear()
-            overlay.toast("已全部停止")
+            overlay.toast("已停止所有操作和后台任务")
         }
     }
 
@@ -327,7 +327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func reportAudio() {
         guard let e = recorder.audioError else { return }
         appLog.write("麦克风不可用：\(e)（每 30 秒自动重试）")
-        overlay.toast("麦克风暂时没有响应：语音唤醒不可用，可以用 ⌃⌥Space 唤醒。会每 30 秒自动重试；一直不行就在终端运行 sudo killall coreaudiod")
+        overlay.toast("麦克风没有响应。可以先用 ⌃⌥Space 唤醒，我每 30 秒会重试一次")
     }
 
     /// 暂停聆听: stop and clear the local pre-roll and wake words; resume re-arms standby.

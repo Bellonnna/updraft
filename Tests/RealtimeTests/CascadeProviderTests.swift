@@ -175,6 +175,37 @@ final class CascadeProviderTests: XCTestCase {
         await p.close(); t.cancel()
     }
 
+    func testToolFirstSpeaksFillerRightAway() async throws {
+        let brain = FakeBrain(), stt = FakeSTT(), tts = FakeTTS()
+        brain.script = [.toolCall(callID: "c1", name: "look_screen", argumentsJSON: "{}"), .textDelta("屏幕上是 Safari"), .turnDone]
+        let p = CascadeProvider(brain: brain, stt: stt, tts: tts)
+        try await p.connect(RealtimeSessionConfig(instructions: "x", tools: []))
+        let log = EventLog(); let t = run(p, log)
+        p.sendAudio(tone(ms: 100, amplitude: 50))
+        p.sendAudio(tone(ms: 300, amplitude: 3000))
+        p.sendAudio(tone(ms: 800, amplitude: 50))
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(tts.spoken, ["我看一下。", "屏幕上是 Safari"])
+        let events = await log.events
+        // The filler is spoken only: the transcript stays the model's own words.
+        XCTAssertTrue(events.contains { if case .assistantTranscript("屏幕上是 Safari", true) = $0 { true } else { false } })
+        await p.close(); t.cancel()
+    }
+
+    func testHalfSentenceIsFlushedInsteadOfFiller() async throws {
+        let brain = FakeBrain(), stt = FakeSTT(), tts = FakeTTS()
+        brain.script = [.textDelta("好"), .toolCall(callID: "c1", name: "quick_act", argumentsJSON: "{}"), .textDelta("完成了"), .turnDone]
+        let p = CascadeProvider(brain: brain, stt: stt, tts: tts)
+        try await p.connect(RealtimeSessionConfig(instructions: "x", tools: []))
+        let log = EventLog(); let t = run(p, log)
+        p.sendAudio(tone(ms: 100, amplitude: 50))
+        p.sendAudio(tone(ms: 300, amplitude: 3000))
+        p.sendAudio(tone(ms: 800, amplitude: 50))
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertEqual(tts.spoken, ["好", "完成了"])
+        await p.close(); t.cancel()
+    }
+
     func testBargeInStopsSpeechAndCancelsTurn() async throws {
         let brain = FakeBrain(), stt = FakeSTT(), tts = FakeTTS()
         brain.script = [.textDelta("这是一段很长的回答，")]

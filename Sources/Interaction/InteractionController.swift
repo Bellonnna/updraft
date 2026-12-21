@@ -276,7 +276,7 @@ public actor InteractionController {
             prewarmedAt = nil
             if mode == .active { mode = .standby; await hud?.setState(.standby) }
         case .error(let m):
-            await hud?.toast("实时连接出错：\(m)")
+            await hud?.toast("模型连接出错：\(m)")
         default:
             break
         }

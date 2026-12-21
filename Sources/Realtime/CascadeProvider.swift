@@ -267,6 +267,16 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
                 guard silent == false else { continue }
                 for s in SentenceCutter.take(&pending, soft: !spokeFirst) { sentenceSink.yield(s); spokeFirst = true }
             case .toolCall(let id, let name, let args):
+                // The model went straight to a tool: say a short local filler so the user hears something within
+                // ~0.5 s instead of waiting for the tool round trip (was up to 3.6 s to first audio).
+                if !spokeFirst, silent != true {
+                    let said = pending.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if silent == false, !said.isEmpty {
+                        sentenceSink.yield(said); pending = ""; spokeFirst = true      // flush a half sentence instead
+                    } else if let filler = ToolFiller.phrase(for: name) {
+                        sentenceSink.yield(filler); spokeFirst = true
+                    }
+                }
                 emit(.toolCall(callID: id, name: name, argumentsJSON: args))
             case .error(let e):
                 emit(.error(e)); failed = true
@@ -354,5 +364,20 @@ enum SilenceGate {
         if t.isEmpty { return nil }
         if token.hasPrefix(t) { return final ? false : nil }
         return false
+    }
+}
+
+/// Spoken before a tool call when the model has not said anything yet. Short, matched to what the tool does.
+enum ToolFiller {
+    static func phrase(for tool: String) -> String? {
+        switch tool {
+        case let t where t.contains("look") || t.contains("screen") || t.contains("state"): "我看一下。"
+        case let t where t.contains("act") || t.contains("click") || t.contains("type"): "好，我来操作。"
+        case let t where t.contains("delegate"): "好，交给后台去做。"
+        case let t where t.contains("remember") || t.contains("note"): "好，记下了。"
+        case let t where t.contains("cancel") || t.contains("stop"): "好。"
+        case let t where t.contains("standby") || t.contains("sleep"): nil
+        default: "好的，稍等。"
+        }
     }
 }
