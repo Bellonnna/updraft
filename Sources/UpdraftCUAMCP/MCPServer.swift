@@ -94,8 +94,9 @@ final class MCPServer: @unchecked Sendable {
             let args = params["arguments"] as? [String: Any] ?? [:]
             let (text, isError) = await call(name, args)
             var content: [[String: Any]] = [["type": "text", "text": text]]
-            if !isError, let jpeg = await screenshotIfAsked(name, args) {
-                content.append(["type": "image", "mimeType": "image/jpeg", "data": jpeg.base64EncodedString()])
+            if !isError, let shot = await screenshotIfAsked(name, args) {
+                content.append(["type": "text", "text": "截图窗口：\(shot.windowTitle ?? "（无标题）")" + (shot.windowID.map { " #\($0)" } ?? "")])
+                content.append(["type": "image", "mimeType": "image/jpeg", "data": shot.jpeg.base64EncodedString()])
             }
             reply(id, result: ["content": content, "isError": isError])
         default:
@@ -140,7 +141,7 @@ final class MCPServer: @unchecked Sendable {
     }
 
     /// Per-window capture for `get_app_state(screenshot:true)`: works under Stage Manager and for background windows.
-    func screenshotIfAsked(_ name: String, _ a: [String: Any]) async -> Data? {
+    func screenshotIfAsked(_ name: String, _ a: [String: Any]) async -> WindowSnapshot? {
         guard name == "get_app_state", (a["screenshot"] as? Bool) == true, let app = a["app"] as? String,
               let pid = engine.listApps().first(where: { summary in
                   switch CUAToolSchema.app(app) {
@@ -149,7 +150,8 @@ final class MCPServer: @unchecked Sendable {
                   case .name(let n): summary.name.caseInsensitiveCompare(n) == .orderedSame
                   }
               })?.pid else { return nil }
-        return try? await engine.windowSnapshot(pid: pid)
+        // Same window the AX state above was read from (the engine remembers its window number).
+        return try? await engine.windowSnapshotWithMetadata(pid: pid)
     }
 
     // MARK: Safety
