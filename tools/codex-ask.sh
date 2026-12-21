@@ -29,9 +29,14 @@ cd "$ROOT"
 
 rollouts() { ls -t "$HOME"/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -5 }
 
+# The most recent reading (newest rollout that has one). Not the max over several files: after a reset
+# (e.g. a reset card) older rollouts still show the pre-reset usage.
 weekly_used() {
-  for f in ${(f)"$(rollouts)"}; do tail -n 300 "$f" | grep -o '"secondary":{"used_percent":[0-9.]*' | tail -1; done \
-    | grep -o '[0-9.]*$' | sort -n | tail -1
+  local f v
+  for f in ${(f)"$(rollouts)"}; do
+    v=$(tail -n 300 "$f" | grep -o '"secondary":{"used_percent":[0-9.]*' | tail -1 | grep -o '[0-9.]*$')
+    [[ -n "$v" ]] && { echo "$v"; return }
+  done
 }
 
 # Latest reset epoch of any exhausted window (primary or secondary), from rollout rate_limits.
@@ -101,7 +106,12 @@ run_once() {
   fi
 }
 
-limited() { grep -qiE 'usage_limit|usage limit|rate_limit_exceeded' "$EV" "$ERR" 2>/dev/null }
+# Only Codex's own error/turn.failed events (or stderr) count. Tool output inside the transcript can contain the
+# same words (e.g. Codex reading this very script) and must not be mistaken for a limit.
+limited() {
+  grep -E '"type":"(error|turn\.failed)"' "$EV" 2>/dev/null | grep -qiE 'usage_limit|usage limit|rate_limit_exceeded' && return 0
+  grep -qiE 'usage_limit|usage limit|rate_limit_exceeded' "$ERR" 2>/dev/null
+}
 
 run_once
 if limited && (( WAIT_ON_LIMIT )); then

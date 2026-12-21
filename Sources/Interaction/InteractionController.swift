@@ -92,6 +92,16 @@ public actor InteractionController {
     private var toolsInFlight = 0
     private var rotating = false
     private let micGate = MicGate()
+    private var timing: TurnTiming?
+    private var timingSink: (@Sendable (TurnTiming) -> Void)?
+    /// Receives one `TurnTiming` per user turn (when the next turn starts or the assistant stands by).
+    public func setTurnTimingSink(_ sink: (@Sendable (TurnTiming) -> Void)?) { timingSink = sink }
+    private func flushTiming(interrupted: Bool = false) {
+        guard var t = timing else { return }
+        timing = nil
+        if interrupted, t.lastDoneMs == nil { t.interrupted = true }
+        timingSink?(t)
+    }
     /// Sessions started so far; from the second one on we inject a recap (provider lost its memory).
     private var sessionCount = 0
     /// Set when a connection was opened speculatively (speech heard in standby) and not yet used.
@@ -306,6 +316,7 @@ public actor InteractionController {
         guard mode == .active else { return }
         // Sentinels keep running in standby (they are local); their notices queue for the next wake.
         mode = .standby
+        flushTiming()
         videoIdleCheck?.cancel(); videoBusy = false
         for l in streamLoops { l.cancel() }
         streamLoops.removeAll()
@@ -378,6 +389,7 @@ public actor InteractionController {
         switch e {
         case .userStartedSpeaking:
             userSpeaking = true; lastActivity = Date()
+            flushTiming(interrupted: true)
             await hud?.setState(.listening)
             // Any utterance may end in "交给后台去做": start the default executor's process and session now,
             // so delegate_task doesn't pay for the spawn and handshake. No tokens; rate-limited by the hub.
@@ -386,17 +398,21 @@ public actor InteractionController {
         case .userStoppedSpeaking:
             userSpeaking = false; lastActivity = Date(); lastUserTurn = Date()
             sessionTurns += 1; awaitingReplySince = Date()
+            flushTiming(interrupted: true)
+            timing = TurnTiming(stoppedAt: Date())
             await hud?.setState(.thinking)
             await boostVideo()
             await flushNotices()
         case .audioOut(let pcm, let sr):
             assistantSpeaking = true; lastActivity = Date()
+            if let t = timing, t.firstAudioMs == nil { timing?.firstAudioMs = t.since(Date()) }
             audio?.play(pcm, sampleRate: sr)
             await hud?.setState(.speaking)
         case .stopPlayback:
             audio?.flushPlayback()
         case .assistantTurnDone:
             assistantSpeaking = false; lastActivity = Date(); awaitingReplySince = nil
+            if let t = timing { timing?.lastDoneMs = t.since(Date()) }
             await hud?.setState(.listening)
             await flushNotices()
         case .toolCall(let callID, let name, let args):
@@ -410,8 +426,12 @@ public actor InteractionController {
             guard !rotating else { return }
             lastActivity = Date()
             toolsInFlight += 1
+            let toolStart = Date()
             let out = await handleTool(name: name, argumentsJSON: args)
             toolsInFlight -= 1
+            if let t = timing {
+                timing?.tools.append(.init(name: name, startMs: t.since(toolStart), durationMs: Date().timeIntervalSince(toolStart) * 1000))
+            }
             lastActivity = Date()
             await provider.sendToolResult(callID: callID, outputJSON: out)
         case .userTranscript(let text, true):
@@ -607,9 +627,15 @@ public actor InteractionController {
     /// The frame for the turn that just ended, or nil if the model already has an up-to-date view.
     func turnFrame() async -> TurnFrame? {
         guard let vision, mode == .active else { return nil }
+        let started = Date()
+        func note(_ attached: Bool) {
+            timing?.frameMs = Date().timeIntervalSince(started) * 1000
+            timing?.frameAttached = attached
+        }
         let sig = await vision.screenSignature()
-        if let sig, let seen = seenSignature, !Self.visiblyChanged(seen, sig) { return nil }
-        guard let shot = try? await vision.look(.focus) else { return nil }
+        if let sig, let seen = seenSignature, !Self.visiblyChanged(seen, sig) { note(false); return nil }
+        guard let shot = try? await vision.look(.focus) else { note(false); return nil }
+        note(true)
         // No side effects here: the frame may still be dropped. lastLookAt stays untouched so a deixis crop or
         // the model's own look_screen right after isn't rate-limited by a frame it may not have.
         return TurnFrame(frame: shot.frame,

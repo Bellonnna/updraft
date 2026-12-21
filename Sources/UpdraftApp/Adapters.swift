@@ -157,7 +157,12 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
         self.leases = leases
         self.gate = gate
         let box = self.box
-        engine = CUAEngine(preflight: { d in
+        // Between drag segments too: user input mid-drag revokes the lease, and the engine releases the button.
+        let pointerValid: @Sendable () async -> Bool = {
+            guard let lease = box.get() else { return false }
+            return await leases.isValid(lease)
+        }
+        engine = CUAEngine(options: CUAOptions(pointerLeaseValid: pointerValid), preflight: { d in
             guard case .allow = gate.check(d), let lease = box.get() else { return false }
             return await leases.isValid(lease)
         })

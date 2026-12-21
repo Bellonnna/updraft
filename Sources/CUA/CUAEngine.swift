@@ -148,6 +148,7 @@ public actor CUAEngine {
         let limit: Int
         do {
             app = try resolve(target)
+            try app.requireExternalTarget()
             limit = lastRead.flatMap { $0.pid == app.pid ? max(300, $0.limit) : nil } ?? 300
             try Task.checkCancellation()
             first = try await readForAction(steps[0].action, app: app, limit: limit)
@@ -565,7 +566,7 @@ public actor CUAEngine {
             switch action {
             case .click(let point, _, _):
                 if let click = plan.backgroundClick, let pointer = backend as? any BackgroundClickBackend {
-                    try Task.checkCancellation()
+                    try await InputEvents.checkLease(options.pointerLeaseValid)
                     willDispatch(action)
                     try await pointer.dispatchBackgroundClick(action, target: click)
                     return
@@ -576,9 +577,18 @@ public actor CUAEngine {
                       try await backend.hitTest(to, pid: app.pid) == plan.destination else { throw CUAError.stale }
             default: break
             }
-            try Task.checkCancellation()
+            switch action {
+            case .drag, .click, .scroll: try await InputEvents.checkLease(options.pointerLeaseValid)
+            default: try Task.checkCancellation()
+            }
             willDispatch(action)
-            try await backend.dispatch(action, pid: app.pid)
+            if case .drag = action {
+                try await InputEvents.$dragLeaseValid.withValue(options.pointerLeaseValid) {
+                    try await backend.dispatch(action, pid: app.pid)
+                }
+            } else {
+                try await backend.dispatch(action, pid: app.pid)
+            }
         }
         func focus(_ ref: ElementRef) async throws -> ElementRef {
             var descriptor = plan.descriptor

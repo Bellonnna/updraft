@@ -29,6 +29,8 @@ enum TextSelection {
         }
         // Search the original NSString on both passes. Lowercasing a copy can
         // change UTF-16 offsets, and earlier folded hits must not displace exact ones.
+        var foundPartial = false
+        var foundWhole = false
         for options: NSString.CompareOptions in [.literal, [.literal, .caseInsensitive]] {
             var start = 0, count = 0
             var matches = [NSRange]()
@@ -43,10 +45,14 @@ enum TextSelection {
                 start = NSMaxRange(first)
                 let end = NSMaxRange(match)
                 guard first.location == match.location,
-                      NSMaxRange(source.rangeOfComposedCharacterSequence(at: end - 1)) == end else { continue }
+                      NSMaxRange(source.rangeOfComposedCharacterSequence(at: end - 1)) == end else {
+                    if anchored(match) { foundPartial = true }
+                    continue
+                }
                 // Bare-text ordinals count non-overlapping whole matches.
                 if left.isEmpty && right.isEmpty { start = end }
                 guard anchored(match) else { continue }
+                foundWhole = true
                 count += 1
                 if occurrence == count { return result(match) }
                 if occurrence == nil { matches.append(match) }
@@ -63,6 +69,9 @@ enum TextSelection {
                 throw CUAError.failure("选中目标不唯一（\(matches.count) 处），请指定 prefix/suffix 或 occurrence：" +
                                        excerpts.joined(separator: "；"))
             }
+        }
+        if foundPartial && !foundWhole {
+            throw CUAError.failure("找到的文本是某个组合字符的一部分（如带肤色的表情），请引用完整字符")
         }
         throw CUAError.failure("未找到文本，AXValue 开头为 \(String(value.prefix(80)).debugDescription)")
     }

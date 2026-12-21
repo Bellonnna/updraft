@@ -103,16 +103,29 @@ final class WindowSampler: Sendable {
 
 /// Step-local: a notification from an earlier step must not settle the last one.
 final class AXSettle: Sendable {
-    private let sent = Mutex<ContinuousClock.Instant?>(nil)
-    private let signal = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    // A notification posted during dispatch can race the post-dispatch arm.
+    // Giving each generation its own channel also isolates delayed timer callbacks.
+    private struct Generation: Sendable {
+        let start = ContinuousClock.now
+        let signal = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    }
+    private let current = Mutex<Generation?>(nil)
 
-    func arm() { sent.withLock { $0 = .now } }
+    func arm() {
+        let previous = current.withLock { state in
+            let old = state
+            state = Generation()
+            return old
+        }
+        previous?.signal.continuation.finish()
+    }
     func notify() {
-        if sent.withLock({ $0 != nil }) { signal.continuation.yield(()) }
+        current.withLock { $0?.signal.continuation }?.yield(())
     }
     func wait(for delay: Duration = .milliseconds(16)) async {
-        guard let start = sent.withLock({ $0 }) else { return }
-        let end = start + delay
+        guard let generation = current.withLock({ $0 }) else { return }
+        let signal = generation.signal
+        let end = generation.start + delay
         guard ContinuousClock.now < end else { return }
         let timer = deadlineTimer(at: end) { [signal] in signal.continuation.finish() }
         defer { timer.cancel() }

@@ -20,7 +20,9 @@ private func target(_ s: AppState = state(), owner: pid_t = editor.pid, locked: 
 
 private actor FakeBackground: BackgroundClickBackend {
     private(set) var clicks = 0
-    nonisolated func listApps() -> [AppSummary] { [editor] }
+    let app: AppSummary
+    init(app: AppSummary = editor) { self.app = app }
+    nonisolated func listApps() -> [AppSummary] { [app] }
     func isFrontmost(pid: pid_t) async -> Bool { false }
     func read(_ app: AppSummary, maxElements: Int) throws -> AppState { state(app) }
     func observe(pid: pid_t, ref: ElementRef?, notify: @escaping @Sendable () -> Void)
@@ -40,6 +42,33 @@ private actor FakeBackground: BackgroundClickBackend {
 }
 
 final class BackgroundPointerTests: XCTestCase {
+    func testSelfAndSiblingProcessesRejectedBeforeAnyAction() async {
+        let actions: [CUAAction] = [.press(.selector(.init(role: "AXButton"))), .typeText("A"),
+                                    .pressKey("return"), .click(location), .drag(from: location, to: location)]
+        for app in [AppSummary(pid: getpid(), bundleID: nil, name: "Self"),
+                    AppSummary(pid: editor.pid, bundleID: "dev.updraft.app", name: "Panel"),
+                    AppSummary(pid: editor.pid, bundleID: nil, name: "Updraft")] {
+            let engine = CUAEngine(backend: FakeBackground(app: app), options: .init(backgroundPointerClicks: true)) { _ in
+                XCTFail("Self-targets should be rejected before authorization")
+                return true
+            }
+            for action in actions {
+                let result = await engine.act([.init(action)], in: .pid(app.pid))
+                XCTAssertEqual(result.completed, 0)
+                XCTAssertTrue(result.reason?.contains("Updraft") == true, "\(result)")
+            }
+        }
+    }
+
+    func testHUDHitCannotBeRoutedAsExternalClick() {
+        XCTAssertThrowsError(try InputEvents.checkHitOwner(getpid(), target: editor.pid))
+        XCTAssertThrowsError(try InputEvents.checkHitOwner(getpid(), target: getpid()))
+        XCTAssertThrowsError(try InputEvents.checkHitOwner(editor.pid + 1, target: editor.pid))
+        XCTAssertNoThrow(try InputEvents.checkHitOwner(editor.pid, target: editor.pid))
+        XCTAssertThrowsError(try InputEvents.postKeyboard(.typeText("X"), pid: getpid(),
+            windowReady: { true }, secure: { false }, post: { _, _ in XCTFail() }))
+    }
+
     func testRoutingIsOptInAndPreflightStillRequired() async {
         let backend = FakeBackground()
         let point = ActStep(.click(location))
@@ -63,6 +92,16 @@ final class BackgroundPointerTests: XCTestCase {
         XCTAssertEqual(ok.completed, 1)
         let count = await backend.clicks
         XCTAssertEqual(count, 1)
+    }
+
+    func testRevokedLeaseBlocksClickAfterPreflight() async {
+        let backend = FakeBackground()
+        let options = CUAOptions(backgroundPointerClicks: true, pointerLeaseValid: { false })
+        let engine = CUAEngine(backend: backend, options: options) { _ in true }
+        let report = await engine.act([.init(.click(location))], in: .pid(editor.pid))
+        XCTAssertTrue(report.reason?.contains("输入租约已失效") == true)
+        let count = await backend.clicks
+        XCTAssertEqual(count, 0)
     }
 
     func testOnlyKnownForeignWindowInUnlockedSession() {
@@ -114,6 +153,25 @@ final class BackgroundPointerTests: XCTestCase {
         }, publicPost: { _, _ in XCTFail("Unexpected fallback") })
         try poster.click(.click(location, count: 3), target: target()) { trace.append("validate") }
         XCTAssertEqual(trace, Array(repeating: "build", count: 6) + ["validate", "down", "up", "down", "up", "down", "up"])
+    }
+
+    @MainActor
+    func testCancellationDuringFirstDownReleasesAndStopsMultiClick() async {
+        var sent = [CGEventType]()
+        let task = Task { @MainActor in
+            let poster = WindowPointerPoster(setLocal: { _, _ in }, skyLight: nil, publicPost: { _, event in
+                sent.append(event.type)
+                if event.type == .leftMouseDown { withUnsafeCurrentTask { $0?.cancel() } }
+            })
+            try poster.click(.click(location, count: 3), target: target()) {}
+        }
+        do {
+            try await task.value
+            XCTFail("Triple click ignored cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertEqual(sent, [.leftMouseDown, .leftMouseUp])
     }
 
     func testSkyLightPreferredAndNoUnsafeFallback() throws {

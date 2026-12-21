@@ -4,8 +4,13 @@ import UpdraftCore
 public struct CUAOptions: Sendable {
     /// Experimental, PID-directed coordinate clicks. No effect on AX actions, drags or scrolling.
     public var backgroundPointerClicks: Bool
-    public init(backgroundPointerClicks: Bool = false) {
+    /// Optional read-only validity check for the input lease granted at preflight.
+    /// May run between drag segments. Never ask for approval or acquire a new lease here.
+    public var pointerLeaseValid: (@Sendable () async -> Bool)?
+    public init(backgroundPointerClicks: Bool = false,
+                pointerLeaseValid: (@Sendable () async -> Bool)? = nil) {
         self.backgroundPointerClicks = backgroundPointerClicks
+        self.pointerLeaseValid = pointerLeaseValid
     }
 }
 
@@ -29,11 +34,9 @@ struct BackgroundClick: Sendable, Equatable {
     init(state: AppState, point: CGPoint, launch: Date, owner: pid_t, bounds: CGRect,
          hit: UIElementInfo?, locked: Bool) throws {
         if locked { throw CUAError.failure(SessionState.lockedMessage) }
-        guard state.pid > 0, state.pid != getpid(), state.pid == owner,
-              let bundle = state.bundleID, !bundle.isEmpty,
-              bundle != Bundle.main.bundleIdentifier, !SafetyGate().deniedApps.contains(bundle),
-              !bundle.lowercased().hasPrefix("dev.updraft."),
-              state.name.caseInsensitiveCompare("Updraft") != .orderedSame else {
+        try AppSummary(pid: state.pid, bundleID: state.bundleID, name: state.name).requireExternalTarget()
+        guard state.pid == owner, let bundle = state.bundleID, !bundle.isEmpty,
+              !SafetyGate().deniedApps.contains(bundle) else {
             throw CUAError.failure("拒绝后台点击自身或无法确认归属的窗口")
         }
         guard let window = state.windowNumber, window != 0,
@@ -137,10 +140,8 @@ struct WindowPointerPoster {
             (try event(types.1, ordinal), try event(types.2, ordinal))
         }
         try validate()
-        try Task.checkCancellation()
         for (down, up) in pairs {
-            post(target.pid, down)
-            post(target.pid, up)
+            try InputEvents.clickPair(down: { post(target.pid, down) }, up: { post(target.pid, up) })
         }
     }
 }

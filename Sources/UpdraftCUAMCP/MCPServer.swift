@@ -16,7 +16,10 @@ final class MCPServer: @unchecked Sendable {
     private let gate = SafetyGate()
     /// Refuse to act if the user touched mouse/keyboard this recently (user always wins).
     var userGraceSeconds: Double = 1.5
-    private lazy var engine = CUAEngine(preflight: { [weak self] d in await self?.preflight(d) ?? false })
+    // Between drag segments: a real mouse/keyboard event in the last 250 ms means the user took over;
+    // the engine then releases the button and stops.
+    private lazy var engine = CUAEngine(options: CUAOptions(pointerLeaseValid: { Self.secondsSinceUserInput() >= 0.25 }),
+                                        preflight: { [weak self] d in await self?.preflight(d) ?? false })
 
     func write(_ obj: [String: Any]) {
         guard let d = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) else { return }

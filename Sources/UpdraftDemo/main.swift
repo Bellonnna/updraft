@@ -19,6 +19,17 @@ case "preroll":
 case "cascade-smoke":
     await CascadeSmoke.run(Array(args.dropFirst()))
     exit(0)
+case "ax-attr-timer":
+    AXAttrTimer.run(Array(args.dropFirst()))
+    exit(0)
+case "literal-typing-check":
+    _ = await MainActor.run { NSApplication.shared }
+    await LiteralTypingCheck.run()
+    exit(0)
+case "ax-probe":
+    _ = await MainActor.run { NSApplication.shared }
+    await AXProbe.run(Array(args.dropFirst()))
+    exit(0)
 case "progress-bench":
     _ = await MainActor.run { NSApplication.shared }   // ScreenCaptureKit needs a WindowServer connection
     print(await CUADiagnostics.measureProgressCapture(windowID: args.dropFirst().first.flatMap(UInt32.init)))

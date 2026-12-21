@@ -21,7 +21,7 @@ enum InputEvents {
     }
 
     private static func requireActive(_ pid: pid_t) throws {
-        try checkPointerSafety(frontmost: pid > 0 && NSRunningApplication(processIdentifier: pid)?.isActive == true)
+        try checkPointerSafety(frontmost: pid > 0 && pid != getpid() && NSRunningApplication(processIdentifier: pid)?.isActive == true)
     }
 
     static func checkPointerSafety(frontmost: Bool) throws {
@@ -36,9 +36,16 @@ enum InputEvents {
         var hit: AXUIElement?
         var owner: pid_t = 0
         guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), x, y, &hit) == .success,
-              let hit, AXUIElementGetPid(hit, &owner) == .success, owner == pid
+              let hit, AXUIElementGetPid(hit, &owner) == .success
         else { throw Failure.wrongTarget }
+        try checkHitOwner(owner, target: pid)
         return hit
+    }
+
+    // A click-through canvas may expose the external app below. If AX returns
+    // the HUD, an approval panel or any other app instead, refuse the click.
+    static func checkHitOwner(_ owner: pid_t, target: pid_t) throws {
+        guard target > 0, target != getpid(), owner == target else { throw Failure.wrongTarget }
     }
 
     static func checkKeyboardSafety(_ action: CUAAction, secure: Bool) throws {
@@ -65,7 +72,7 @@ enum InputEvents {
                              windowReady: () throws -> Bool,
                              secure: () -> Bool = { IsSecureEventInputEnabled() },
                              post: (CGEvent, pid_t) -> Void = { $0.postToPid($1) }) throws {
-        guard pid > 0 else { throw Failure.invalidInput }
+        guard pid > 0, pid != getpid() else { throw Failure.invalidInput }
         try checkKeyboardSafety(action, secure: secure())
         func send(_ code: CGKeyCode, flags: CGEventFlags = [], text: [UInt16] = []) throws {
             try Task.checkCancellation()
@@ -84,7 +91,26 @@ enum InputEvents {
         }
     }
 
-    static func postPointer(_ action: CUAAction, pid: pid_t) throws {
+    // Carry only this dispatch's lease across the AXBackend boundary, even when
+    // two engines share a backend. Never run the full preflight during a drag.
+    @TaskLocal static var dragLeaseValid: (@Sendable () async -> Bool)?
+
+    static func checkLease(_ valid: (@Sendable () async -> Bool)?) async throws {
+        try Task.checkCancellation()
+        if let valid, !(await valid()) { throw CUAError.failure("输入租约已失效") }
+        try Task.checkCancellation()
+    }
+
+    /// No suspension between events. The release must reach the original PID
+    /// even when cancellation arrives while posting down.
+    static func clickPair(down: () -> Void, up: () -> Void) throws {
+        try Task.checkCancellation()
+        down()
+        defer { up() }
+        try Task.checkCancellation()
+    }
+
+    static func postPointer(_ action: CUAAction, pid: pid_t) async throws {
         try requireActive(pid)
         switch action {
         case .click(let point, let button, let count):
@@ -99,8 +125,7 @@ enum InputEvents {
                 let down = try mouse(types.1, point, types.0, i)
                 let up = try mouse(types.2, point, types.0, i)
                 try requireActive(pid)
-                down.postToPid(pid)
-                up.postToPid(pid)
+                try clickPair(down: { down.postToPid(pid) }, up: { up.postToPid(pid) })
             }
         case .scroll(let dx, let dy):
             guard let point = CGEvent(source: nil)?.location,
@@ -109,13 +134,17 @@ enum InputEvents {
             else { throw Failure.creationFailed }
             try hitTest(point, pid: pid)
             event.location = point
+            try Task.checkCancellation()
             event.postToPid(pid)
         case .drag(let from, let to):
             try hitTest(from, pid: pid)
             try hitTest(to, pid: pid)
             let down = try mouse(.leftMouseDown, from)
             let up = try mouse(.leftMouseUp, from)
-            try drag(from: from, to: to, down: { down.postToPid(pid) }, move: { point in
+            // The two AX hit tests above can block long enough for revocation.
+            if let valid = dragLeaseValid { try await checkLease(valid) }
+            try requireActive(pid)
+            try await drag(from: from, to: to, down: { down.postToPid(pid) }, move: { point in
                 try requireActive(pid)
                 try mouse(.leftMouseDragged, point).postToPid(pid)
                 up.location = point
@@ -126,14 +155,16 @@ enum InputEvents {
     }
 
     static func drag(from: CGPoint, to: CGPoint, down: () -> Void,
-                     move: (CGPoint) throws -> Void, up: () -> Void) throws {
+                     move: (CGPoint) throws -> Void, up: () -> Void,
+                     isolation: isolated (any Actor)? = #isolation) async throws {
         let dx = to.x - from.x, dy = to.y - from.y
         let segments = Int(max(1, min(120, ceil(hypot(dx, dy) / 8))))
         try Task.checkCancellation()
         down()
         defer { up() }
         for i in 1...segments {
-            try Task.checkCancellation()
+            if let valid = dragLeaseValid { try await checkLease(valid) }
+            else { try Task.checkCancellation() }
             let t = CGFloat(i) / CGFloat(segments)
             try move(CGPoint(x: from.x + t * dx, y: from.y + t * dy))
         }

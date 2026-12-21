@@ -92,15 +92,18 @@ final class InputEventsTests: XCTestCase {
         }
     }
 
-    func testDragReleasesButtonOnMoveFailure() {
+    func testDragReleasesButtonOnMoveFailure() async {
         enum MoveError: Error { case failed }
         var events: [String] = []
-        XCTAssertThrowsError(try InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), down: {
-            events.append("down")
-        }, move: { _ in
-            events.append("move")
-            throw MoveError.failed
-        }, up: { events.append("up") })) { error in
+        do {
+            try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), down: {
+                events.append("down")
+            }, move: { _ in
+                events.append("move")
+                throw MoveError.failed
+            }, up: { events.append("up") })
+            XCTFail("Drag ignored move failure")
+        } catch {
             XCTAssertTrue(error is MoveError)
         }
         XCTAssertEqual(events, ["down", "move", "up"])
@@ -110,7 +113,7 @@ final class InputEventsTests: XCTestCase {
     func testDragReleasesButtonOnCancellation() async {
         var events: [String] = []
         let task = Task { @MainActor in
-            try InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), down: {
+            try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), down: {
                 events.append("down")
             }, move: { _ in
                 events.append("move")
@@ -123,6 +126,30 @@ final class InputEventsTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is CancellationError)
         }
+        XCTAssertEqual(events, ["down", "move", "up"])
+    }
+
+    func testDragReleasesButtonWhenLeaseRevokedBetweenMoves() async {
+        actor Lease {
+            var checks = 0
+            func valid() -> Bool {
+                checks += 1
+                return checks == 1
+            }
+        }
+        let lease = Lease()
+        var events: [String] = []
+        do {
+            try await InputEvents.$dragLeaseValid.withValue({ await lease.valid() }) {
+                try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), down: {
+                    events.append("down")
+                }, move: { _ in events.append("move") }, up: { events.append("up") })
+            }
+            XCTFail("Drag ignored lease revocation")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("输入租约已失效"))
+        }
+        XCTAssertNil(InputEvents.dragLeaseValid)
         XCTAssertEqual(events, ["down", "move", "up"])
     }
 }

@@ -197,7 +197,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        confirmUI: OverlayConfirmationUI(controller: overlay),
                                        ledger: ledger,
                                        vision: RecorderVision(recorder: recorder, includeH264: ((provider as? LoggingProvider)?.base ?? provider) is MossLiveProvider),
-                                       grounder: makeGrounder())
+                                       grounder: makeGrounder(), settings: interactionSettings())
+        let timingLog = selfTestLog ?? appLog
+        await ic.setTurnTimingSink { timingLog.write($0.description) }
         await ic.start()
         appLog.write("模型：\(Self.label(provider.id))")
         modelLabel = Self.label(provider.id)
@@ -211,6 +213,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// ChatGPT subscription through the local Codex app-server.
     /// Vision model for locate_on_screen (targets the AX tree doesn't expose). Off with `defaults write … visualGrounding -bool NO`.
     /// Prefers the ChatGPT subscription (no key); otherwise a custom API whose model takes images.
+    /// `--rotate-turns N` (testing): rotate the realtime session after N user turns instead of the default budget.
+    private func interactionSettings() -> InteractionController.Settings {
+        var s = InteractionController.Settings()
+        let argv = CommandLine.arguments
+        if let i = argv.firstIndex(of: "--rotate-turns"), i + 1 < argv.count, let n = Int(argv[i + 1]) {
+            s.rotateAfterTurns = n
+            s.rotateQuietGap = 1
+        }
+        return s
+    }
+
     private func makeGrounder() -> (any ScreenGrounder)? {
         let d = UserDefaults.standard
         if d.object(forKey: "visualGrounding") as? Bool == false { return nil }

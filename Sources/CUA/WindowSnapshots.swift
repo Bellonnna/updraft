@@ -122,11 +122,18 @@ actor ProgressFilterCache<Value: AnyObject & Sendable> {
         let id: CGWindowID
     }
     private var entries: [(Key, Value)] = []
+    private let ownerPID: @Sendable (CGWindowID) -> pid_t?
+
+    init(ownerPID: @escaping @Sendable (CGWindowID) -> pid_t? = WindowSnapshots.ownerPID) {
+        self.ownerPID = ownerPID
+    }
 
     func get(pid: pid_t, id: CGWindowID) -> Value? {
         let key = Key(pid: pid, id: id)
         guard let i = entries.firstIndex(where: { $0.0 == key }) else { return nil }
         let item = entries.remove(at: i)
+        // A cached SCWindow can outlive the window, even in the same app launch.
+        guard ownerPID(id) == pid else { return nil }
         entries.append(item)
         return item.1
     }
@@ -143,6 +150,14 @@ actor ProgressFilterCache<Value: AnyObject & Sendable> {
 
 // The MCP executable links CUA without the recorder or its capture pipeline.
 enum WindowSnapshots {
+    static func ownerPID(_ id: CGWindowID) -> pid_t? {
+        guard id != kCGNullWindowID,
+              let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [NSDictionary],
+              let row = windows.first,
+              (row[kCGWindowNumber] as? NSNumber)?.uint32Value == id else { return nil }
+        return (row[kCGWindowOwnerPID] as? NSNumber)?.int32Value
+    }
+
     // The filter is constructed once and never mutated after publication.
     private final class ProgressTarget: @unchecked Sendable {
         let window: SCWindow

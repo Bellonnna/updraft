@@ -148,3 +148,43 @@ final class MicGateTests: XCTestCase {
         XCTAssertTrue(g.pass(Data(count: 4)))
     }
 }
+
+final class TurnTimingTests: XCTestCase {
+    final class Sink: @unchecked Sendable {
+        private let lock = NSLock(); private var items: [TurnTiming] = []
+        func add(_ t: TurnTiming) { lock.withLock { items.append(t) } }
+        var all: [TurnTiming] { lock.withLock { items } }
+    }
+
+    func testOneTimingPerTurnWithSegments() async throws {
+        let p = FakeProvider(), sink = Sink()
+        let ic = InteractionController(provider: p, hub: TaskHub())
+        await ic.setTurnTimingSink { sink.add($0) }
+        try await ic.wake(.hotkey)
+        await ic.onProvider(.userStartedSpeaking)
+        await ic.onProvider(.userStoppedSpeaking)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        await ic.onProvider(.toolCall(callID: "t", name: "list_tasks", argumentsJSON: "{}"))
+        await ic.onProvider(.audioOut(Data(count: 4), sampleRate: 24_000))
+        await ic.onProvider(.assistantTurnDone)
+        XCTAssertTrue(sink.all.isEmpty, "reported when the next turn starts, not at the first done")
+        await ic.onProvider(.userStartedSpeaking)
+        let t = try XCTUnwrap(sink.all.first)
+        XCTAssertEqual(sink.all.count, 1)
+        XCTAssertEqual(t.tools.map(\.name), ["list_tasks"])
+        XCTAssertGreaterThanOrEqual(t.tools[0].startMs, 15)
+        XCTAssertNotNil(t.firstAudioMs)
+        XCTAssertNotNil(t.lastDoneMs)
+        XCTAssertFalse(t.interrupted)
+        XCTAssertTrue(t.description.contains("list_tasks"))
+
+        // A turn cut off before any reply is marked interrupted; standby flushes the open turn.
+        await ic.onProvider(.userStoppedSpeaking)
+        await ic.onProvider(.userStartedSpeaking)
+        XCTAssertEqual(sink.all.count, 2)
+        XCTAssertTrue(sink.all[1].interrupted)
+        await ic.onProvider(.userStoppedSpeaking)
+        await ic.goStandby()
+        XCTAssertEqual(sink.all.count, 3)
+    }
+}

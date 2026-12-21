@@ -11,9 +11,29 @@ private func tile() -> CGImage? {
 }
 
 final class WindowSamplingTests: XCTestCase {
+    func testWindowOwnerLatency() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["UPDRAFT_R27_OWNER_BENCH"] == "1" else { throw XCTSkip("Opt-in CGWindow timing") }
+        let requested = env["UPDRAFT_R27_WINDOW"].flatMap(UInt32.init)
+        let visible = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [NSDictionary]
+        let id = requested ?? (visible?.first?[kCGWindowNumber] as? NSNumber)?.uint32Value ?? 1
+        var samples = [Double]()
+        var hits = 0
+        for _ in 0..<100 {
+            let start = ContinuousClock.now
+            let owner = WindowSnapshots.ownerPID(id)
+            samples.append(start.duration(to: .now).millisecondsDouble)
+            if owner != nil { hits += 1 }
+        }
+        samples.sort()
+        print(String(format: "r27 owner hits=%d/100 p50=%.4fms p95=%.4fms", hits, samples[49], samples[94]))
+        guard hits == 100 else { throw XCTSkip("Unavailable or changing window, cannot measure valid hits") }
+        XCTAssertLessThan(samples[94], 1)
+    }
+
     func testProcessAndWindowScopedCacheAndLateFailure() async {
         final class Filter: Sendable {}
-        let store = ProgressFilterCache<Filter>()
+        let store = ProgressFilterCache<Filter>(ownerPID: { _ in 42 })
         let old = Filter(), fresh = Filter()
         await store.insert(old, pid: 42, id: 2)
         let same = await store.get(pid: 42, id: 2)
@@ -29,6 +49,24 @@ final class WindowSamplingTests: XCTestCase {
         await store.invalidate(fresh)
         let invalidated = await store.get(pid: 42, id: 2)
         XCTAssertNil(invalidated)
+    }
+
+    func testWindowGoneOrReassignedEvictsFilterBeforeUse() async {
+        final class Filter: Sendable {}
+        let owner = Mutex<pid_t?>(42)
+        let store = ProgressFilterCache<Filter> { id in
+            XCTAssertEqual(id, 72)
+            return owner.withLock { $0 }
+        }
+        for invalid in [nil, pid_t(43)] {
+            await store.insert(Filter(), pid: 42, id: 72)
+            owner.withLock { $0 = invalid }
+            let stale = await store.get(pid: 42, id: 72)
+            XCTAssertNil(stale)
+            owner.withLock { $0 = 42 }
+            let evicted = await store.get(pid: 42, id: 72)
+            XCTAssertNil(evicted)
+        }
     }
 
     func testStalledSourceDoesNotBlockNextSample() async {
@@ -50,11 +88,12 @@ final class WindowSamplingTests: XCTestCase {
 
     func testSettleIgnoresEarlyNotificationAndWakesForLateOne() async {
         let probe = AXSettle()
+        probe.arm() // dispatch phase
         probe.notify()
-        probe.arm()
         let first = ContinuousClock.now
+        probe.arm() // post-dispatch generation
         await probe.wait(for: .milliseconds(33))
-        XCTAssertGreaterThanOrEqual(first.duration(to: .now), .milliseconds(30))
+        XCTAssertGreaterThanOrEqual(first.duration(to: .now), .milliseconds(33))
 
         let next = AXSettle()
         next.arm()

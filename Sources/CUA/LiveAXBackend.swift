@@ -521,11 +521,14 @@ public actor LiveAXBackend: AXBackend {
         return { await subscription.stop() }
     }
 
-    public func dispatch(_ action: CUAAction, pid: pid_t) throws {
+    public func dispatch(_ action: CUAAction, pid: pid_t) async throws {
         try Task.checkCancellation()
-        touch(pid)
         guard let snapshot, snapshot.state.pid == pid, writer.identity(pid: pid) == snapshot.process
         else { throw CUAError.stale("process") }
+        // Direct callers of this public backend can supply their own AppSummary to read().
+        try AppSummary(pid: pid, bundleID: snapshot.process?.bundleID ?? snapshot.state.bundleID,
+                       name: snapshot.state.name).requireExternalTarget()
+        touch(pid)
         func validated(_ ref: ElementRef, fields: [AnyObject]? = nil) throws -> AXUIElement {
             let (node, prior) = try lookup(ref, pid: pid)
             let now = try currentInfo(fields ?? attributes(node, Self.fields), prior: prior)
@@ -540,30 +543,56 @@ public actor LiveAXBackend: AXBackend {
         }
         switch action {
         case .typeText, .pressKey, .typeTextAt, .pressKeyAt:
-            let prior: UIElementInfo?
+            try InputEvents.checkKeyboardSafety(action, secure: IsSecureEventInputEnabled())
+            let control: (node: AXUIElement, prior: UIElementInfo)?
             if case .ref(let ref) = action.keyboardTarget {
-                prior = try lookup(ref, pid: pid).1
+                control = try lookup(ref, pid: pid)
+            } else if let row = snapshot.state.elements.first(where: \.focused) {
+                control = try lookup(snapshot.state.ref(row.index), pid: pid)
+            } else if let node = try focused(kAXFocusedUIElementAttribute, pid: pid) {
+                // The focused node can lie beyond the capped outline.
+                var owner: pid_t = 0
+                guard AXUIElementGetPid(node, &owner) == .success, owner == pid else { throw CUAError.stale("process") }
+                control = (node, try info(attributes(node, Self.fields), at: -1, actions: []))
             } else {
-                prior = snapshot.state.elements.first(where: \.focused)
+                control = nil
             }
             let focusChanged = CUAError.failure("键盘输入焦点已变化，请重新确认目标")
-            if action.keyboardTarget != nil, prior == nil { throw focusChanged }
+            if action.keyboardTarget != nil, control == nil { throw focusChanged }
             var first = true
-            try InputEvents.postKeyboard(action, pid: pid, windowReady: {
+            func windowReady() throws -> Bool {
                 guard let current = try window(pid) else { return false }
                 guard current == snapshot.window else { throw focusChanged }
-                if let prior {
-                    let node = snapshot.handles[prior.index]
+                if let (node, prior) = control {
                     guard try hasFocus(node, pid: pid) else { throw focusChanged }
                     if first {
                         let now = try currentInfo(attributes(node, Self.fields), prior: prior)
                         if case .ref = action.keyboardTarget { try RowIdentity(prior).validate(now) }
                         try InputEvents.checkKeyboardFocus(now, prior: prior, target: action.keyboardTarget)
                     }
+                } else if try focused(kAXFocusedUIElementAttribute, pid: pid) != nil {
+                    throw focusChanged
                 }
                 first = false
                 return true
-            })
+            }
+            if let control {
+                let inserted = try LiteralTyping.insertIfSupported(action, in: control.prior,
+                    secure: { IsSecureEventInputEnabled() }, writable: {
+                        var writable = DarwinBoolean(false)
+                        let status = AXUIElementIsAttributeSettable(control.node, kAXSelectedTextAttribute as CFString, &writable)
+                        if status == .attributeUnsupported || status == .noValue || status == .notImplemented {
+                            return false
+                        }
+                        try check(status, "检查 AXSelectedText")
+                        return writable.boolValue
+                    }, windowReady: windowReady, insert: { value in
+                        try check(AXUIElementSetAttributeValue(control.node, kAXSelectedTextAttribute as CFString, value as CFString),
+                                  "写入 AXSelectedText")
+                    })
+                if inserted { return }
+            }
+            try InputEvents.postKeyboard(action, pid: pid, windowReady: windowReady)
             return
         default:
             guard try window(pid) == snapshot.window else { throw CUAError.stale }
@@ -603,7 +632,7 @@ public actor LiveAXBackend: AXBackend {
             try check(AXUIElementSetAttributeValue(try validated(ref), kAXFocusedAttribute as CFString,
                                                    kCFBooleanTrue), "AXFocus")
         case .press, .setValue, .focus, .selectText: throw CUAError.failure("需要已解析的元素编号")
-        default: try InputEvents.postPointer(action, pid: pid)
+        default: try await InputEvents.postPointer(action, pid: pid)
         }
     }
 }

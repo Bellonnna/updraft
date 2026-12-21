@@ -10,7 +10,8 @@ private actor JitterBackend: AXBackend {
     private(set) var dispatched: [ElementRef] = []
 
     nonisolated func listApps() -> [AppSummary] {
-        [AppSummary(pid: 77, bundleID: "test.jitter", name: "Editor")]
+        [AppSummary(pid: 77, bundleID: "test.jitter", name: "Editor"),
+         AppSummary(pid: 78, bundleID: "test.viewer", name: "Viewer")]
     }
 
     func read(_ app: AppSummary, maxElements: Int) -> AppState {
@@ -102,5 +103,48 @@ final class ElementHistoryTests: XCTestCase {
         history.archive(state(9), process: nil, window: 12, handles: [42])
         XCTAssertEqual(try resolve(1), 0)
         XCTAssertThrowsError(try resolve(2))
+    }
+
+    func testAlternateModelReadsKeepOnePinPerProcess() async throws {
+        let ax = JitterBackend()
+        let engine = CUAEngine(backend: ax) { _ in true }
+        var refs = [pid_t: ElementRef]()
+        for _ in 0..<10 {
+            for pid: pid_t in [77, 78] {
+                refs[pid] = try await engine.state(of: .pid(pid)).ref(0)
+            }
+        }
+        // B was read last. Internal updates must not evict A or B.
+        for i in 0..<10 { _ = await ax.refresh(offset: 0, sibling: "Changed \(i)") }
+        for pid: pid_t in [77, 78] {
+            let ref = try XCTUnwrap(refs[pid])
+            let report = try await engine.perform(.focus(.ref(ref)), in: .pid(pid))
+            XCTAssertEqual(report.completed, 1, report.reason ?? "")
+        }
+    }
+
+    func testNinthPinnedProcessEvictsOldestPinEvenAfterLookup() throws {
+        var history = ElementHistory<Int>()
+        let field = UIElementInfo(index: 0, role: "AXTextField")
+        func read(_ pid: pid_t) -> AppState {
+            let version = history.update(pid: pid, process: nil, window: 12, handles: [42], elements: [field])
+            history.pin(version)
+            return AppState(app: AppSummary(pid: pid, bundleID: nil, name: "Editor"),
+                            windowTitle: "Test", stateVersion: version, elements: [field])
+        }
+        func resolve(_ state: AppState) throws -> Int {
+            try history.index(state.ref(0), in: state, process: nil, window: 12, handles: [42])
+        }
+        let states = (1...8).map { read(pid_t($0)) }
+        history.retire()
+        for pid: pid_t in 20...30 {
+            _ = history.update(pid: pid, process: nil, window: 12, handles: [42], elements: [field])
+        }
+        XCTAssertEqual(try resolve(states[0]), 0)
+        let ninth = read(9)
+        history.retire()
+        XCTAssertThrowsError(try resolve(states[0]))
+        for state in states.dropFirst() { XCTAssertEqual(try resolve(state), 0) }
+        XCTAssertEqual(try resolve(ninth), 0)
     }
 }

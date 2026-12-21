@@ -140,6 +140,13 @@ final class SyntheticMic: AudioIO, @unchecked Sendable {
                 let tts = AppleTextToSpeech()
                 let silence = Data(count: 640)
                 for phrase in phrases {
+                    // "<pause 3>" in the script: 3 s of room tone (lets quiet-time work such as session rotation run).
+                    if phrase.hasPrefix("<pause"), let n = Double(phrase.dropFirst(6).dropLast().trimmingCharacters(in: .whitespaces)) {
+                        log.write("——— 停顿 \(n) 秒")
+                        let end = Date().addingTimeInterval(n)
+                        while Date() < end, !Task.isCancelled { cont.yield(silence); try? await Task.sleep(nanoseconds: 20_000_000) }
+                        continue
+                    }
                     let speech = await Self.render(phrase, tts)
                     for _ in 0..<25 { cont.yield(silence); try? await Task.sleep(nanoseconds: 20_000_000) }
                     log.write("——— 合成麦克风说：「\(phrase)」")

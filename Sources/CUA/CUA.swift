@@ -16,6 +16,16 @@ public struct AppSummary: Codable, Sendable {
         self.name = name
         self.isActive = isActive
     }
+
+    /// A relay and the approval UI can live in separate processes.
+    func requireExternalTarget() throws {
+        let bundle = bundleID?.lowercased() ?? ""
+        guard pid > 0, pid != getpid(),
+              bundle.isEmpty || bundle != Bundle.main.bundleIdentifier?.lowercased(),
+              bundle != "dev.updraft", !bundle.hasPrefix("dev.updraft."),
+              !["updraft", "updraft-cua-mcp", "updraft-demo"].contains(name.lowercased())
+        else { throw CUAError.failure("禁止向 Updraft 自身或无效进程派发操作") }
+    }
 }
 
 public struct UISelector: Codable, Sendable {

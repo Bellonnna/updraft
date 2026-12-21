@@ -39,11 +39,20 @@ struct ElementHistory<Handle: Equatable> {
     }
     private var version = UInt64.random(in: 1 ... (1 << 52))
     private var current: Table?
-    private var pinned: UInt64?
+    private let capacity = 8
+    // Model reads refresh a process's pin. Internal lookups affect only the LRU.
+    private var pins: [(pid: pid_t, version: UInt64)] = [] // oldest pin first
     private var tables: [Table] = [] // least recently used first
 
     mutating func pin(_ version: UInt64) {
-        pinned = version
+        let entry = current?.version == version ? current : tables.first { $0.version == version }
+        guard let entry else { return }
+        pins.removeAll { $0.pid == entry.pid }
+        pins.append((entry.pid, version))
+        if pins.count > capacity {
+            let oldest = pins.removeFirst()
+            tables.removeAll { $0.version == oldest.version }
+        }
     }
 
     /// Compare against the original frames of this version, not the previous read:
@@ -82,10 +91,14 @@ struct ElementHistory<Handle: Equatable> {
 
     private mutating func archive(_ table: Table) {
         tables.removeAll { $0.version == table.version }
-        if tables.count == 8, let victim = tables.firstIndex(where: { $0.version != pinned }) {
+        tables.append(table)
+        // If all eight historical versions are pinned, a newly retired internal
+        // mapping is itself the only eligible victim.
+        if tables.count > capacity, let victim = tables.firstIndex(where: { candidate in
+            !pins.contains { $0.version == candidate.version }
+        }) {
             tables.remove(at: victim)
         }
-        tables.append(table)
     }
 
     mutating func index(_ ref: ElementRef, in state: AppState, process: AXProcessIdentity?,
