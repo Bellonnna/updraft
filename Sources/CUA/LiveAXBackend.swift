@@ -365,7 +365,7 @@ public actor LiveAXBackend: AXBackend {
                 let full = values[selected ? 14 : 3]
                 if selected, text.isEmpty, current.selectionRange?.length == 0 { return true }
                 guard let value = full as? String ?? (full as? NSNumber)?.stringValue else { return nil }
-                return value == text
+                return selected ? TextSelection.equals(value, text) : value == text
             case .exists(let selector), .gone(let selector):
                 guard let root = try focused(kAXFocusedWindowAttribute, pid: pid) else { return nil }
                 guard let found = try search(root, selector: selector) else { return nil }
@@ -443,20 +443,25 @@ public actor LiveAXBackend: AXBackend {
         let values = try attributes(node, [key, kAXRoleAttribute, kAXSubroleAttribute, kAXSelectedTextRangeAttribute])
         guard values[1] as? String != "AXSecureTextField", values[2] as? String != "AXSecureTextField" else { return false }
         if selected, text.isEmpty, selectionRange(values[3])?.length == 0 { return true }
-        let value = values[0]
-        return (value as? String ?? (value as? NSNumber)?.stringValue) == text
+        let value = values[0] as? String ?? (values[0] as? NSNumber)?.stringValue
+        return selected ? TextSelection.equals(value, text) : value == text
     }
 
     public func selectionMatches(_ ref: ElementRef, pid: pid_t, text: String) async throws -> Bool {
+        try await verifiedSelection(ref, pid: pid, text: text) != nil
+    }
+
+    public func verifiedSelection(_ ref: ElementRef, pid: pid_t, text: String) async throws -> String? {
         touch(pid)
         let (node, prior) = try lookup(ref, pid: pid)
         guard !prior.isSecure, let expected = lastSelection, expected.ref == ref else { throw CUAError.stale }
         let values = try attributes(node, [kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute,
                                            kAXRoleAttribute, kAXSubroleAttribute])
         guard values[2] as? String == prior.role, values[3] as? String == prior.subrole else { throw CUAError.stale }
-        guard selectionRange(values[0]) == expected.range else { return false }
+        guard selectionRange(values[0]) == expected.range else { return nil }
         // Some AX implementations return no value for a zero-length selection.
-        return (values[1] as? String ?? "") == text
+        let actual = values[1] as? String ?? ""
+        return TextSelection.equals(actual, text) ? actual : nil
     }
 
     // The only cross-actor use of these immutable CF handles is notification registration.
@@ -489,17 +494,26 @@ public actor LiveAXBackend: AXBackend {
             return node
         }
         switch action {
-        case .typeText, .pressKey:
+        case .typeText, .pressKey, .typeTextAt, .pressKeyAt:
+            let prior: UIElementInfo?
+            if case .ref(let ref) = action.keyboardTarget {
+                prior = try lookup(ref, pid: pid).1
+            } else {
+                prior = snapshot.state.elements.first(where: \.focused)
+            }
+            let focusChanged = CUAError.failure("键盘输入焦点已变化，请重新确认目标")
+            if action.keyboardTarget != nil, prior == nil { throw focusChanged }
             var first = true
             try InputEvents.postKeyboard(action, pid: pid, windowReady: {
                 guard let current = try window(pid) else { return false }
-                guard current == snapshot.window else { throw CUAError.stale }
-                if let focused = snapshot.state.elements.first(where: \.focused) {
-                    let ref = snapshot.state.ref(focused.index)
-                    // The value changes after each chunk. Validate the original contents once,
-                    // and the focused handle before every key-down.
-                    let expected = try first ? validated(ref) : lookup(ref, pid: pid).0
-                    guard try hasFocus(expected, pid: pid) else { throw CUAError.stale }
+                guard current == snapshot.window else { throw focusChanged }
+                if let prior {
+                    let node = snapshot.handles[prior.index]
+                    guard try hasFocus(node, pid: pid) else { throw focusChanged }
+                    if first {
+                        let now = try currentInfo(attributes(node, Self.fields), prior: prior)
+                        try InputEvents.checkKeyboardFocus(now, prior: prior, target: action.keyboardTarget)
+                    }
                 }
                 first = false
                 return true

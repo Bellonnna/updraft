@@ -141,7 +141,22 @@ public enum CUAAction: Codable, Sendable {
     case selectText(ElementTarget?, String, occurrence: Int = 1, before: Bool = false, after: Bool = false)
     case click(CGPoint, button: MouseButton = .left, count: Int = 1)
     case typeText(String), pressKey(String), scroll(dx: Int32, dy: Int32)
+    case typeTextAt(ElementTarget, String), pressKeyAt(ElementTarget, String)
     case drag(from: CGPoint, to: CGPoint), axAction(ElementRef, name: String)
+
+    var keyboardTarget: ElementTarget? {
+        switch self {
+        case .typeTextAt(let target, _), .pressKeyAt(let target, _): target
+        default: nil
+        }
+    }
+
+    var isKeyboard: Bool {
+        switch self {
+        case .typeText, .pressKey, .typeTextAt, .pressKeyAt: true
+        default: false
+        }
+    }
 }
 
 public enum Expectation: Codable, Sendable {
@@ -161,6 +176,7 @@ public struct ActStep: Codable, Sendable {
 }
 
 public struct StepTiming: Codable, Sendable {
+    public internal(set) var selectedText: String?
     public var dispatchMs: Double = 0
     public var effectMs: Double = 0
     public var probeCount = 0
@@ -216,6 +232,8 @@ public protocol AXBackend: Sendable {
     func textEquals(_ ref: ElementRef, pid: pid_t, text: String, selected: Bool) async throws -> Bool
     /// Verify the just-dispatched selection, including the precise range if available.
     func selectionMatches(_ ref: ElementRef, pid: pid_t, text: String) async throws -> Bool
+    /// Actual AXSelectedText after verifying the selection, or nil while pending.
+    func verifiedSelection(_ ref: ElementRef, pid: pid_t, text: String) async throws -> String?
 }
 
 public extension AXBackend {
@@ -231,6 +249,9 @@ public extension AXBackend {
     }
     func selectionMatches(_ ref: ElementRef, pid: pid_t, text: String) async throws -> Bool {
         try await textEquals(ref, pid: pid, text: text, selected: true)
+    }
+    func verifiedSelection(_ ref: ElementRef, pid: pid_t, text: String) async throws -> String? {
+        try await selectionMatches(ref, pid: pid, text: text) ? text : nil
     }
     func probe(_ e: Expectation, pid: pid_t, hint: ElementRef?) async throws -> Bool? { nil }
     func canReuse(_ ref: ElementRef, after hint: ElementRef, pid: pid_t) async throws -> Bool { false }

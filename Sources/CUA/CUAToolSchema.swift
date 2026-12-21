@@ -107,6 +107,10 @@ public enum CUAToolSchema {
     public static func action(_ a: [String: Any]) throws -> CUAAction {
         // Models often name the payload after the action; accept the common aliases.
         let value = (a["value"] ?? a["text"] ?? a["key"] ?? a["keys"]) as? String
+        func optionalTarget() throws -> ElementTarget? {
+            let explicit = (selectorKeys + ["index", "selector"]).contains { a[$0] != nil }
+            return explicit ? try target(a) : nil
+        }
         switch a["type"] as? String {
         case "press": return .press(try target(a))
         case "focus": return .focus(try target(a))
@@ -141,9 +145,11 @@ public enum CUAToolSchema {
             return .click(try point(a), button: b, count: count)
         case "type_text":
             guard let value else { throw BadArgs(description: "type_text 需要 value") }
+            if let target = try optionalTarget() { return .typeTextAt(target, value) }
             return .typeText(value)
         case "press_key":
             guard let value else { throw BadArgs(description: "press_key 需要 value，如 cmd+s") }
+            if let target = try optionalTarget() { return .pressKeyAt(target, value) }
             return .pressKey(value)
         case "scroll":
             return .scroll(dx: Int32((a["dx"] as? NSNumber)?.intValue ?? 0), dy: Int32((a["dy"] as? NSNumber)?.intValue ?? 0))
@@ -223,6 +229,9 @@ public enum CUAToolSchema {
         for (i, t) in r.timings.enumerated() {
             lines.append(String(format: "  步骤%d dispatch=%.2fms effect=%.2fms verifyMs=%.2f probeCount=%d fullReads=%d",
                                 i + 1, t.dispatchMs, t.effectMs, t.verifyMs, t.probeCount, t.fullReads))
+            if let text = t.selectedText, !text.isEmpty {
+                lines.append("  实际选中 \(String(text.prefix(160)).debugDescription)" + (text.count > 160 ? "…" : ""))
+            }
         }
         if !r.diff.added.isEmpty { lines.append("新增：" + r.diff.added.joined(separator: "；")) }
         if !r.diff.removed.isEmpty { lines.append("消失：" + r.diff.removed.joined(separator: "；")) }

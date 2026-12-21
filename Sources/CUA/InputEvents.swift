@@ -42,10 +42,22 @@ enum InputEvents {
     }
 
     static func checkKeyboardSafety(_ action: CUAAction, secure: Bool) throws {
-        guard secure else { return }
-        switch action {
-        case .typeText, .pressKey: throw Failure.secureInput
-        default: break
+        if secure && action.isKeyboard { throw Failure.secureInput }
+    }
+
+    /// Typing and autocorrection can change the value and geometry between
+    /// approval and dispatch. Check identity and any requested selector instead.
+    static func checkKeyboardFocus(_ current: UIElementInfo, prior: UIElementInfo? = nil,
+                                   target: ElementTarget?) throws {
+        guard !current.isSecure else { throw Failure.secureInput }
+        guard current.enabled else { throw CUAError.failure("键盘输入目标不可用") }
+        if let prior {
+            guard prior.role == current.role, prior.subrole == current.subrole,
+                  prior.identifier == current.identifier, prior.label == current.label, prior.url == current.url
+            else { throw CUAError.failure("键盘输入目标已变化，请重新确认焦点") }
+        }
+        if case .selector(let selector) = target, !selector.matches(current) {
+            throw CUAError.failure("当前焦点不匹配 selector，请先聚焦目标元素")
         }
     }
 
@@ -61,10 +73,10 @@ enum InputEvents {
             try sendKey(code, flags: flags, text: text, action: action, pid: pid, secure: secure, post: post)
         }
         switch action {
-        case .pressKey(let combo):
+        case .pressKey(let combo), .pressKeyAt(_, let combo):
             let key = try parse(combo)
             try send(key.code, flags: key.flags)
-        case .typeText(let text):
+        case .typeText(let text), .typeTextAt(_, let text):
             for chunk in try unicodeChunks(text) {
                 try send(0, text: chunk)
             }

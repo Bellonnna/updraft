@@ -110,7 +110,7 @@ public actor CUAEngine {
             app = try resolve(target)
             limit = lastRead.flatMap { $0.pid == app.pid ? max(300, $0.limit) : nil } ?? 300
             try Task.checkCancellation()
-            first = try await backend.read(app, maxElements: limit)
+            first = try await readForAction(steps[0].action, app: app, limit: limit)
         } catch {
             report.failedIndex = 0
             report.reason = String(describing: error)
@@ -131,7 +131,9 @@ public actor CUAEngine {
                     }
                     if !reusable {
                         report.timings[report.completed - 1].fullReads += 1
-                        latest = try await backend.read(app, maxElements: limit)
+                        latest = try await readForAction(step.action, app: app, limit: limit) {
+                            report.timings[report.completed - 1].fullReads += 1
+                        }
                         dirty = false
                     }
                 }
@@ -181,7 +183,8 @@ public actor CUAEngine {
                             }
                             if let text = checkSelection, let ref = plan.ref {
                                 timing.probeCount += 1
-                                if try await backend.selectionMatches(ref, pid: app.pid, text: text) {
+                                if let actual = try await backend.verifiedSelection(ref, pid: app.pid, text: text) {
+                                    timing.selectedText = actual
                                     checkSelection = nil
                                 } else {
                                     guard ContinuousClock.now < deadline else { throw CUAError.failure("选区校验失败") }
@@ -212,7 +215,12 @@ public actor CUAEngine {
                     report.completed += 1
                 } catch {
                     report.failedIndex = report.completed
-                    report.reason = String(describing: error)
+                    if case CUAError.stale = error, step.action.isKeyboard, step.action.explicitRef == nil {
+                        // A partial Unicode post is possible. Never replay the key or text.
+                        report.reason = "键盘输入期间焦点或窗口已变化，请检查当前状态"
+                    } else {
+                        report.reason = String(describing: error)
+                    }
                 }
                 sink.finish()
                 await stop()
@@ -239,6 +247,18 @@ public actor CUAEngine {
         return report
     }
 
+    private func readForAction(_ action: CUAAction, app: AppSummary, limit: Int,
+                               onRetry: () -> Void = {}) async throws -> AppState {
+        do { return try await backend.read(app, maxElements: limit) }
+        catch CUAError.stale where action.isKeyboard && action.explicitRef == nil {
+            // Editing may invalidate a child mid-walk. Only retry this read, before any write.
+            try Task.checkCancellation()
+            onRetry()
+            do { return try await backend.read(app, maxElements: limit) }
+            catch CUAError.stale { throw CUAError.failure("窗口正在变化，无法确认当前键盘焦点") }
+        }
+    }
+
     // Use only the post-dispatch snapshot already read for verification or diff.
     private static func closestLabel(for expectation: Expectation, in state: AppState) -> String? {
         var selector: UISelector
@@ -258,7 +278,7 @@ public actor CUAEngine {
             case .valueEquals(_, let text):
                 guard !element.isSecure, element.value == String(text.prefix(160)) else { continue }
             case .selectedTextEquals(_, let text):
-                guard !element.isSecure, element.selectedText == String(text.prefix(60)) ||
+                guard !element.isSecure, TextSelection.equals(element.selectedText, String(text.prefix(60))) ||
                         (text.isEmpty && element.selectionRange?.length == 0) else { continue }
             default: break
             }
@@ -317,7 +337,7 @@ public actor CUAEngine {
     private func prepare(_ action: CUAAction, state s: AppState) async throws -> Plan {
         // Reject before passing text to preflight. The live event path checks again at key-down.
         switch action {
-        case .typeText, .pressKey:
+        case .typeText, .pressKey, .typeTextAt, .pressKeyAt:
             try InputEvents.checkKeyboardSafety(action, secure: await backend.secureInputEnabled())
         case .click, .drag, .scroll:
             try InputEvents.checkPointerSafety(frontmost: await backend.isFrontmost(pid: s.pid))
@@ -342,6 +362,23 @@ public actor CUAEngine {
             }
             guard element.enabled else { throw CUAError.failure("目标不可用") }
             return element
+        }
+        func keyboardFocus() throws -> UIElementInfo? {
+            let focused: UIElementInfo?
+            if case .ref(let ref) = action.keyboardTarget {
+                let explicit = try resolveElement(.ref(ref))
+                guard explicit.focused else { throw CUAError.failure("请先聚焦指定的键盘输入目标") }
+                focused = explicit
+            } else {
+                focused = s.elements.first(where: \.focused)
+            }
+            if case .selector = action.keyboardTarget, focused == nil {
+                throw CUAError.failure("没有匹配 selector 的焦点，请先聚焦目标元素")
+            }
+            if let focused {
+                try InputEvents.checkKeyboardFocus(focused, target: action.keyboardTarget)
+            }
+            return focused
         }
         func plan(_ kind: String, _ resolved: CUAAction, _ e: UIElementInfo? = nil,
                   text: String? = nil, label: String? = nil) -> Plan {
@@ -389,10 +426,12 @@ public actor CUAEngine {
                 return press
             }
             return plan("click", action, hit)
-        case .pressKey(let combo):
+        case .pressKey(let combo), .pressKeyAt(_, let combo):
             let canonical = try InputEvents.canonicalCombo(combo)
-            return plan("press_key", .pressKey(canonical), s.elements.first(where: \.focused), text: canonical)
-        case .typeText(let value): return plan("type", action, s.elements.first(where: \.focused), text: value)
+            let resolved = action.keyboardTarget.map { CUAAction.pressKeyAt($0, canonical) } ?? .pressKey(canonical)
+            return try plan("press_key", resolved, keyboardFocus(), text: canonical)
+        case .typeText(let value), .typeTextAt(_, let value):
+            return try plan("type", action, keyboardFocus(), text: value)
         case .scroll: return plan("scroll", action)
         case .drag(let from, let to):
             let start = try await backend.hitTest(from, pid: s.pid)
@@ -459,6 +498,7 @@ private extension CUAAction {
     var explicitRef: ElementRef? {
         switch self {
         case .press(.ref(let ref)), .focus(.ref(let ref)), .setValue(.ref(let ref), _), .axAction(let ref, _),
+             .typeTextAt(.ref(let ref), _), .pressKeyAt(.ref(let ref), _),
              .selectText(.ref(let ref), _, _, _, _):
             return ref
         default: return nil

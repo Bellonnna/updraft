@@ -3,7 +3,7 @@ import XCTest
 import UpdraftCore
 
 private actor MockAX: AXBackend {
-    enum Effect { case immediate, notification, silent, never, unsupportedPress }
+    enum Effect { case immediate, notification, silent, never, unsupportedPress, staleAfterTyping, staleDuringKey }
 
     private let effect: Effect
     private let allowCount: Int
@@ -12,6 +12,7 @@ private actor MockAX: AXBackend {
     private(set) var reads = 0
     private(set) var probes: [ElementRef?] = []
     private var version: UInt64 = 1
+    private var invalidateNextRead = false
     private var text = ""
     private(set) var selection: NSRange?
     private var selected: String? {
@@ -71,8 +72,12 @@ private actor MockAX: AXBackend {
     }
     func secureInputEnabled() async -> Bool { secureInput }
 
-    func read(_ app: AppSummary, maxElements: Int) -> AppState {
+    func read(_ app: AppSummary, maxElements: Int) throws -> AppState {
         reads += 1
+        if invalidateNextRead {
+            invalidateNextRead = false
+            throw CUAError.stale
+        }
         let editor = UIElementInfo(index: 0, role: "AXTextArea", subrole: secure ? "AXSecureTextField" : nil,
                                    value: String(text.prefix(8)),
                                    identifier: "body", frame: CGRect(x: 0, y: 100, width: 200, height: 200),
@@ -124,9 +129,21 @@ private actor MockAX: AXBackend {
             guard ref == ElementRef(index: 0, stateVersion: version) else { throw CUAError.stale }
             selection = try TextSelection.range(in: text, text: needle, occurrence: occurrence,
                                                 before: before, after: after)
-        case .click, .press(.ref), .focus(.ref), .pressKey, .typeText: break
+        case .typeText(let value), .typeTextAt(_, let value):
+            if effect == .staleAfterTyping {
+                load(value)
+                version += 1
+                invalidateNextRead = true
+            }
+        case .pressKey, .pressKeyAt:
+            if effect == .staleDuringKey { throw CUAError.stale }
+        case .click, .press(.ref), .focus(.ref): break
         default: throw CUAError.failure("Unexpected or unresolved mock action")
         }
+    }
+
+    func verifiedSelection(_ ref: ElementRef, pid: pid_t, text: String) -> String? {
+        textEquals(ref, pid: pid, text: text, selected: true) ? selected : nil
     }
 
     func textEquals(_ ref: ElementRef, pid: pid_t, text: String, selected: Bool) -> Bool {
@@ -143,7 +160,7 @@ private actor MockAX: AXBackend {
         case .never: return false
         default:
             if ref.index == 1 { return text == "unfocused" }
-            return ref.index == 0 && text == (selected ? self.selected ?? self.text : self.text)
+            return ref.index == 0 && (selected ? TextSelection.equals(self.selected ?? self.text, text) : self.text == text)
         }
     }
 }
@@ -179,6 +196,69 @@ final class EngineTests: XCTestCase {
         let checks = await ax.focusChecks, approvals = await ax.approvals
         XCTAssertEqual(checks, [ElementRef(index: 0, stateVersion: 1)])
         XCTAssertEqual(approvals.map(\.kind), ["focus", "type", "press_key"])
+    }
+
+    func testBackgroundKeyboardRefreshesAfterTypingWithAndWithoutSelector() async throws {
+        let selector = ["role": "AXTextArea"]
+        let batches: [[[String: Any]]] = [
+            [["type": "click", "index": 0, "version": 1],
+             ["type": "type_text", "value": "Updraft 对比测试"], ["type": "press_key", "value": "return"]],
+            [["type": "press_key", "value": "return", "selector": selector],
+             ["type": "type_text", "value": "Hello", "selector": selector],
+             ["type": "press_key", "value": "return", "selector": selector]]
+        ]
+        for batch in batches {
+            let ax = MockAX(.staleAfterTyping)
+            await ax.background()
+            let engine = ax.engine()
+            let report = await engine.act(try CUAToolSchema.steps(batch), in: app)
+            XCTAssertEqual(report.completed, 3, report.reason ?? "")
+            XCTAssertEqual(report.timings.map(\.fullReads), [1, 2, 0])
+            for type in ["press_key", "type_text"] {
+                let stale = try CUAToolSchema.action(["type": type, "value": "return", "index": 0, "version": 1])
+                let rejected = await engine.act([ActStep(stale)], in: app)
+                XCTAssertTrue(rejected.reason?.contains("编号已过期") == true)
+                let wrong = try CUAToolSchema.action(["type": type, "value": "return", "selector": ["role": "AXButton"]])
+                let mismatch = await engine.act([ActStep(wrong)], in: app)
+                XCTAssertTrue(mismatch.reason?.contains("selector") == true)
+            }
+            let writes = await ax.writes
+            XCTAssertEqual(writes.count, 3)
+        }
+    }
+
+    func testKeyboardAllowsEditingButRejectsChangedIdentityAndNeverReplays() async {
+        let prior = UIElementInfo(index: 1, role: "AXTextArea", value: "", identifier: "body", focused: true)
+        let current = UIElementInfo(index: 2, role: "AXTextArea", value: "Hello", identifier: "body",
+                                    frame: CGRect(x: 0, y: 10, width: 200, height: 200), focused: true)
+        XCTAssertNoThrow(try InputEvents.checkKeyboardFocus(current, prior: prior, target: .selector(editor)))
+        let other = UIElementInfo(index: 1, role: "AXTextArea", identifier: "other", focused: true)
+        XCTAssertThrowsError(try InputEvents.checkKeyboardFocus(other, prior: prior, target: nil))
+        let ax = MockAX(.staleDuringKey)
+        let report = await ax.engine().act([ActStep(.pressKey("return"))], in: app)
+        XCTAssertTrue(report.reason?.contains("焦点") == true)
+        let writes = await ax.writes
+        XCTAssertEqual(writes.count, 1)
+    }
+
+    func testSelectTextPrefersExactThenVerifiesActualCapitalization() async throws {
+        let ax = MockAX(), engine = ax.engine()
+        let prefix = "中文🌊"
+        await ax.load(prefix + "Hello world")
+        let step = ActStep(.selectText(nil, "hello world"),
+                           expect: .selectedTextEquals(editor, "hello world"), timeoutMs: 0)
+        let report = await engine.act([step], in: app)
+        XCTAssertEqual(report.completed, 1, report.reason ?? "")
+        XCTAssertEqual(report.timings.first?.selectedText, "Hello world")
+        XCTAssertTrue(CUAToolSchema.reportText(report, total: 1).contains("实际选中 \"Hello world\""))
+        let selection = await ax.selection
+        XCTAssertEqual(selection, NSRange(location: prefix.utf16.count, length: 11))
+        let source = "Hello hello HELLO"
+        XCTAssertEqual(try TextSelection.range(in: source, text: "hello", occurrence: 1, before: false, after: false),
+                       NSRange(location: 6, length: 5))
+        XCTAssertEqual(try TextSelection.range(in: source, text: "hello", occurrence: 3, before: false, after: true),
+                       NSRange(location: 17, length: 0))
+        XCTAssertFalse(TextSelection.equals("Hello world!", "hello world"))
     }
 
     func testBackgroundPressFallbackReauthorizesAndVerifiesExactRef() async {
