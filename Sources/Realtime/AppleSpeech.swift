@@ -79,7 +79,9 @@ public final class AppleTextToSpeech: TextToSpeech, @unchecked Sendable {
     /// Picks the best installed voice for the language (premium > enhanced > default).
     public init(language: String = "zh-CN", rate: Float = AVSpeechUtteranceDefaultSpeechRate * 1.08) {
         let candidates = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == language }
-        voice = candidates.max { $0.quality.rawValue < $1.quality.rawValue } ?? AVSpeechSynthesisVoice(language: language)
+        // Settings → 语音 → 朗读声音 stores an identifier; empty means "best installed voice".
+        let chosen = UserDefaults.standard.string(forKey: "voiceIdentifier").flatMap { $0.isEmpty ? nil : AVSpeechSynthesisVoice(identifier: $0) }
+        voice = chosen ?? candidates.max { $0.quality.rawValue < $1.quality.rawValue } ?? AVSpeechSynthesisVoice(language: language)
         self.rate = rate
     }
 

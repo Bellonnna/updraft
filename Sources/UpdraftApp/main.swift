@@ -26,6 +26,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var controller: InteractionController?
     private var hotkey: HotKey?
     private var toggleItem: NSMenuItem!
+    private var statusLine: NSMenuItem!
+    private var pauseItem: NSMenuItem!
+    private var tasksMenu = NSMenu()
+    private var modelLabel = "未连接模型"
+    private var paused = false
+    private var onboarding: OnboardingWindowController?
+    private var active = false { didSet { refreshStatus() } }
     private var wakeListener: Task<Void, Never>?
     private var voiceListener: Task<Void, Never>?
     /// `--selftest`: scripted synthetic speech through the real controller, muted, logged to selftest.log.
@@ -51,6 +58,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        // Design review: render app windows offscreen to PNG (light + dark), then exit.
+        if let i = CommandLine.arguments.firstIndex(of: "--render-ui") {
+            let dir = CommandLine.arguments.dropFirst(i + 1).first.map { URL(fileURLWithPath: $0) }
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Updraft/ui")
+            let files = RenderUI.run(dir: dir)
+            AppLog(name: "render-ui", truncate: true).write("\(files.count) 张：\(dir.path)")
+            NSApp.terminate(nil)
+            return
+        }
+        if let i = CommandLine.arguments.firstIndex(of: "--render-icon"), let dir = CommandLine.arguments.dropFirst(i + 1).first {
+            let n = RenderUI.renderIconset(dir: URL(fileURLWithPath: dir))
+            AppLog(name: "render-ui", truncate: true).write("图标 \(n) 张：\(dir)")
+            NSApp.terminate(nil)
+            return
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--exec") {
             runBundledTool(Array(CommandLine.arguments[(i + 1)...]))
             return
@@ -66,7 +88,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Task { @MainActor in
                 await Permissions.requestAll()
                 Permissions.showStatus()
-                NSApp.terminate(nil)
+                NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification,
+                    object: SettingsWindowController.shared.window, queue: .main) { _ in NSApp.terminate(nil) }
             }
             return
         }
@@ -77,9 +100,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recorder = PreRollRecorder(wakeWords: .init(), voiceProcessing: echoOn)
         adapter.onStandby = { [weak self] in
             guard let self, ProcessInfo.processInfo.environment["UPDRAFT_NO_CAPTURE"] != "1" else { return }
-            Task { try? await self.startStandby(); self.toggleItem.title = "唤醒  ⌃⌥Space" }
+            Task { try? await self.startStandby(); self.active = false }
         }
         buildMenu()
+        SettingsWindowController.shared.model.onClearBuffer = { [weak self] in
+            guard let self else { return }
+            self.recorder.pause()
+            if !self.paused { Task { try? await self.startStandby() } }
+            self.overlay.toast("预录已清空")
+        }
 
         overlay.onStop = { [weak self] in self?.emergencyStop() }
         overlay.onEmergencyStop = { [weak self] in self?.emergencyStop() }
@@ -87,6 +116,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkey = HotKey(keyCode: kVK_Space, modifiers: controlKey | optionKey, id: 1) { [weak self] in self?.toggle() }
         if hotkey == nil { overlay.toast("⌃⌥空格 热键注册失败，请用菜单栏唤醒") }
 
+        if OnboardingWindowController.needed && !selftest {
+            onboarding = OnboardingWindowController(settings: SettingsWindowController.shared.model)
+            onboarding?.show()
+        }
         Task { await self.boot() }
     }
 
@@ -145,18 +178,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        vision: RecorderVision(recorder: recorder, includeH264: ((provider as? LoggingProvider)?.base ?? provider) is MossLiveProvider))
         await ic.start()
         appLog.write("模型：\(Self.label(provider.id))")
-        overlay.toast("Updraft 已就绪：\(Self.label(provider.id))")
+        modelLabel = Self.label(provider.id)
+        refreshStatus()
+        overlay.toast("Updraft 已就绪：\(modelLabel)")
         controller = ic
         if let log = selfTestLog, let mic = selfTestMic { await runSelfTest(log: log, mic: mic) }
     }
-
-    /// Provider ids, in menu order.
-    static let providerChoices: [(id: String, name: String)] = [
-        ("subscription", "ChatGPT 订阅（无需 Key，本机识别+朗读）"),
-        ("api", "自定义模型 API（OpenAI 兼容）"),
-        ("moss", "MOSS-Live（全双工）"),
-        ("openai", "OpenAI Realtime"),
-    ]
 
     /// The menu choice if it is usable, otherwise the first usable one. Without any key this is the
     /// ChatGPT subscription through the local Codex app-server.
@@ -230,33 +257,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
-    @objc func setCustomAPI() {
-        let d = UserDefaults.standard
-        let alert = NSAlert()
-        alert.messageText = "自定义模型 API（OpenAI 兼容）"
-        alert.informativeText = "例：https://api.deepseek.com/v1 + deepseek-chat；本地 Ollama：http://localhost:11434/v1。Key 存在钥匙串。"
-        let stack = NSStackView(frame: NSRect(x: 0, y: 0, width: 340, height: 120))
-        stack.orientation = .vertical
-        let base = NSTextField(string: d.string(forKey: "llmBaseURL") ?? "")
-        base.placeholderString = "Base URL"
-        let model = NSTextField(string: d.string(forKey: "llmModel") ?? "")
-        model.placeholderString = "模型名"
-        let key = NSSecureTextField(string: "")
-        key.placeholderString = "API Key（留空表示不改）"
-        let images = NSButton(checkboxWithTitle: "模型支持图片", target: nil, action: nil)
-        images.state = d.bool(forKey: "llmImages") ? .on : .off
-        for v in [base, model, key, images] { stack.addArrangedSubview(v); v.widthAnchor.constraint(equalToConstant: 340).isActive = true }
-        alert.accessoryView = stack
-        alert.addButton(withTitle: "保存"); alert.addButton(withTitle: "取消")
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        d.set(base.stringValue.trimmingCharacters(in: .whitespaces), forKey: "llmBaseURL")
-        d.set(model.stringValue.trimmingCharacters(in: .whitespaces), forKey: "llmModel")
-        d.set(images.state == .on, forKey: "llmImages")
-        if !key.stringValue.isEmpty { Keychain.set("llm-api", key.stringValue) }
-        overlay.toast("已保存，重启 Updraft 生效")
-    }
-
     /// Standby keeps the local pre-roll buffer and (if allowed) on-device wake words.
     /// Wake-hit streams end on pause/transition, so re-subscribe on every standby entry.
     private func startStandby() async throws {
@@ -294,7 +294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appLog.write("唤醒(\(source))：recorder.mode=\(recorder.mode) 最新帧=\(recorder.latestRaw() != nil)")
         do { try await c.wake(source) }
         catch { appLog.write("唤醒失败：\(error)"); overlay.toast("连接实时模型失败：\(error)") }
-        toggleItem.title = (await c.mode == .active) ? "进入待机  ⌃⌥Space" : "唤醒  ⌃⌥Space"
+        active = await c.mode == .active
     }
 
     // MARK: Actions
@@ -308,7 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await wake(.hotkey)
                 return
             }
-            toggleItem.title = (await c.mode == .active) ? "进入待机  ⌃⌥Space" : "唤醒  ⌃⌥Space"
+            active = await c.mode == .active
         }
     }
 
@@ -330,47 +330,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.toast("麦克风暂时没有响应：语音唤醒不可用，可以用 ⌃⌥Space 唤醒。会每 30 秒自动重试；一直不行就在终端运行 sudo killall coreaudiod")
     }
 
-    @objc func pickEchoMode(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let mode = EchoMode(rawValue: raw) else { return }
-        EchoMode.current = mode
-        sender.menu?.items.forEach { $0.state = ($0.representedObject as? String) == raw ? .on : .off }
-        if mode.resolved != echoOn { overlay.toast("回声消除：\(mode.title)。重启 Updraft 后生效") }
-    }
-
-    @objc func pauseBuffer() {
-        recorder.pause()
-        overlay.toast("已暂停并清空本地缓冲")
-    }
-
-    @objc func showTasks() {
-        Task {
-            let ts = await hub.list(includeFinished: true).suffix(5)
-            overlay.toast(ts.isEmpty ? "没有后台任务" : ts.map { "\($0.spec.goal)：\(InteractionController.describe($0.state))" }.joined(separator: "\n"))
+    /// 暂停聆听: stop and clear the local pre-roll and wake words; resume re-arms standby.
+    @objc func togglePause() {
+        paused.toggle()
+        if paused {
+            recorder.pause()
+            overlay.toast("已暂停聆听，预录已清空")
+        } else {
+            Task { try? await startStandby(); overlay.toast("已恢复聆听") }
         }
+        refreshStatus()
     }
 
-    @objc func setMossKey() { askKey(service: "moss-live", title: "MOSS-Live API Key") }
-    @objc func setOpenAIKey() { askKey(service: "openai", title: "OpenAI API Key（Realtime）") }
+    @objc func openSettings() { SettingsWindowController.shared.show() }
 
-    @objc func chooseProvider(_ sender: NSMenuItem) {
-        guard let id = sender.representedObject as? String else { return }
-        UserDefaults.standard.set(id, forKey: "realtimeProvider")
-        for item in sender.menu?.items ?? [] { item.state = (item.representedObject as? String) == id ? .on : .off }
-        overlay.toast("已切换实时模型，重启 Updraft 生效")
-    }
-
-    private func askKey(service: String, title: String) {
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = "保存在本机钥匙串（服务名 Updraft）。"
-        let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
-        alert.accessoryView = field
-        alert.addButton(withTitle: "保存"); alert.addButton(withTitle: "取消")
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn, !field.stringValue.isEmpty {
-            Keychain.set(service, field.stringValue)
-            overlay.toast("已保存，重启 Updraft 生效")
-        }
+    @objc func showAbout() {
+        NSApp.activate()
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .applicationName: "Updraft",
+            .credits: NSAttributedString(string: "开源的 Mac 实时屏幕助手", attributes: [
+                .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize), .foregroundColor: NSColor.secondaryLabelColor]),
+        ])
     }
 
     static let bundledTools: Set<String> = ["updraft-demo", "updraft-cua-mcp"]
@@ -442,43 +422,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func buildMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "🪂"
         let menu = NSMenu()
-        toggleItem = NSMenuItem(title: "唤醒  ⌃⌥Space", action: #selector(toggle), keyEquivalent: "")
+        menu.delegate = self
+        statusLine = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        statusLine.isEnabled = false
+        menu.addItem(statusLine)
+        toggleItem = NSMenuItem(title: "唤醒", action: #selector(toggle), keyEquivalent: " ")
+        toggleItem.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(toggleItem)
-        menu.addItem(NSMenuItem(title: "后台任务", action: #selector(showTasks), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "暂停并清空本地缓冲", action: #selector(pauseBuffer), keyEquivalent: ""))
         menu.addItem(.separator())
-        let pick = NSMenu()
-        let current = UserDefaults.standard.string(forKey: "realtimeProvider") ?? "subscription"
-        for (id, name) in Self.providerChoices {
-            let item = NSMenuItem(title: name, action: #selector(chooseProvider(_:)), keyEquivalent: "")
-            item.representedObject = id
-            item.target = self
-            item.state = id == current ? .on : .off
-            pick.addItem(item)
-        }
-        let pickItem = NSMenuItem(title: "实时模型", action: nil, keyEquivalent: "")
-        pickItem.submenu = pick
-        menu.addItem(pickItem)
-        menu.addItem(NSMenuItem(title: "设置自定义模型 API…", action: #selector(setCustomAPI), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "设置 MOSS-Live Key…", action: #selector(setMossKey), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "设置 OpenAI Key…", action: #selector(setOpenAIKey), keyEquivalent: ""))
-        let echoMenu = NSMenu()
-        for mode in EchoMode.allCases {
-            let item = NSMenuItem(title: mode.title, action: #selector(pickEchoMode(_:)), keyEquivalent: "")
-            item.representedObject = mode.rawValue
-            item.target = self
-            item.state = mode == EchoMode.current ? .on : .off
-            echoMenu.addItem(item)
-        }
-        let echo = NSMenuItem(title: "回声消除", action: nil, keyEquivalent: "")
-        echo.submenu = echoMenu
-        menu.addItem(echo)
-        menu.addItem(NSMenuItem(title: "权限…", action: #selector(showPermissions), keyEquivalent: ""))
+        let tasks = NSMenuItem(title: "后台任务", action: nil, keyEquivalent: "")
+        tasks.submenu = tasksMenu
+        menu.addItem(tasks)
+        pauseItem = NSMenuItem(title: "暂停聆听", action: #selector(togglePause), keyEquivalent: "")
+        menu.addItem(pauseItem)
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ","))
+        menu.addItem(NSMenuItem(title: "关于 Updraft", action: #selector(showAbout), keyEquivalent: ""))
+        menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "退出 Updraft", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         for item in menu.items where item.action != nil && item.action != #selector(NSApplication.terminate(_:)) { item.target = self }
         statusItem.menu = menu
+        refreshStatus()
+    }
+
+    /// Menu bar icon, status line and toggle title follow the session state (spec §3.6).
+    private func refreshStatus() {
+        guard statusItem != nil else { return }
+        let symbol = paused ? "wind.circle.badge.xmark" : active ? "wind.circle.fill" : "wind.circle"
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Updraft")
+            ?? NSImage(systemSymbolName: "wind", accessibilityDescription: "Updraft")
+        image?.isTemplate = true
+        statusItem.button?.image = image
+        statusItem.button?.title = ""
+        let state = paused ? "已暂停聆听" : active ? "对话中" : "待机中"
+        statusLine.title = "\(state) · \(modelLabel)"
+        toggleItem.title = active ? "结束对话" : "唤醒"
+        pauseItem.state = paused ? .on : .off
+    }
+}
+
+extension AppDelegate: NSMenuDelegate {
+    /// Rebuild the 后台任务 submenu each time the menu opens (cheap: ≤ 8 rows).
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu !== tasksMenu else { return }
+        let hub = hub
+        Task { @MainActor in
+            let tasks = await hub.list(includeFinished: true).suffix(8)
+            tasksMenu.removeAllItems()
+            if tasks.isEmpty {
+                let none = NSMenuItem(title: "没有后台任务", action: nil, keyEquivalent: "")
+                none.isEnabled = false
+                tasksMenu.addItem(none)
+            }
+            for t in tasks.reversed() {
+                let item = NSMenuItem(title: String(t.spec.goal.prefix(40)), action: nil, keyEquivalent: "")
+                item.subtitle = InteractionController.describe(t.state)
+                item.isEnabled = false
+                tasksMenu.addItem(item)
+            }
+        }
     }
 }
 
