@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Geometry
 import QuartzCore
+import DesignSystem
 
 /// All positions, including rectangle origins, use global Quartz points.
 public enum OverlayAnnotation: Sendable {
@@ -38,7 +39,7 @@ struct EscapePair {
     private var previous: TimeInterval?
 
     mutating func register(at time: TimeInterval) -> Bool {
-        if let previous, time > previous, time - previous <= 0.45 {
+        if let previous, time > previous, time - previous <= DS.Motion.escapeInterval {
             self.previous = nil
             return true
         }
@@ -50,11 +51,17 @@ struct EscapePair {
 @MainActor
 private final class Windows {
     let hud: HUDPanel?
+    let approvals = ApprovalQueue()
+    var approvalPanel: CardPanel?
+    var toastPanel: CardPanel?
     init(showHUD: Bool) { hud = showHUD ? HUDPanel() : nil }
     var canvases: [CanvasPanel] = []
     var monitor: Any?
 
     func close() {
+        approvals.close()
+        approvalPanel?.dismiss(animated: false)
+        toastPanel?.dismiss(animated: false)
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         for canvas in canvases { canvas.orderOut(nil) }
@@ -76,7 +83,10 @@ public final class OverlayController: NSObject {
     private var glow = false
     private var pointerID: UUID?
     private var previousPoint: CGPoint?
-    private var toastID: UUID?
+    private var currentToast: ToastCard?
+    private var approval: ApprovalCard?
+    private var toastClock: ToastClock?
+    private var toastTask: Task<Void, Never>?
     private var expiry: [UUID: Task<Void, Never>] = [:]
     private var escapes = EscapePair()
 
@@ -86,12 +96,22 @@ public final class OverlayController: NSObject {
         windows = Windows(showHUD: showHUD)
         super.init()
         windows.hud?.stop = { [weak self] in self?.onStop?() }
+        windows.hud?.onMove = { [weak self] in self?.placeCards() }
+        windows.approvals.present = { [weak self] card in
+            guard let self else { return }
+            approval = card
+            card?.onResize = { [weak self] in self?.placeCards() }
+            if card == nil { windows.approvalPanel?.dismiss(animated: true) }
+            placeCards()
+        }
         rebuild()
         NotificationCenter.default.addObserver(self, selector: #selector(screenChanged(_:)),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
         // Display wake does not always post a screen-parameter change; while asleep there are no active displays.
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(screenChanged(_:)),
             name: NSWorkspace.screensDidWakeNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(accessibilityChanged),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         if AXIsProcessTrusted() {
             windows.monitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
                 guard !event.isARepeat, event.keyCode == 53 else { return }
@@ -104,6 +124,9 @@ public final class OverlayController: NSObject {
     }
 
     @objc private func screenChanged(_ notification: Notification) { rebuild() }
+    @objc private func accessibilityChanged() {
+        for canvas in windows.canvases { canvas.setGlow(glow) }
+    }
 
     private func rebuild() {
         guard let layout = try? DisplayLayout.current(), layout.layoutVersion != version else { return }
@@ -116,6 +139,7 @@ public final class OverlayController: NSObject {
             canvas.setGlow(glow)
             return canvas
         }
+        defer { placeCards() }
         guard let hud = windows.hud else { return }
         let primary = layout.quartzToAppKit(layout.primary.frame)
         let visible = NSScreen.screens.first { $0.frame == primary }?.visibleFrame ?? primary
@@ -123,7 +147,7 @@ public final class OverlayController: NSObject {
         hud.orderFrontRegardless()
     }
 
-    public func show(_ a: OverlayAnnotation, duration: TimeInterval = 6) {
+    public func show(_ a: OverlayAnnotation, duration: TimeInterval = DS.Motion.annotation) {
         guard duration > 0 else { return }
         let id = UUID()
         let origin = previousPoint
@@ -153,7 +177,7 @@ public final class OverlayController: NSObject {
         // does not repeatedly hide and re-order the same panel.
         defer { if let previous { remove(previous) } }
         agent.move(to: point, rect: rect, kind: kind, visible: isVisible,
-                   screens: windows.canvases.map(\.quartzFrame), now: now)
+                   screens: windows.canvases.map(\.quartzFrame), now: now, reduced: DS.Motion.reduced)
         guard let target = agent.target else {
             for ripple in ripples { remove(ripple) }
             return
@@ -163,7 +187,7 @@ public final class OverlayController: NSObject {
             let ripple = UUID()
             ripples.insert(ripple)
             for canvas in windows.canvases { canvas.pressRipple(ripple, at: target, landing: agent.landing) }
-            expire(ripple, after: agent.landing - now + 0.34)
+            expire(ripple, after: agent.landing - now + DS.Motion.slow)
         }
         let id = UUID()
         agentID = id
@@ -202,7 +226,7 @@ public final class OverlayController: NSObject {
         agentID = nil
         agentStep = nil
         ripples.removeAll()
-        toastID = nil
+        dismissToast(animated: false)
         for canvas in windows.canvases { canvas.clearMarks() }
     }
 
@@ -212,20 +236,67 @@ public final class OverlayController: NSObject {
         for canvas in windows.canvases { canvas.setGlow(on) }
     }
 
-    public func setHUD(_ status: HUDStatus, taskCount: Int = 0) {
-        windows.hud?.update(status, count: taskCount)
+    public func setHUD(_ status: HUDStatus, taskCount: Int = 0, detail: String? = nil) {
+        windows.hud?.update(status, count: taskCount, detail: detail)
+        placeCards()
     }
 
-    public func toast(_ text: String) {
-        guard let hud = windows.hud?.frame else { return }
-        if let toastID { remove(toastID) }
-        let id = UUID()
-        toastID = id
-        let center = CGPoint(x: hud.midX, y: hud.midY)
-        if let canvas = windows.canvases.first(where: { $0.frame.contains(center) }) {
-            canvas.toast(text, below: hud, id: id)
+    public func setAudioLevel(_ level: Float) { windows.hud?.setAudioLevel(level) }
+
+    public func requestApproval(_ r: ApprovalRequest) async -> Bool {
+        await windows.approvals.request(r)
+    }
+
+    public func toast(_ text: String, kind: ToastKind = .info) {
+        currentToast?.onHover = nil
+        let card = ToastCard(text, kind: kind)
+        currentToast = card
+        let clock = ToastClock(text: text, now: CACurrentMediaTime())
+        toastClock = clock
+        scheduleToast(after: clock.remaining)
+        card.onHover = { [weak self, weak card] inside in
+            guard let self, let card, currentToast === card else { return }
+            if inside {
+                toastTask?.cancel()
+                toastClock?.pause(at: CACurrentMediaTime())
+            } else if let delay = toastClock?.resume(at: CACurrentMediaTime()) {
+                scheduleToast(after: delay)
+            }
         }
-        expire(id, after: 3)
+        placeCards()
+    }
+
+    private func scheduleToast(after seconds: TimeInterval) {
+        toastTask?.cancel()
+        toastTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            self?.dismissToast(animated: true)
+        }
+    }
+
+    private func dismissToast(animated: Bool) {
+        toastTask?.cancel()
+        currentToast?.onHover = nil
+        currentToast = nil
+        toastClock = nil
+        windows.toastPanel?.dismiss(animated: animated)
+    }
+
+    private func placeCards() {
+        guard approval != nil || currentToast != nil,
+              let screen = (windows.hud?.screen ?? NSScreen.screens.first)?.visibleFrame else { return }
+        var anchor = windows.hud?.frame ?? CGRect(x: screen.midX, y: screen.maxY, width: 0, height: 0)
+        if let approval {
+            let panel = windows.approvalPanel ?? CardPanel()
+            windows.approvalPanel = panel
+            panel.present(approval, size: approval.cardSize, below: anchor, within: screen)
+            anchor = panel.frame
+        }
+        if let currentToast {
+            let panel = windows.toastPanel ?? CardPanel()
+            windows.toastPanel = panel
+            panel.present(currentToast, size: currentToast.cardSize, below: anchor, within: screen)
+        }
     }
 
     private func expire(_ id: UUID, after seconds: TimeInterval) {
@@ -242,7 +313,6 @@ public final class OverlayController: NSObject {
         if pointerID == id { pointerID = nil }
         if agentID == id { agentID = nil }
         ripples.remove(id)
-        if toastID == id { toastID = nil }
     }
 
     public func close() {
@@ -253,6 +323,7 @@ public final class OverlayController: NSObject {
     }
 
     deinit {
+        toastTask?.cancel()
         for task in expiry.values { task.cancel() }
         let owned = windows
         Task { @MainActor in owned.close() }

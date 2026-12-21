@@ -44,7 +44,15 @@ final class OverlayAdapter: OverlaySink, HUDSink {
         if s == .standby { onStandby?() }
     }
 
-    func toast(_ text: String) async { controller.toast(String(text.prefix(120))) }
+    func toast(_ text: String) async { controller.toast(String(text.prefix(120)), kind: Self.kind(of: text)) }
+
+    /// Interaction only passes text; infer the visual kind from it so errors and completions read at a glance.
+    nonisolated static func kind(of text: String) -> ToastKind {
+        if ["出错", "失败", "连不上", "没能", "不可用"].contains(where: text.contains) { return .error }
+        if ["超时", "已拒绝", "被拒绝"].contains(where: text.contains) { return .warning }
+        if text.hasPrefix("完成") || text.contains("已完成") { return .success }
+        return .info
+    }
 
     func showTasks(_ tasks: [TaskSnapshot]) async {
         taskCount = tasks.count
@@ -80,15 +88,38 @@ final class SpeakerAndMic: AudioIO, @unchecked Sendable {
     private let recorder: PreRollRecorder
     private let playback: any AudioPlayback
 
-    @MainActor init(recorder: PreRollRecorder) {
+    /// Input level (0...1) for the HUD meter, at most every 50 ms.
+    private let onLevel: (@MainActor (Float) -> Void)?
+
+    @MainActor init(recorder: PreRollRecorder, onLevel: (@MainActor (Float) -> Void)? = nil) {
         self.recorder = recorder
         playback = recorder.playback
+        self.onLevel = onLevel
+    }
+
+    /// 16 kHz Int16 mono chunk → 0...1 on a -50...-10 dBFS scale.
+    static func level(_ pcm: Data) -> Float {
+        let n = pcm.count / 2
+        guard n > 0 else { return 0 }
+        var sum: Double = 0
+        pcm.withUnsafeBytes { raw in
+            for v in raw.bindMemory(to: Int16.self) { let x = Double(v) / 32768; sum += x * x }
+        }
+        let db = 10 * log10(max(sum / Double(n), 1e-10))
+        return Float(min(1, max(0, (db + 50) / 40)))
     }
 
     func micStream() -> AsyncStream<Data> {
         AsyncStream { cont in
-            let t = Task { @MainActor [recorder] in
-                for await chunk in recorder.micStream() { cont.yield(chunk) }
+            let t = Task { @MainActor [recorder, onLevel] in
+                var last = ContinuousClock.now
+                for await chunk in recorder.micStream() {
+                    cont.yield(chunk)
+                    if let onLevel, last.duration(to: .now) >= .milliseconds(50) {
+                        last = .now
+                        onLevel(Self.level(chunk))
+                    }
+                }
                 cont.finish()
             }
             cont.onTermination = { _ in t.cancel() }
@@ -199,19 +230,23 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
 
 // MARK: - Trusted approval
 
-/// The only path that can approve a consequential step: a real click on a local system dialog.
+/// The only path that can approve a consequential step: a physical click on the overlay's approval card.
+/// The card ignores synthetic, accessibility and keyboard presses, so the model (or anything it drives) cannot approve.
 @MainActor
-final class AlertConfirmationUI: ConfirmationUI {
+final class OverlayConfirmationUI: ConfirmationUI {
+    private let controller: OverlayController
+    init(controller: OverlayController) { self.controller = controller }
+
     func requestApproval(taskID: TaskID, prompt: String) async -> Bool {
-        let alert = NSAlert()
-        alert.messageText = "Updraft 需要你的确认"
-        alert.informativeText = "后台任务 \(taskID)：\(prompt)"
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "允许")
-        alert.addButton(withTitle: "拒绝")
-        alert.window.level = .floating
-        NSApp.activate(ignoringOtherApps: true)
-        return alert.runModal() == .alertFirstButtonReturn
+        await controller.requestApproval(ApprovalRequest(
+            title: "请求确认", detail: prompt, source: "后台任务",
+            risk: Self.risk(of: prompt)))
+    }
+
+    /// Irreversible or outward-facing steps need press-and-hold.
+    nonisolated static func risk(of prompt: String) -> ApprovalRequest.Risk {
+        let words = ["删除", "付款", "支付", "转账", "购买", "下单", "发送", "提交", "发布", "格式化", "清空", "卸载"]
+        return words.contains(where: prompt.contains) ? .high : .normal
     }
 }
 

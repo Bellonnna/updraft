@@ -36,6 +36,16 @@ public enum DS {
 
     // MARK: Color (semantic, light/dark aware)
     public enum Color {
+        public static var clear: NSColor { .clear }
+        public static var white: NSColor { .white }
+        public static var surface: NSColor { .windowBackgroundColor }
+        public static var accent: NSColor { .controlAccentColor }
+        /// Neutral button fill on HUD/card materials (secondary actions such as 拒绝).
+        public static var secondaryFill: NSColor { NSColor.labelColor.withAlphaComponent(0.09) }
+        public static var stopBackground: NSColor { danger.withAlphaComponent(0.15) }
+        public static var highlight: NSColor { brand.withAlphaComponent(0.14) }
+        public static var cursorTail: NSColor { brand.withAlphaComponent(0.70) }
+        public static var gallery: NSColor { dynamic(light: 0xECECEC, dark: 0x1E1E1E) }
         /// Updraft teal: only for "Updraft is acting" signals (agent cursor, screen glow, listening).
         public static var brand: NSColor { dynamic(light: 0x0FA3A0, dark: 0x3BE0D2) }
         public static var brandInk: NSColor { NSColor(hex: 0x062A30) }
@@ -84,6 +94,10 @@ public enum DS {
 
     // MARK: Motion
     public enum Motion {
+        public static let cursorFlight: TimeInterval = 0.22
+        public static let cursorIdle: TimeInterval = 1.2
+        public static let annotation: TimeInterval = 6
+        public static let escapeInterval: TimeInterval = 0.45
         public static let fast: TimeInterval = 0.12
         public static let standard: TimeInterval = 0.20
         public static let slow: TimeInterval = 0.32
@@ -118,6 +132,8 @@ public enum DS {
 
     // MARK: HUD geometry
     public enum HUD {
+        public static let barWidth: CGFloat = 3
+        public static let barHeight: CGFloat = 16
         public static let height: CGFloat = 36
         public static let collapsed: CGFloat = 28
         public static let minWidth: CGFloat = 120
@@ -125,6 +141,32 @@ public enum DS {
         public static let topInset: CGFloat = 8
         public static let dot: CGFloat = 8
         public static let stopButton: CGFloat = 24
+    }
+
+    public enum Approval {
+        public static let width: CGFloat = 380
+        public static let hold: TimeInterval = 1
+        public static let timeout: TimeInterval = 120
+        public static let countdown = 10
+        public static let maxLines = 6
+    }
+
+    public enum Overlay {
+        public static let edge: CGFloat = 16
+        public static let bright: Float = 0.55
+        public static let dim: Float = 0.35
+        public static let outline: CGFloat = 1.5
+        public static let stroke: CGFloat = 3
+        public static let cursorInset: CGFloat = 14
+        public static let labelOffset: CGFloat = 28
+        public static let captionInset: CGFloat = 88
+        public static let rippleRadius: CGFloat = 11
+        public static let flashRadius: CGFloat = 10
+        public static let galleryCursor: CGFloat = 48
+        public static let scale: CGFloat = 2
+        @MainActor public static var contrast: CGFloat {
+            NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 2 : 1
+        }
     }
 }
 

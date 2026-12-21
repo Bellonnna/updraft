@@ -1,12 +1,13 @@
 import Foundation
 import CoreGraphics
+import DesignSystem
 
 /// All geometry stays in Quartz points until a canvas renders the flight.
 struct AgentCursor {
     enum Style { case dot, press, typing }
-    static let flight: TimeInterval = 0.22
-    static let idle: TimeInterval = 1.2
-    static let fade: TimeInterval = 0.18
+    static let flight = DS.Motion.cursorFlight
+    static let idle = DS.Motion.cursorIdle
+    static let fade = DS.Motion.standard
 
     private(set) var target: CGPoint?
     private(set) var style: Style = .dot
@@ -14,7 +15,7 @@ struct AgentCursor {
     private(set) var landing: TimeInterval = 0
 
     mutating func move(to point: CGPoint?, rect: CGRect?, kind: String, visible: Bool,
-                       screens: [CGRect], now: TimeInterval) {
+                       screens: [CGRect], now: TimeInterval, reduced: Bool = false) {
         guard visible else { self = Self(); return }
         switch kind {
         case "press", "click", "axAction": style = .press
@@ -30,7 +31,8 @@ struct AgentCursor {
             let parts = screens.map { rect.intersection($0) }.filter { !$0.isEmpty }
             target = parts.max { $0.width * $0.height < $1.width * $1.height }.map { part in
                 if style == .typing {
-                    return CGPoint(x: min(part.midX, part.minX + 14), y: min(part.midY, part.minY + 14))
+                    return CGPoint(x: min(part.midX, part.minX + DS.Overlay.cursorInset),
+                                   y: min(part.midY, part.minY + DS.Overlay.cursorInset))
                 }
                 return CGPoint(x: part.midX, y: part.midY)
             }
@@ -38,7 +40,7 @@ struct AgentCursor {
             target = nil
         }
         guard target != nil else { self = Self(); return }
-        landing = previous == nil || previous == target ? now : now + Self.flight
+        landing = reduced || previous == nil || previous == target ? now : now + Self.flight
         fadeAt = now + Self.idle
     }
 

@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import Overlay
 
 /// `Updraft.app --args --render-ui [dir]`: renders every app window pane offscreen in light and dark appearance to PNG
 /// (2x), for design review without screen-recording permission. Default dir: ~/Library/Logs/Updraft/ui.
@@ -21,6 +22,8 @@ enum RenderUI {
                 if render(view, appearance: appearance, to: url) { out.append(url) }
             }
         }
+        // HUD, toasts, approval cards and cursors, light and dark.
+        if let overlay = try? OverlayGallery.render(to: dir.appendingPathComponent("overlay")) { out += overlay }
         return out
     }
 
