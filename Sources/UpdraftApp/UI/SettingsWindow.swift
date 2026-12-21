@@ -113,6 +113,8 @@ final class SettingsModel {
         }
     }
     var loginError: String?
+    /// Soft chime when a delegated task's result card appears (never during calls).
+    var noticeSound: Bool { didSet { d.set(noticeSound, forKey: "noticeSound"); markRestart() } }
 
     // Permissions
     private(set) var permissions: [Permissions.Item] = []
@@ -139,6 +141,7 @@ final class SettingsModel {
         echoMode = EchoMode.current
         voiceID = d.string(forKey: "voiceIdentifier") ?? ""
         launchAtLogin = SMAppService.mainApp.status == .enabled
+        noticeSound = d.object(forKey: "noticeSound") as? Bool ?? true
         // Nothing chosen yet: show what the app will actually use (first ready, full duplex first).
         if provider.isEmpty { provider = providerChoices.first(where: \.ready)?.id ?? "subscription" }
         refresh()
@@ -331,6 +334,9 @@ private struct GeneralPane: View {
                 }
             }
             Section {
+                Toggle("完成时轻声提示", isOn: $model.noticeSound)
+                Text("你在忙别的时，后台任务的结果会以一张卡片出现，点一下就听完整结果；离开时先攒着，回来再给你看。通话中不出声。")
+                    .font(.dsCaption).foregroundStyle(.secondary)
                 LabeledContent("工作区") {
                     Button("在访达中显示") {
                         NSWorkspace.shared.activateFileViewerSelecting([Self.workspace])

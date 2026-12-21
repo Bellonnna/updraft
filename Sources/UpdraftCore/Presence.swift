@@ -75,7 +75,7 @@ public enum ActDecision: Equatable, Sendable {
     case go
     /// Do it now, then put the user's front app (and pointer, for `.pointer`) back where they were.
     case goThenRestore
-    /// The user is using the computer: wait until they pause (or lend the screen), don't take it.
+    /// The user is using the computer: don't take the screen (not even in a short pause); retry once they are away.
     case waitForUser(reason: String)
     /// Not possible in this state; stop this step and try again later.
     case pause(reason: String)
@@ -95,7 +95,7 @@ public enum ActPolicy {
         case (_, .away):
             return .goThenRestore
         case (_, .busy):
-            return .waitForUser(reason: "用户正在用电脑，这一步需要\(need == .pointer ? "鼠标" : "前台窗口")，等用户停下或同意借用屏幕后再做")
+            return .waitForUser(reason: "用户正在用电脑，这一步需要\(need == .pointer ? "鼠标" : "前台窗口")：先做不需要界面的部分，用户离开电脑几分钟后再试")
         case (_, .inCall):
             return .pause(reason: "用户正在通话或开会，屏幕可能在共享，这一步需要\(need == .pointer ? "鼠标" : "前台窗口")，通话结束后再做")
         }
