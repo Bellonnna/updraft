@@ -95,7 +95,11 @@ final class MCPServer: @unchecked Sendable {
             let (text, isError) = await call(name, args)
             var content: [[String: Any]] = [["type": "text", "text": text]]
             if !isError, let shot = await screenshotIfAsked(name, args) {
-                content.append(["type": "text", "text": "截图窗口：\(shot.windowTitle ?? "（无标题）")" + (shot.windowID.map { " #\($0)" } ?? "")])
+                var label = "截图窗口：\(shot.windowTitle ?? "（无标题）")" + (shot.windowID.map { " #\($0)" } ?? "")
+                if shot.isThumbnail {
+                    label += "\n注意：这个窗口在台前调度侧栏里，系统只渲染了缩略图，画面看不清；请以上面的元素树为准（元素树是完整的），不要根据图片推断坐标。"
+                }
+                content.append(["type": "text", "text": label])
                 content.append(["type": "image", "mimeType": "image/jpeg", "data": shot.jpeg.base64EncodedString()])
             }
             reply(id, result: ["content": content, "isError": isError])

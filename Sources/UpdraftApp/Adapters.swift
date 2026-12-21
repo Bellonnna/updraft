@@ -287,7 +287,8 @@ final class RecorderVision: VisionSource, @unchecked Sendable {
             throw CUAError.failure("\(b) 在敏感应用名单中，不截图")
         }
         let shot = try await recorder.shot(.window(pid: target.processIdentifier))
-        return try keep(shot, what: "\(target.localizedName ?? app) 的窗口")
+        let note = shot.note.map { "（\($0)；需要细节可用 quick_state 读这个应用的元素树）" } ?? ""
+        return try keep(shot, what: "\(target.localizedName ?? app) 的窗口\(note)")
     }
 
     private func keep(_ shot: VisionShot, what: String) throws -> LookShot {
