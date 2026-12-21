@@ -300,8 +300,10 @@ public actor LiveAXBackend: AXBackend {
         } ?? false
         if !sameMapping { version &+= 1 }
         if snapshot?.state.pid != app.pid || snapshot?.window != root { windowID &+= 1 }
+        let number = root.flatMap(WindowChoice.number)
         let state = AppState(app: app, windowTitle: title, stateVersion: version, elements: elements,
-                             readMs: start.duration(to: .now).millisecondsDouble, truncated: incomplete, windowID: windowID)
+                             readMs: start.duration(to: .now).millisecondsDouble, truncated: incomplete,
+                             windowID: windowID, windowNumber: number)
         snapshot = Snapshot(state: state, window: root, handles: handles, labels: labels)
         return state
     }

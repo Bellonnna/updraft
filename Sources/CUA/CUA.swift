@@ -107,6 +107,8 @@ public struct AppState: Codable, Sendable {
     public let bundleID: String?
     public let name: String
     public let windowTitle: String?
+    /// WindowServer number for screenshots. windowID is the backend's outline identity.
+    public let windowNumber: CGWindowID?
     public let windowID: UInt64?
     public let stateVersion: UInt64
     public let elements: [UIElementInfo]
@@ -114,11 +116,13 @@ public struct AppState: Codable, Sendable {
     public let truncated: Bool
 
     public init(app: AppSummary, windowTitle: String?, stateVersion: UInt64,
-                elements: [UIElementInfo], readMs: Double = 0, truncated: Bool = false, windowID: UInt64? = nil) {
+                elements: [UIElementInfo], readMs: Double = 0, truncated: Bool = false, windowID: UInt64? = nil,
+                windowNumber: CGWindowID? = nil) {
         pid = app.pid
         bundleID = app.bundleID
         name = app.name
         self.windowTitle = windowTitle
+        self.windowNumber = windowNumber
         self.windowID = windowID
         self.stateVersion = stateVersion
         self.elements = elements

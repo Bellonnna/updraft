@@ -45,6 +45,8 @@ private final class TestDisplays: Sendable {
 
 private struct FakeWindowSource: WindowCaptureSource {
     let candidates: [CaptureWindow]
+    var preferred: [CGWindowID] = []
+    func preferredWindowIDs(pid: Int32) -> [CGWindowID] { preferred }
     func windows(pid: Int32) async throws -> [CaptureWindow] { candidates }
 }
 
@@ -53,12 +55,41 @@ final class VisionShotTests: XCTestCase {
     private let displays = TestDisplays()
     private let screen = RecorderScreen()
 
-    private func windowRecorder(_ windows: [CaptureWindow]) async throws -> PreRollRecorder {
+    private func windowRecorder(_ windows: [CaptureWindow], preferred: [CGWindowID] = []) async throws -> PreRollRecorder {
         let recorder = PreRollRecorder(excluding: ["private"], audio: RecorderAudio(), screen: screen,
-                                       monitor: RecorderTimeline(), windowSource: FakeWindowSource(candidates: windows),
+                                       monitor: RecorderTimeline(), windowSource: FakeWindowSource(candidates: windows, preferred: preferred),
                                        layout: { [displays] in try displays.layout() })
         try await recorder.start(mode: .standby)
         return recorder
+    }
+
+    func testWindowAXPriorityAndMetadataWithStageManagerAndMenuBars() async throws {
+        let pid: Int32 = 1_000_000
+        func candidate(_ id: CGWindowID, _ title: String?, _ w: CGFloat, _ h: CGFloat) -> CaptureWindow {
+            CaptureWindow(pid: pid, bundleID: "editor", layer: 0,
+                          frame: CGRect(x: 0, y: 0, width: w, height: h), isOnScreen: false,
+                          windowID: id, title: title) { _ in
+                let ctx = try XCTUnwrap(CGContext(data: nil, width: 800, height: 500, bitsPerComponent: 8,
+                                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+                return try XCTUnwrap(ctx.makeImage())
+            }
+        }
+        let windows = [candidate(1, "未命名", 48, 30), candidate(2, "Main", 100, 80),
+                       candidate(3, "bg-codex.rtf", 150, 100), candidate(4, nil, 640, 80),
+                       candidate(5, "Menu", 1280, 20), candidate(6, nil, 50, 900)]
+        let cases: [([CGWindowID], CGWindowID)] = [([1, 2], 1), ([2], 2), ([91, 2], 2), ([91, 92], 3)]
+        for (preferred, expected) in cases {
+            let recorder = try await windowRecorder(windows, preferred: preferred)
+            let shot = try await recorder.shot(.window(pid: pid))
+            XCTAssertEqual(shot.windowID, expected)
+            XCTAssertEqual(shot.windowTitle, windows[Int(expected) - 1].title)
+            XCTAssertEqual(shot.pixelSize, CGSize(width: 800, height: 500))
+            XCTAssertThrowsError(try shot.toGlobal(.zero))
+            let pinned = try await recorder.shot(.window(pid: pid, windowID: 1))
+            XCTAssertEqual(pinned.windowID, 1)
+            await recorder.stop()
+        }
     }
 
     func testWindowChoosesLargestLayerZeroAndMapsUnclippedFrame() async throws {

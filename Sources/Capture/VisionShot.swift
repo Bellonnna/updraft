@@ -10,7 +10,7 @@ public enum VisionRequest: Sendable, Equatable {
     case aroundPoint(CGPoint, size: CGSize = CGSize(width: 640, height: 400))
     case rect(CGRect, padding: CGFloat = 24)
     case display(containing: CGPoint? = nil)
-    case window(pid: Int32)
+    case window(pid: Int32, windowID: CGWindowID? = nil)
     case composite
 }
 
@@ -33,6 +33,8 @@ public struct VisionShot: Sendable {
     public let generation: UInt64
     public let regions: [ShotRegion]
     public let pixelSize: CGSize
+    public let windowID: CGWindowID?
+    public let windowTitle: String?
     fileprivate let capturedAt: Date
     fileprivate let currentLayout: @Sendable () throws -> DisplayLayout
     fileprivate let coordinatesValid: Bool
@@ -130,16 +132,22 @@ actor VisionRenderer {
         let selected: DisplayInfo
         let crop: CGRect
         switch request {
-        case .window(let pid):
+        case .window(let pid, let windowID):
             guard pid > 0 else { throw VisionError.invalidRequest }
             var excluded = excluding
             if let ownBundle = Bundle.main.bundleIdentifier { excluded.insert(ownBundle) }
             let policy = ScreenPolicy(excluded: excluded, ownPID: getpid())
             let windows = try await windowSource.windows(pid: pid)
-            guard let window = windows.filter({
+            let candidates = windows.filter {
                 $0.pid == pid && $0.layer == 0 && !$0.frame.isEmpty && !$0.frame.isInfinite &&
                 $0.area.isFinite && policy.allows(pid: $0.pid, bundle: $0.bundleID)
-            }).max(by: { $0.area < $1.area }) else { throw VisionError.missingFrame }
+            }
+            guard !candidates.isEmpty else { throw VisionError.missingFrame }
+            let preferred = windowID.flatMap { id in candidates.contains { $0.windowID == id } ? [id] : nil }
+                ?? windowSource.preferredWindowIDs(pid: pid)
+            guard let window = WindowChoice.select(candidates, preferred: preferred, displays: layout.displays.map(\.frame),
+                                                   describe: { .init(id: $0.windowID, title: $0.title, frame: $0.frame) })
+            else { throw VisionError.missingFrame }
             try Task.checkCancellation()
             let original = try await window.capture(maxLongEdge)
             try Task.checkCancellation()
@@ -154,7 +162,8 @@ actor VisionRenderer {
                                     quartzRegion: window.frame)
             let valid = window.isOnScreen && overlap(display) > 0
             return VisionShot(jpeg: try Self.jpeg(image, quality: quality), generation: layout.generation,
-                              regions: [region], pixelSize: size, capturedAt: Date(), currentLayout: currentLayout,
+                              regions: [region], pixelSize: size, windowID: window.windowID, windowTitle: window.title,
+                              capturedAt: Date(), currentLayout: currentLayout,
                               coordinatesValid: valid)
         case .composite, .display(nil):
             selected = layout.pointerDisplay
@@ -236,7 +245,8 @@ actor VisionRenderer {
         }
         guard let image = canvas.makeImage() else { throw VisionError.encodingFailed }
         return VisionShot(jpeg: try Self.jpeg(image, quality: quality), generation: layout.generation,
-                          regions: tiles.map(\.region), pixelSize: bounds.size, capturedAt: main.raw.capturedAt,
+                          regions: tiles.map(\.region), pixelSize: bounds.size, windowID: nil, windowTitle: nil,
+                          capturedAt: main.raw.capturedAt,
                           currentLayout: currentLayout, coordinatesValid: true)
     }
 

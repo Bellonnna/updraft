@@ -4,28 +4,50 @@ import UpdraftCore
 
 public actor CUAEngine {
     private let backend: any AXBackend
-    private let windowSource: @Sendable (pid_t) async throws -> CGImage
+    private let snapshotSource: @Sendable (pid_t, CGWindowID?) async throws -> WindowSnapshot
     private let preflight: @Sendable (ActionDescriptor) async -> Bool
     private var acting = false
-    private var lastRead: (pid: pid_t, limit: Int)?
+    private var lastRead: (pid: pid_t, limit: Int, windowNumber: CGWindowID?)?
 
     public init(backend: any AXBackend = LiveAXBackend(),
                 windowSource: (@Sendable (pid_t) async throws -> CGImage)? = nil,
                 preflight: @escaping @Sendable (ActionDescriptor) async -> Bool) {
         self.backend = backend
-        self.windowSource = windowSource ?? WindowSnapshots.capture
+        if let windowSource {
+            snapshotSource = { pid, _ in
+                let image = try await windowSource(pid)
+                return try WindowSnapshot(jpeg: WindowSnapshots.jpeg(image), windowID: nil, windowTitle: nil)
+            }
+        } else {
+            snapshotSource = WindowSnapshots.capture
+        }
+        self.preflight = preflight
+    }
+
+    init(backend: any AXBackend,
+         snapshotSource: @escaping @Sendable (pid_t, CGWindowID?) async throws -> WindowSnapshot,
+         preflight: @escaping @Sendable (ActionDescriptor) async -> Bool) {
+        self.backend = backend
+        self.snapshotSource = snapshotSource
         self.preflight = preflight
     }
 
     public nonisolated func listApps() -> [AppSummary] { backend.listApps() }
 
     /// Capture the window directly, without activating it or requiring AX permission.
-    public func windowSnapshot(pid: pid_t) async throws -> Data {
+    public func windowSnapshot(pid: pid_t, windowID: CGWindowID? = nil) async throws -> Data {
+        try await windowSnapshotWithMetadata(pid: pid, windowID: windowID).jpeg
+    }
+
+    /// Pass state.windowNumber to pin a particular read across concurrent requests.
+    /// The result identifies the actual SCWindow, including when the requested one closed.
+    public func windowSnapshotWithMetadata(pid: pid_t, windowID: CGWindowID? = nil) async throws -> WindowSnapshot {
         guard pid > 0 else { throw CUAError.failure("无效的目标 pid") }
         try Task.checkCancellation()
-        let image = try await windowSource(pid)
+        let preferred = windowID ?? (lastRead?.pid == pid ? lastRead?.windowNumber : nil)
+        let snapshot = try await snapshotSource(pid, preferred)
         try Task.checkCancellation()
-        return try WindowSnapshots.jpeg(image)
+        return snapshot
     }
 
     public func close() async {
@@ -51,7 +73,7 @@ public actor CUAEngine {
         guard maxElements > 0 else { throw CUAError.failure("maxElements 必须大于 0") }
         let app = try resolve(target)
         let result = try await backend.read(app, maxElements: maxElements)
-        lastRead = (app.pid, maxElements)
+        lastRead = (app.pid, maxElements, result.windowNumber)
         return result
     }
 
@@ -78,6 +100,7 @@ public actor CUAEngine {
             return report
         }
         acting = true
+        lastRead?.windowNumber = nil
         defer { acting = false }
 
         let app: AppSummary

@@ -76,7 +76,8 @@ private actor MockAX: AXBackend {
                                    identifier: "body", frame: CGRect(x: 0, y: 100, width: 200, height: 200),
                                    focused: true, selectedText: selected, selectionRange: selection)
         return AppState(app: app, windowTitle: "Draft", stateVersion: version,
-                        elements: Array([editor, button].prefix(maxElements)), truncated: truncated || maxElements < 2)
+                        elements: Array([editor, button].prefix(maxElements)), truncated: truncated || maxElements < 2,
+                        windowID: 987654, windowNumber: 72)
     }
 
     func probe(_ e: Expectation, pid: pid_t, hint: ElementRef?) async throws -> Bool? {
@@ -141,6 +142,21 @@ private actor MockAX: AXBackend {
 
 @MainActor
 final class EngineTests: XCTestCase {
+    func testSnapshotUsesAXWindowNumberAndReportsActualWindow() async throws {
+        let engine = CUAEngine(backend: MockAX(), snapshotSource: { pid, preferred in
+            if pid == 43 { XCTAssertNil(preferred) }
+            return WindowSnapshot(jpeg: Data([UInt8(preferred ?? 0)]), windowID: 72, windowTitle: "Draft")
+        }) { _ in false }
+        let state = try await engine.state(of: .pid(42))
+        let jpeg = try await engine.windowSnapshot(pid: state.pid)
+        XCTAssertEqual(jpeg, Data([72]))
+        let fallback = try await engine.windowSnapshotWithMetadata(pid: state.pid, windowID: 99)
+        XCTAssertEqual(fallback.jpeg, Data([99]))
+        XCTAssertEqual(fallback.windowID, state.windowNumber)
+        XCTAssertEqual(fallback.windowTitle, state.windowTitle)
+        _ = try await engine.windowSnapshot(pid: 43)
+    }
+
     private let app = AppTarget.pid(42)
     private let editor = UISelector(role: "AXTextArea", identifier: "body")
     private let send = CUAAction.press(.selector(.init(role: "AXButton", titleContains: "send")))
