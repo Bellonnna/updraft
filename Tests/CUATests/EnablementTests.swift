@@ -8,6 +8,7 @@ private final class FakeWriter: AXAttributeWriter {
         var values: [String: Bool]
         var log = [String]()
         var walks = 0
+        var failAfterMutation = false
     }
     let state: Mutex<State>
 
@@ -25,14 +26,16 @@ private final class FakeWriter: AXAttributeWriter {
         }
     }
 
-    func write(_ attribute: String, value: Bool, pid: pid_t) {
-        state.withLock {
+    func write(_ attribute: String, value: Bool, pid: pid_t) throws {
+        try state.withLock {
             $0.log.append("\(attribute)=\(value)")
             $0.values[attribute] = value
+            if $0.failAfterMutation { throw CUAError.failure("notImplemented (-25208)") }
         }
     }
 
     var log: [String] { state.withLock { $0.log } }
+    var writes: [String] { log.filter { $0.contains("=") } }
 
     func backend(idle: Duration = .seconds(60), warmup: Bool = false) -> LiveAXBackend {
         LiveAXBackend(attributeWriter: self, idleTimeout: idle, warmupTimeout: warmup ? .milliseconds(600) : .zero) { app, _ in
@@ -41,7 +44,8 @@ private final class FakeWriter: AXAttributeWriter {
                 return warmup ? min(3, $0.walks - 1) : 3
             }
             return AppState(app: app, windowTitle: nil, stateVersion: 1, elements: (0..<count).map {
-                .init(index: $0, role: warmup && $0 == 2 ? "AXWebArea" : "AXButton")
+                .init(index: $0, role: warmup && $0 == 1 ? "AXWebArea" : "AXButton",
+                      depth: warmup && $0 == 2 ? 1 : 0)
             })
         }
     }
@@ -50,25 +54,99 @@ private final class FakeWriter: AXAttributeWriter {
 @MainActor
 final class EnablementTests: XCTestCase {
     private let app = AppSummary(pid: 42, bundleID: "com.google.Chrome", name: "Example")
-    private let manual = ["read AXManualAccessibility", "AXManualAccessibility=true"]
-    private var enabled: [String] { manual + ["read AXEnhancedUserInterface", "AXEnhancedUserInterface=true"] }
-    private let restored = ["AXEnhancedUserInterface=false", "AXManualAccessibility=false"]
+    private let enabled = ["AXManualAccessibility=true", "AXEnhancedUserInterface=true"]
+    private let restored = ["AXManualAccessibility=false", "AXEnhancedUserInterface=false"]
+
+    func testEmptyVisibleChildrenOnFirstChromeWalk() async throws {
+        let writer = FakeWriter("com.google.Chrome")
+        let backend = LiveAXBackend(attributeWriter: writer) { app, _ in
+            writer.state.withLock { $0.walks += 1 }
+            let roles = ["AXGroup", "AXWebArea", "AXLink"]
+            let all = [[1], [2], []]
+            var rows = [UIElementInfo]()
+            func visit(_ node: Int, depth: Int) {
+                rows.append(.init(index: node, role: roles[node], depth: depth))
+                for child in WebAreaScan.children(visible: [], all: all[node], webProcess: true) ?? [] {
+                    visit(child, depth: depth + 1)
+                }
+            }
+            visit(0, depth: 0)
+            return AppState(app: app, windowTitle: nil, stateVersion: 1, elements: rows)
+        }
+        let state = try await backend.read(app, maxElements: 300)
+        XCTAssertEqual(state.elements.map(\.role), ["AXGroup", "AXWebArea", "AXLink"])
+        XCTAssertEqual(writer.state.withLock { $0.walks }, 1)
+        await backend.close()
+        XCTAssertTrue(writer.log.isEmpty)
+        XCTAssertEqual(WebAreaScan.children(visible: [], all: [1], webProcess: false), [])
+        XCTAssertEqual(WebAreaScan.children(visible: [1], all: [1, 2], webProcess: true), [1])
+    }
+
+    func testFailedSetWithChangedReadbackRestoredOnEngineClose() async throws {
+        let writer = FakeWriter("com.google.Chrome")
+        writer.state.withLock { $0.failAfterMutation = true }
+        let backend = writer.backend()
+        let engine = CUAEngine(backend: backend) { _ in false }
+        _ = try await backend.read(app, maxElements: 300)
+        XCTAssertEqual(writer.writes, enabled)
+        XCTAssertEqual(writer.state.withLock { $0.values["AXEnhancedUserInterface"] }, true)
+        await engine.close()
+        XCTAssertEqual(writer.writes, enabled + restored)
+        XCTAssertTrue(writer.state.withLock { $0.values.values.allSatisfy { !$0 } })
+    }
+
+    func testEmptyWebAreaWaitsForChildrenAndManualCanSuffice() async throws {
+        let writer = FakeWriter("com.google.Chrome")
+        let backend = LiveAXBackend(attributeWriter: writer, warmupTimeout: .milliseconds(20)) { app, _ in
+            let manual = writer.state.withLock { state in
+                state.walks += 1
+                if state.walks <= 2 { XCTAssertTrue(state.log.isEmpty) }
+                return state.values["AXManualAccessibility"] == true
+            }
+            var rows = [UIElementInfo(index: 0, role: "AXWebArea")]
+            if manual { rows.append(.init(index: 1, role: "AXLink", depth: 1)) }
+            return AppState(app: app, windowTitle: nil, stateVersion: 1, elements: rows)
+        }
+        let result = try await backend.read(app, maxElements: 300)
+        XCTAssertEqual(result.elements.last?.role, "AXLink")
+        XCTAssertEqual(writer.writes, ["AXManualAccessibility=true"])
+        await backend.close()
+        XCTAssertEqual(writer.writes, ["AXManualAccessibility=true", "AXManualAccessibility=false"])
+    }
+
+    func testLateEnhancedChangeRestoredEvenWhenManualAloneExposedPage() async throws {
+        let writer = FakeWriter("com.google.Chrome")
+        let backend = LiveAXBackend(attributeWriter: writer, warmupTimeout: .zero) { app, _ in
+            let ready = writer.state.withLock { $0.values["AXManualAccessibility"] == true }
+            let rows: [UIElementInfo] = ready ? [.init(index: 0, role: "AXWebArea"),
+                                                 .init(index: 1, role: "AXButton", depth: 1)] : []
+            return AppState(app: app, windowTitle: nil, stateVersion: 1, elements: rows)
+        }
+        _ = try await backend.read(app, maxElements: 10)
+        // Chromium may publish a side effect after the original setter returned.
+        writer.state.withLock { $0.values["AXEnhancedUserInterface"] = true }
+        await backend.close()
+        XCTAssertEqual(writer.writes, ["AXManualAccessibility=true"] + restored)
+    }
 
     func testBrowserWaitsForWebAreaEvenWhenToolbarIsPopulated() async throws {
         let writer = FakeWriter("com.google.Chrome")
         let backend = LiveAXBackend(attributeWriter: writer) { app, _ in
             let walk = writer.state.withLock { $0.walks += 1; return $0.walks }
             var rows = (0..<4).map { UIElementInfo(index: $0, role: "AXButton") }
-            if walk == 2 { rows.append(.init(index: 4, role: "AXWebArea")) }
+            if walk >= 2 {
+                rows.append(.init(index: 4, role: "AXWebArea"))
+                rows.append(.init(index: 5, role: "AXLink", depth: 1))
+            }
             return AppState(app: app, windowTitle: "Tab", stateVersion: 1, elements: rows)
         }
         let result = try await backend.read(app, maxElements: 300)
-        XCTAssertEqual(result.elements.last?.role, "AXWebArea")
-        XCTAssertEqual(writer.log, manual)
+        XCTAssertEqual(result.elements.last?.role, "AXLink")
+        XCTAssertTrue(writer.log.isEmpty)
         _ = try await backend.read(app, maxElements: 300)
         XCTAssertEqual(writer.state.withLock { $0.walks }, 3)
         await backend.close()
-        XCTAssertEqual(writer.log, manual + ["AXManualAccessibility=false"])
+        XCTAssertTrue(writer.log.isEmpty)
     }
 
     func testBrowserMissingWebAreaFallsBackOnceAndReturnsFreshTree() async throws {
@@ -76,15 +154,16 @@ final class EnablementTests: XCTestCase {
         let backend = LiveAXBackend(attributeWriter: writer, warmupTimeout: .milliseconds(30)) { app, _ in
             let ready = writer.state.withLock { $0.walks += 1; return $0.values["AXEnhancedUserInterface"] == true }
             return AppState(app: app, windowTitle: "Tab", stateVersion: 1,
-                            elements: [.init(index: 0, role: ready ? "AXWebArea" : "AXButton")])
+                            elements: ready ? [.init(index: 0, role: "AXWebArea"), .init(index: 1, role: "AXLink", depth: 1)]
+                                            : [.init(index: 0, role: "AXButton")])
         }
-        let result = try await backend.read(app, maxElements: 1)
+        let result = try await backend.read(app, maxElements: 2)
         XCTAssertEqual(result.elements.first?.role, "AXWebArea")
         XCTAssertGreaterThanOrEqual(writer.state.withLock { $0.walks }, 3)
-        _ = try await backend.read(app, maxElements: 1)
-        XCTAssertEqual(writer.log, enabled)
+        _ = try await backend.read(app, maxElements: 2)
+        XCTAssertEqual(writer.writes, enabled)
         await backend.close()
-        XCTAssertEqual(writer.log, enabled + restored)
+        XCTAssertEqual(writer.writes, enabled + restored)
     }
 
     func testEnhancedWaitsForDelayedWebAreaOnBrowserAndElectron() async throws {
@@ -100,19 +179,20 @@ final class EnablementTests: XCTestCase {
                     return state.walks > 1
                 }
                 return AppState(app: app, windowTitle: nil, stateVersion: 1,
-                                elements: [.init(index: 0, role: ready ? "AXWebArea" : "AXButton")])
+                                elements: ready ? [.init(index: 0, role: "AXWebArea"), .init(index: 1, role: "AXLink", depth: 1)]
+                                            : [.init(index: 0, role: "AXButton")])
             }
-            let state = try await backend.read(app, maxElements: 1)
+            let state = try await backend.read(app, maxElements: 2)
             XCTAssertEqual(state.elements.first?.role, "AXWebArea")
             XCTAssertEqual(writer.state.withLock { $0.walks }, 2)
-            XCTAssertEqual(writer.log, enabled)
+            XCTAssertEqual(writer.writes, enabled)
             await backend.close()
-            XCTAssertEqual(writer.log, enabled + restored)
+            XCTAssertEqual(writer.writes, enabled + restored)
         }
     }
 
     func testWebAreaDepthFirstSearchAndBudget() {
-        let tree = [0: [1, 4], 1: [2], 2: [0, 3]]
+        let tree = [0: [1, 4], 1: [2], 2: [0, 3], 3: [5]]
         var visited = [Int]()
         let result = WebAreaScan.search(from: 0, until: .now + .seconds(1)) { node, timeout in
             XCTAssertGreaterThan(timeout, 0)
@@ -122,6 +202,7 @@ final class EnablementTests: XCTestCase {
         }
         XCTAssertEqual(result, true)
         XCTAssertEqual(visited, [0, 1, 2, 3])
+        XCTAssertEqual(WebAreaScan.search(from: 0, until: .now + .seconds(1)) { _, _ in (true, []) }, false)
         XCTAssertEqual(WebAreaScan.search(from: 0, until: .now + .seconds(1)) { node, _ in
             (false, tree[node] ?? [])
         }, false)
@@ -141,7 +222,7 @@ final class EnablementTests: XCTestCase {
         }
         _ = try await backend.read(app, maxElements: 300)
         await backend.close()
-        XCTAssertEqual(writer.log, manual + ["AXManualAccessibility=false"])
+        XCTAssertTrue(writer.log.isEmpty)
     }
 
     func testFallbackDoesNotOwnEnhancedUIThatWasAlreadyEnabled() async throws {
@@ -150,7 +231,7 @@ final class EnablementTests: XCTestCase {
         let backend = writer.backend()
         _ = try await backend.read(app, maxElements: 300)
         await backend.close()
-        XCTAssertEqual(writer.log, manual + ["read AXEnhancedUserInterface", "AXManualAccessibility=false"])
+        XCTAssertEqual(writer.writes, ["AXManualAccessibility=true", "AXManualAccessibility=false"])
         XCTAssertEqual(writer.state.withLock { $0.values["AXEnhancedUserInterface"] }, true)
     }
 
@@ -167,10 +248,9 @@ final class EnablementTests: XCTestCase {
         XCTAssertEqual(writer.state.withLock { $0.walks }, 4)
         _ = try await backend.read(app, maxElements: 300)
         // Electron already exposed a web area. Do not disturb window positioning.
-        let electronEnabled = ["read AXManualAccessibility", "AXManualAccessibility=true"]
-        XCTAssertEqual(writer.log, electronEnabled)
+        XCTAssertTrue(writer.log.isEmpty)
         await engine.close()
-        XCTAssertEqual(writer.log, electronEnabled + ["AXManualAccessibility=false"])
+        XCTAssertTrue(writer.log.isEmpty)
     }
 
     func testNativeProcessIgnoresClaimedBrowserID() async throws {
@@ -188,8 +268,7 @@ final class EnablementTests: XCTestCase {
             let backend = writer.backend()
             _ = try await backend.read(app, maxElements: 300)
             await backend.close()
-            XCTAssertEqual(writer.log, ["read AXManualAccessibility", "read AXEnhancedUserInterface",
-                                        "AXEnhancedUserInterface=true", "AXEnhancedUserInterface=false"], id)
+            XCTAssertEqual(writer.writes, ["AXEnhancedUserInterface=true", "AXEnhancedUserInterface=false"], id)
             XCTAssertEqual(writer.state.withLock { $0.values["AXManualAccessibility"] }, true)
         }
     }
@@ -201,14 +280,14 @@ final class EnablementTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(50))
         _ = try await backend.read(app, maxElements: 300)
         try await Task.sleep(for: .milliseconds(40))
-        XCTAssertEqual(writer.log, enabled)
+        XCTAssertEqual(writer.writes, enabled)
         let deadline = ContinuousClock.now + .seconds(1)
-        while writer.log.count < 6 && ContinuousClock.now < deadline {
+        while writer.writes.count < 4 && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
-        XCTAssertEqual(writer.log, enabled + restored)
+        XCTAssertEqual(writer.writes, enabled + restored)
         _ = try await backend.read(app, maxElements: 300)
-        XCTAssertEqual(writer.log, enabled + restored + enabled)
+        XCTAssertEqual(writer.writes, enabled + restored + enabled)
         await backend.close()
     }
 
@@ -220,6 +299,6 @@ final class EnablementTests: XCTestCase {
             $0.identity = .init(bundleID: "com.google.Chrome", bundleURL: nil, launchedAt: .now)
         }
         await backend.close()
-        XCTAssertEqual(writer.log, enabled)
+        XCTAssertEqual(writer.writes, enabled)
     }
 }

@@ -46,7 +46,7 @@ struct SystemAXAttributeWriter: AXAttributeWriter {
     }
 }
 
-/// Owned exclusively by LiveAXBackend. Drop the assertion to undo successful writes.
+/// Owned exclusively by LiveAXBackend. A failing setter can still mutate Chrome.
 final class AXEnablementAssertion {
     private static let browsers: Set<String> = [
         "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev", "com.google.Chrome.canary",
@@ -58,9 +58,17 @@ final class AXEnablementAssertion {
     let identity: AXProcessIdentity
     private let pid: pid_t
     private let writer: any AXAttributeWriter
-    private var changed: [(String, Bool)] = []
-    private var enhanced = false
-    private let enhancedWarmup: Duration
+    private enum Stage { case plain, manual, enhanced }
+    private var stage = Stage.plain
+    private static let manual = "AXManualAccessibility"
+    private static let enhanced = "AXEnhancedUserInterface"
+    private struct Original {
+        let value: Bool?
+        var accepted = false
+    }
+    private var originals: [String: Original] = [:]
+    let webProcess: Bool
+    private let flagWarmup: Duration
     private(set) var warmupDeadline: ContinuousClock.Instant?
     var lastUse = ContinuousClock.now
     var timer: Task<Void, Never>?
@@ -70,45 +78,66 @@ final class AXEnablementAssertion {
         self.pid = pid
         self.identity = identity
         self.writer = writer
-        enhancedWarmup = min(warmup, .milliseconds(250))
+        flagWarmup = min(warmup, .milliseconds(250))
         let framework = identity.bundleURL?.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
         let isBrowser = Self.browsers.contains(identity.bundleID ?? "")
         let isElectron = framework.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-        guard isBrowser || isElectron else { return }
-        // Inspired by freefall's SecureFieldMask: manual accessibility normally suffices
-        // for Chromium too. Enhanced UI can change window movement and animation.
-        enable("AXManualAccessibility")
-        warmupDeadline = .now + warmup
+        webProcess = isBrowser || isElectron
+        if webProcess { warmupDeadline = .now + min(warmup, .milliseconds(600)) }
     }
 
-    @discardableResult
-    private func enable(_ name: String) -> Bool {
+    private func enable(_ name: String) {
+        guard let original = originals[name], original.value != true else { return }
         do {
-            // Some builds only implement the setter. Disable it again on release.
-            let original = try writer.read(name, pid: pid) ?? false
-            guard !original else { return false }
             try writer.write(name, value: true, pid: pid)
-            changed.append((name, original))
-            return true
-        } catch { return false }
+            originals[name]?.accepted = true
+        } catch {
+            // -25208 doesn't imply that the flag stayed unchanged. Keep the
+            // original even on an unchanged read-back: the setter may be delayed.
+            originals[name]?.accepted = (try? writer.read(name, pid: pid)) == true
+        }
     }
 
     func finishWarmup(webAreaMissing: Bool) {
         warmupDeadline = nil
-        // Read this flag only now: another client may have enabled it during warm-up.
-        if !enhanced, webAreaMissing, writer.identity(pid: pid) == identity,
-           enable("AXEnhancedUserInterface") {
-            enhanced = true
-            // Chromium and Electron may expose the web subtree asynchronously.
-            warmupDeadline = .now + enhancedWarmup
+        guard webProcess, webAreaMissing, writer.identity(pid: pid) == identity else { return }
+        switch stage {
+        case .plain:
+            // Snapshot both flags before either write, in case enabling Manual
+            // changes Enhanced too. Never write after a failed initial read.
+            for name in [Self.manual, Self.enhanced] {
+                do { originals[name] = Original(value: try writer.read(name, pid: pid)) }
+                catch { continue }
+            }
+            stage = .manual
+            enable(Self.manual)
+        case .manual:
+            // As in freefall's SecureFieldMask, prefer Manual. Enhanced can
+            // change window movement and animation, so reserve it for last.
+            stage = .enhanced
+            if (try? writer.read(Self.enhanced, pid: pid)) != true {
+                enable(Self.enhanced)
+            }
+        case .enhanced:
+            return
         }
+        warmupDeadline = .now + flagWarmup
     }
 
     deinit {
         timer?.cancel()
-        guard !changed.isEmpty, writer.identity(pid: pid) == identity else { return }
-        for (name, original) in changed.reversed() {
-            try? writer.write(name, value: original, pid: pid)
+        for name in [Self.manual, Self.enhanced] {
+            guard let original = originals[name], writer.identity(pid: pid) == identity else { continue }
+            let before = original.value ?? false
+            if let now = try? writer.read(name, pid: pid) {
+                guard now != before else { continue }
+            } else if !original.accepted && original.value == nil {
+                // Unsupported on both reads and no successful write.
+                continue
+            }
+            // Setter-only implementations have no readable original. Undo
+            // a successful enable by disabling, as in the previous behaviour.
+            try? writer.write(name, value: before, pid: pid)
         }
     }
 }

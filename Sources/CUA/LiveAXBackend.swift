@@ -181,23 +181,25 @@ public actor LiveAXBackend: AXBackend {
     /// Share visibility, clipping and child selection between the numbered DFS
     /// and the bounded probe. A failed children read is not evidence of absence.
     private func inspect(_ node: AXUIElement, root: Bool, clip: CGRect?, displays: [DisplayInfo],
-                         selector: UISelector?, index: Int, depth: Int) throws
-        -> (title: String?, element: UIElementInfo?, clip: CGRect?, children: [AXUIElement]?) {
+                         selector: UISelector?, index: Int, depth: Int, webProcess: Bool) throws
+        -> (title: String?, element: UIElementInfo?, clip: CGRect?, children: [AXUIElement]?, populated: Bool) {
         let values = try attributes(node, Self.treeFields)
         let title = values[2] as? String
-        if values[10] as? Bool == true || values[11] as? Bool == true { return (title, nil, clip, []) }
+        if values[10] as? Bool == true || values[11] as? Bool == true { return (title, nil, clip, [], false) }
         let role = values[0] as? String ?? ""
         let rect = frame(values)
         let visible = !rect.isEmpty && (clip?.intersects(rect) ?? true)
             && displays.contains { $0.frame.intersects(rect) }
         var element: UIElementInfo?
         if visible, !root, !role.isEmpty {
+            // A web document can expose children before it advertises actions.
+            let includeRole = Self.editable.contains(role) || (webProcess && role == "AXWebArea")
             if role == "AXStaticText" {
                 if selector == nil { element = info(values, at: -1, actions: [], depth: depth) }
             } else if let selector {
                 let candidate = info(values, at: index, actions: [])
                 if selector.matches(candidate) {
-                    if Self.editable.contains(role) || candidate.focused {
+                    if includeRole || candidate.focused {
                         element = candidate
                     } else if try !actionNames(node).isEmpty {
                         element = candidate
@@ -205,27 +207,28 @@ public actor LiveAXBackend: AXBackend {
                 }
             } else {
                 let actions = try actionNames(node)
-                if !actions.isEmpty || Self.editable.contains(role) || values[9] as? Bool == true {
+                if !actions.isEmpty || includeRole || values[9] as? Bool == true {
                     element = info(values, at: index, actions: actions, depth: depth)
                 }
             }
         }
         var nextClip = clip
         if !rect.isEmpty && (root || role == "AXScrollArea") {
-            guard visible else { return (title, element, clip, []) }
+            guard visible else { return (title, element, clip, [], false) }
             nextClip = clip?.intersection(rect) ?? rect
         }
         let childrenValue = values[Self.fields.count + 1]
-        if let children = values[Self.fields.count] as? [AXUIElement] ?? childrenValue as? [AXUIElement] {
-            return (title, element, nextClip, children)
+        if let children = WebAreaScan.children(visible: values[Self.fields.count] as? [AXUIElement],
+                                                all: childrenValue as? [AXUIElement], webProcess: webProcess) {
+            return (title, element, nextClip, children, role == "AXWebArea" && !children.isEmpty)
         }
         var error = AXError.success
         if CFGetTypeID(childrenValue) == AXValueGetTypeID(),
            AXValueGetValue(childrenValue as! AXValue, .axError, &error),
            error != .attributeUnsupported && error != .noValue {
-            return (title, element, nextClip, nil)
+            return (title, element, nextClip, nil, false)
         }
-        return (title, element, nextClip, [])
+        return (title, element, nextClip, [], false)
     }
 
     public func read(_ app: AppSummary, maxElements: Int) async throws -> AppState {
@@ -249,31 +252,50 @@ public actor LiveAXBackend: AXBackend {
         }
         touch(pid)
         defer { touch(pid) }
-        while let until = assertions[pid]?.warmupDeadline {
-            let injected = try injectedTree?(app, maxElements)
-            let present: Bool?
-            if let injected {
-                present = injected.elements.contains { $0.role == "AXWebArea" } ? true : (injected.truncated ? nil : false)
-            } else {
-                present = await WebAreaScan.focusedWindow(pid: pid)
-                try Task.checkCancellation()
-                guard !closed, writer.identity(pid: pid) == identity else { throw CUAError.stale }
-                // A concurrent read may already have advanced the assertion.
-                guard assertions[pid]?.warmupDeadline == until else { continue }
+        let webProcess = assertions[pid]?.webProcess == true
+        func walk() throws -> (state: AppState, populated: Bool?) {
+            if let injectedTree {
+                let state = try injectedTree(app, maxElements)
+                let populated = zip(state.elements, state.elements.dropFirst()).contains {
+                    $0.role == "AXWebArea" && $1.depth > $0.depth
+                }
+                return (state, populated ? true : (state.truncated ? nil : false))
             }
-            if present == true || ContinuousClock.now >= until {
-                assertions[pid]?.finishWarmup(webAreaMissing: present == false)
-                if assertions[pid]?.warmupDeadline != nil { continue }
-                if let injected { return injected }
-                break
-            }
-            try await Task.sleep(until: min(until, .now + .milliseconds(50)), clock: .continuous)
-            guard !closed, writer.identity(pid: pid) == identity else { throw CUAError.stale }
+            return try readTree(app, maxElements: maxElements, start: start, webProcess: webProcess)
         }
-        return try injectedTree?(app, maxElements) ?? readTree(app, maxElements: maxElements, start: start)
+
+        // Use the actual outline walk as the first probe. A populated page
+        // costs neither a second traversal nor any enablement attribute I/O.
+        var result = try walk()
+        while let until = assertions[pid]?.warmupDeadline {
+            try Task.checkCancellation()
+            if result.populated != false || ContinuousClock.now >= until {
+                assertions[pid]?.finishWarmup(webAreaMissing: result.populated == false)
+                guard assertions[pid]?.warmupDeadline != nil else { break }
+            } else {
+                // While Chrome initializes, poll just role + children off the
+                // actor. Refresh the snapshot after suspension (other reads can
+                // replace its handles) and before escalating to either flag.
+                var next = ContinuousClock.now
+                repeat {
+                    next = min(until, next + .milliseconds(100))
+                    try await Task.sleep(until: next, clock: .continuous)
+                    guard !closed, writer.identity(pid: pid) == identity else { throw CUAError.stale }
+                    guard injectedTree == nil, assertions[pid]?.warmupDeadline == until,
+                          ContinuousClock.now < until else { break }
+                    let ready = await WebAreaScan.focusedWindow(pid: pid, until: until)
+                    try Task.checkCancellation()
+                    guard !closed, writer.identity(pid: pid) == identity else { throw CUAError.stale }
+                    if ready == true || assertions[pid]?.warmupDeadline != until { break }
+                } while ContinuousClock.now < until
+            }
+            result = try walk()
+        }
+        return result.state
     }
 
-    private func readTree(_ app: AppSummary, maxElements: Int, start: ContinuousClock.Instant) throws -> AppState {
+    private func readTree(_ app: AppSummary, maxElements: Int, start: ContinuousClock.Instant,
+                          webProcess: Bool) throws -> (state: AppState, populated: Bool?) {
         let root = try window(app.pid)
         let displays = try DisplayLayout.current().displays
         var title: String?
@@ -285,12 +307,14 @@ public actor LiveAXBackend: AXBackend {
         var stack: [(AXUIElement, CGRect?, Int)] = root.map { [($0, nil, 0)] } ?? []
         var visited = Set<AXUIElement>()
         var incomplete = false
+        var populated = false
         while let (node, clip, depth) = stack.popLast() {
             try Task.checkCancellation()
             guard visited.count < 3000, elements.count < maxElements else { incomplete = true; break }
             guard visited.insert(node).inserted else { continue }
             let item = try inspect(node, root: visited.count == 1, clip: clip, displays: displays,
-                                   selector: nil, index: handles.count, depth: depth)
+                                   selector: nil, index: handles.count, depth: depth, webProcess: webProcess)
+            if item.populated { populated = true }
             if visited.count == 1 {
                 title = item.title
                 // inspect already excludes hidden, minimized and off-screen roots.
@@ -327,7 +351,7 @@ public actor LiveAXBackend: AXBackend {
                              windowVisible: windowFrame != nil,
                              displayFrames: displays.map(\.frame))
         snapshot = Snapshot(state: state, process: process, window: root, handles: handles, labels: labels)
-        return state
+        return (state, populated ? true : (incomplete || windowFrame == nil ? nil : false))
     }
 
     public func readForModel(_ app: AppSummary, maxElements: Int) async throws -> AppState {
@@ -411,7 +435,8 @@ public actor LiveAXBackend: AXBackend {
                 return selected ? TextSelection.equals(value, text) : value == text
             case .exists(let selector), .gone(let selector):
                 guard let root = try focused(kAXFocusedWindowAttribute, pid: pid) else { return nil }
-                guard let found = try search(root, selector: selector) else { return nil }
+                guard let found = try search(root, selector: selector, webProcess: assertions[pid]?.webProcess == true)
+                else { return nil }
                 if case .gone = e { return !found }
                 return found
             }
@@ -423,7 +448,7 @@ public actor LiveAXBackend: AXBackend {
 
     /// Bound both the queue and the number of AX node reads. A match is
     /// conclusive even when this level has more children than fit in the queue.
-    private func search(_ root: AXUIElement, selector: UISelector) throws -> Bool? {
+    private func search(_ root: AXUIElement, selector: UISelector, webProcess: Bool) throws -> Bool? {
         let displays = try DisplayLayout.current().displays
         var queue: [(AXUIElement, CGRect?)] = [(root, nil)]
         var seen: Set<AXUIElement> = [root]
@@ -433,7 +458,7 @@ public actor LiveAXBackend: AXBackend {
             try Task.checkCancellation()
             let (node, clip) = queue[index]
             let item = try inspect(node, root: index == 0, clip: clip, displays: displays,
-                                   selector: selector, index: -1, depth: 0)
+                                   selector: selector, index: -1, depth: 0, webProcess: webProcess)
             if item.element != nil { return true }
             index += 1
             guard let children = item.children else { truncated = true; continue }

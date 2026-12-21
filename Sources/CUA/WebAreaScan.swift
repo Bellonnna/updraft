@@ -4,6 +4,14 @@ import Foundation
 /// A web area need not be actionable or in the numbered outline. Only a complete
 /// negative search is evidence that Enhanced UI is needed. nil means unknown.
 enum WebAreaScan {
+    /// Chrome can return an empty visible list for a populated web container
+    /// on the first walk. Keep nonempty visible lists to prune long documents.
+    static func children<Node>(visible: [Node]?, all: @autoclosure () -> [Node]?,
+                               webProcess: Bool) -> [Node]? {
+        if let visible, !webProcess || !visible.isEmpty { return visible }
+        return all()
+    }
+
     private static func timeout(until deadline: ContinuousClock.Instant) -> Float? {
         let seconds = ContinuousClock.now.duration(to: deadline).millisecondsDouble / 1000
         return seconds > 0 ? Float(min(0.05, seconds)) : nil
@@ -20,7 +28,7 @@ enum WebAreaScan {
             guard seen.insert(node).inserted else { continue }
             guard seen.count <= limit, let item = inspect(node, budget),
                   !Task.isCancelled, ContinuousClock.now < deadline else { return nil }
-            if item.isWebArea { return true }
+            if item.isWebArea && !item.children.isEmpty { return true }
             guard item.children.count <= limit - pending.count else { return nil }
             pending.append(contentsOf: item.children.reversed())
         }
@@ -29,15 +37,17 @@ enum WebAreaScan {
 
     /// Keep all AX handles local to the worker. Neither the caller's AX actor nor
     /// the main actor should be occupied while a remote app is bootstrapping.
-    static func focusedWindow(pid: pid_t) async -> Bool? {
+    static func focusedWindow(pid: pid_t, until: ContinuousClock.Instant) async -> Bool? {
         let worker = Task.detached(priority: .userInitiated) { () -> Bool? in
-            let deadline = ContinuousClock.now + .milliseconds(100)
+            let deadline = min(until, ContinuousClock.now + .milliseconds(100))
             let app = AXUIElementCreateApplication(pid)
-            var focused: CFTypeRef?
+            var windows: CFArray?
             guard let budget = timeout(until: deadline),
                   AXUIElementSetMessagingTimeout(app, budget) == .success,
-                  AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused) == .success,
-                  let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+                  AXUIElementCopyMultipleAttributeValues(app, [kAXFocusedWindowAttribute, kAXMainWindowAttribute] as CFArray,
+                                                          [], &windows) == .success,
+                  let roots = windows as? [AnyObject],
+                  let focused = roots.first(where: { CFGetTypeID($0) == AXUIElementGetTypeID() }) else { return nil }
             let keys = [kAXRoleAttribute, kAXChildrenAttribute] as CFArray
             return search(from: focused as! AXUIElement, until: deadline) { node, budget in
                 var result: CFArray?
@@ -45,8 +55,7 @@ enum WebAreaScan {
                       AXUIElementCopyMultipleAttributeValues(node, keys, [], &result) == .success,
                       let values = result as? [AnyObject], values.count == 2,
                       let role = values[0] as? String else { return nil }
-                if role == "AXWebArea" { return (true, []) }
-                if let children = values[1] as? [AXUIElement] { return (false, children) }
+                if let children = values[1] as? [AXUIElement] { return (role == "AXWebArea", children) }
                 var error = AXError.success
                 guard CFGetTypeID(values[1]) == AXValueGetTypeID(),
                       AXValueGetValue(values[1] as! AXValue, .axError, &error),
