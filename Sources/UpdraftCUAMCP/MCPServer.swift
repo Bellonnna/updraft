@@ -33,7 +33,21 @@ final class MCPServer: @unchecked Sendable {
     /// Release everything the engine holds (AX enablement in other apps, cached state).
     func shutdown() async { await engine.close() }
 
+    /// Relay asks (UPDRAFT_CURSOR_EVENTS=1) for step events on stderr so it can draw the agent cursor.
+    func startCursorEvents() {
+        guard ProcessInfo.processInfo.environment["UPDRAFT_CURSOR_EVENTS"] == "1" else { return }
+        let steps = engine.steps
+        Task.detached {
+            let enc = JSONEncoder()
+            for await e in steps {
+                guard let d = try? enc.encode(e) else { continue }
+                FileHandle.standardError.write(Data("UPDRAFT_CURSOR ".utf8) + d + Data([0x0A]))
+            }
+        }
+    }
+
     func run() async {
+        startCursorEvents()
         for await line in Self.stdinLines() {
             guard let msg = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
             if msg["method"] is String {

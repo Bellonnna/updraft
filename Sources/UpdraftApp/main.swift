@@ -13,6 +13,8 @@ import Triggers
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var overlay: OverlayController!
+    private var cursorFollow: Task<Void, Never>?
+    private var relayOverlay: OverlayController?
     private var adapter: OverlayAdapter!
     private var recorder: PreRollRecorder!
     /// Long-waiting tasks persist here (0600) and are re-armed on launch.
@@ -131,8 +133,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             overlay.toast("没有可用的模型：安装并登录 ChatGPT 桌面版（Codex），或在菜单栏设置模型 API")
             return
         }
+        let quick = CUAQuickActions(leases: leases)
+        cursorFollow = AgentCursorBridge.follow(quick.steps, overlay: overlay)
         let ic = InteractionController(provider: provider, hub: hub, overlay: adapter, hud: adapter,
-                                       quick: CUAQuickActions(leases: leases),
+                                       quick: quick,
                                        context: RecorderContext(recorder: recorder),
                                        audio: selfTestMic ?? SpeakerAndMic(recorder: recorder),
                                        confirmUI: AlertConfirmationUI(),
@@ -413,7 +417,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             handle?.write(Data("\(Date().formatted(date: .omitted, time: .standard)) \(msg)\n".utf8))
         }
         let exe = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("updraft-cua-mcp")
-        let relay = CUARelay(exe: exe, idleSeconds: idleSeconds, log: log)
+        // Canvas-only overlay: external agents using our CUA get the same agent cursor, without a HUD.
+        let cursorOverlay = OverlayController(showHUD: false)
+        relayOverlay = cursorOverlay
+        let relay = CUARelay(exe: exe, idleSeconds: idleSeconds, log: log) { e in
+            Task { @MainActor in AgentCursorBridge.draw(e, on: cursorOverlay) }
+        }
         do {
             try relay.start { DispatchQueue.main.async { NSApp.terminate(nil) } }
             cuaRelay = relay

@@ -156,6 +156,9 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
 
     func release() async { await engine.close() }
 
+    /// Step events for the agent cursor (non-blocking).
+    var steps: AsyncStream<CUAStepEvent> { engine.steps }
+
     func perform(name: String, argumentsJSON: String) async -> String {
         let a = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8))) as? [String: Any] ?? [:]
         func out(_ text: String, _ error: Bool = false) -> String {

@@ -1,4 +1,5 @@
 import Foundation
+import CUA
 import Darwin
 
 /// `--serve-cua` mode: lets a local agent (opencode, Claude Code, …) use Updraft's CUA engine
@@ -21,8 +22,11 @@ final class CUARelay: @unchecked Sendable {
     private var active = 0
     private var lastActivity = Date()
 
-    init(exe: URL, idleSeconds: Double, log: @escaping (String) -> Void) {
-        self.exe = exe; self.idleSeconds = idleSeconds; self.log = log
+    private let onCursor: @Sendable (CUAStepEvent) -> Void
+
+    init(exe: URL, idleSeconds: Double, log: @escaping (String) -> Void,
+         onCursor: @escaping @Sendable (CUAStepEvent) -> Void = { _ in }) {
+        self.exe = exe; self.idleSeconds = idleSeconds; self.log = log; self.onCursor = onCursor
     }
 
     /// Starts listening on a background thread. `onIdle` runs once the idle limit passes.
@@ -86,8 +90,34 @@ final class CUARelay: @unchecked Sendable {
         p.executableURL = exe
         p.standardInput = input
         p.standardOutput = output
-        p.standardError = FileHandle.nullDevice
+        // The child reports CUA steps on stderr; we draw them as the agent cursor.
+        let errors = Pipe()
+        p.standardError = errors
+        var env = ProcessInfo.processInfo.environment
+        env["UPDRAFT_CURSOR_EVENTS"] = "1"
+        p.environment = env
         do { try p.run() } catch { log("spawn failed: \(error)"); close(c); return }
+        Thread { [self, onCursor] in
+            let h = errors.fileHandleForReading
+            var buffer = Data()
+            var seen = 0, visible = 0
+            defer { if seen > 0 { log("cursor events \(seen) (target visible \(visible))") } }
+            while true {
+                let d = h.availableData
+                if d.isEmpty { break }
+                buffer.append(d)
+                while let nl = buffer.firstIndex(of: 0x0A) {
+                    let line = String(decoding: buffer[buffer.startIndex..<nl], as: UTF8.self)
+                    buffer.removeSubrange(buffer.startIndex...nl)
+                    guard line.hasPrefix(AgentCursorBridge.linePrefix),
+                          let e = try? JSONDecoder().decode(CUAStepEvent.self,
+                                                            from: Data(line.dropFirst(AgentCursorBridge.linePrefix.count).utf8))
+                    else { continue }
+                    if case .willDispatch = e.phase { seen += 1; if e.isVisible { visible += 1 } }
+                    onCursor(e)
+                }
+            }
+        }.start()
         touch(+1)
         log("client connected, child pid \(p.processIdentifier)")
 
