@@ -19,7 +19,8 @@ public enum CUAPointerInput {
         }
 
         func owns(_ type: CGEventType, at time: Date, location: CGPoint?) -> Bool {
-            guard let sent = last[type.rawValue], abs(time.timeIntervalSince(sent)) <= 0.005 else { return false }
+            // WindowServer stamps an event when it processes it, which can lag our post under load.
+            guard let sent = last[type.rawValue], (-0.005...0.05).contains(time.timeIntervalSince(sent)) else { return false }
             // Later drag events may have moved the cursor since the last mouseMoved.
             if type == .mouseMoved || type == .leftMouseDragged, let location, let position {
                 return hypot(location.x - position.x, location.y - position.y) <= 2
@@ -39,8 +40,8 @@ public enum CUAPointerInput {
     }
 
     static func post(_ event: CGEvent) {
-        // Rollback and mouse-up events are allocated before pressing down.
-        event.timestamp = DispatchTime.now().uptimeNanoseconds
+        // Constructed events carry timestamp 0, which the system stamps at post time. That keeps
+        // pre-allocated rollback and mouse-up events correct (and the clock's units are not ours to guess).
         let type = event.type, point = event.location
         history.withLock { $0.record(type, at: Date(), point: point) }
         event.post(tap: .cghidEventTap)
@@ -176,9 +177,14 @@ enum InputEvents {
     // two engines share a backend. Never run the full preflight during a drag.
     @TaskLocal static var dragLeaseValid: (@Sendable () async -> Bool)?
 
+    /// The real user touched the mouse or keyboard: they have the pointer now.
+    struct LeaseLost: Error, CustomStringConvertible {
+        var description: String { "输入租约已失效：用户正在操作鼠标或键盘" }
+    }
+
     static func checkLease(_ valid: (@Sendable () async -> Bool)?) async throws {
         try Task.checkCancellation()
-        if let valid, !(await valid()) { throw CUAError.failure("输入租约已失效") }
+        if let valid, !(await valid()) { throw LeaseLost() }
         try Task.checkCancellation()
     }
 
@@ -211,10 +217,17 @@ enum InputEvents {
                 try clickPair(down: { down.postToPid(pid) }, up: { up.postToPid(pid) })
             }
         case .scroll(let dx, let dy):
-            guard let point = CGEvent(source: nil)?.location,
+            guard var point = CGEvent(source: nil)?.location,
                   let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
                                       wheel1: dy, wheel2: dx, wheel3: 0)
             else { throw Failure.creationFailed }
+            // Scrolling goes to whatever is under the pointer. On a borrowed screen the pointer
+            // is still wherever the user left it, so put it over the target window first.
+            if pointerBorrowed, (try? hitTest(point, pid: pid)) == nil, let center = frontWindowCenter(pid: pid) {
+                let moved = Date()
+                CUAPointerInput.announce(start: moved, end: moved.addingTimeInterval(0.1))
+                if CGWarpMouseCursorPosition(center) == .success { CUAPointerInput.didWarp(to: center); point = center }
+            }
             try hitTest(point, pid: pid)
             event.location = point
             try Task.checkCancellation()
@@ -230,6 +243,22 @@ enum InputEvents {
         }
     }
 
+    /// Set by the engine when this step runs on a borrowed screen (user away): the pointer may be
+    /// moved for it, and the borrow restores it afterwards.
+    @TaskLocal static var pointerBorrowed = false
+
+    static func frontWindowCenter(pid: pid_t) -> CGPoint? {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
+        for info in list where (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid
+            && (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 {
+            guard let b = info[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: b as CFDictionary), r.width >= 50, r.height >= 50 else { continue }
+            return CGPoint(x: r.midX, y: r.midY)
+        }
+        return nil
+    }
+
     struct Pointer {
         let hit: (CGPoint) throws -> Void
         let checkActive: () throws -> Void
@@ -239,6 +268,8 @@ enum InputEvents {
         let escape: (CGEvent) -> Void
         let announce: (Date, Date) -> Void
         let sleep: @Sendable (Duration) async throws -> Void
+        /// Where the cursor is now (to release under the user's hand without moving it).
+        var location: () -> CGPoint? = { nil }
 
         static func live(pid: pid_t) -> Pointer {
             Pointer(hit: { _ = try hitTest($0, pid: pid) }, checkActive: { try requireActive(pid) },
@@ -248,7 +279,7 @@ enum InputEvents {
                         }
                     }, hid: CUAPointerInput.post, secure: { IsSecureEventInputEnabled() },
                     escape: { $0.postToPid(pid) }, announce: CUAPointerInput.announce,
-                    sleep: { try await Task.sleep(for: $0) })
+                    sleep: { try await Task.sleep(for: $0) }, location: { CGEvent(source: nil)?.location })
         }
 
         private func ready(isolation: isolated (any Actor)? = #isolation) async throws {
@@ -264,6 +295,8 @@ enum InputEvents {
             let move = try mouse(.mouseMoved, point, .left, 0)
             try await ready()
             let start = Date()
+            // Announce before posting so other processes sampling idle time never see our move as the user.
+            announce(start, start.addingTimeInterval(0.1))
             try warp(point)
             hid(move)
             // A long dwell must not mask real user input as our own.
@@ -277,52 +310,92 @@ enum InputEvents {
         func drag(from: CGPoint, to: CGPoint, isolation: isolated (any Actor)? = #isolation) async throws {
             try hit(from)
             try hit(to)
-            // Prepare the full rollback before pressing down. Cleanup must work even
-            // after cancellation, lease revocation, loss of focus or event allocation failure.
+            // Prepare every event before pressing down. Cleanup must work even after
+            // cancellation, lease revocation, loss of focus or event allocation failure.
             let down = try mouse(.leftMouseDown, from)
             let back = try mouse(.leftMouseDragged, from)
             let up = try mouse(.leftMouseUp, from)
+            // The first segment crosses AppKit's drag threshold (~3 pt), so an abort can't be read as a click.
+            let distance = hypot(to.x - from.x, to.y - from.y)
+            let first = distance > 0 ? min(1, 6 / distance) : 1
+            let points = (1...10).map { i -> CGPoint in
+                let t = max(CGFloat(i) / 10, first)
+                return t >= 1 ? to : CGPoint(x: from.x + t * (to.x - from.x), y: from.y + t * (to.y - from.y))
+            }
+            let moves = try points.map { try mouse(.leftMouseDragged, $0) }
             let code = CGKeyCode(kVK_Escape)
             guard let escDown = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
                   let escUp = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
             else { throw Failure.creationFailed }
             escDown.flags = []
             escUp.flags = []
-            // Hit tests and event creation can outlive the lease. Recheck before
-            // down: if revoked just after it, a down/up at the source can still click.
+            // Hit tests and event creation can outlive the lease. Recheck right before down.
             try await ready()
             let start = Date()
+            // Provisional window first: another process may sample idle time mid-drag.
+            announce(start, start.addingTimeInterval(0.25))
             try warp(from)
             defer { announce(start, Date()) }
             hid(down)
-            var lastMove: CGPoint?
-            var completed = false
+            // First segment with no suspension after down, so no abort can turn into a
+            // down/up click on the source element.
+            try? warp(points[0])
+            hid(moves[0])
+            var lastMove = points[0]
+            enum Outcome { case completed, cancelled, userTookOver, failed }
+            var outcome = Outcome.failed
             defer {
-                if completed {
-                    up.location = to
-                } else if let lastMove {
-                    // Esc stays PID-directed even if another app took focus.
+                func escapeIfMoved() {
+                    // Esc stays PID-directed even if another app took focus. It cancels drag sessions.
                     if hypot(lastMove.x - from.x, lastMove.y - from.y) >= 3, !secure() {
                         escape(escDown)
                         escape(escUp)
                     }
+                }
+                // A cancel can race the user grabbing the mouse (emergency stop revokes the lease and
+                // cancels). If the pointer is no longer where we left it, someone else moved it.
+                if outcome != .completed, outcome != .userTookOver, let now = location(),
+                   hypot(now.x - lastMove.x, now.y - lastMove.y) > 2 {
+                    outcome = .userTookOver
+                }
+                switch outcome {
+                case .completed:
+                    up.location = to
+                case .userTookOver:
+                    // The user has the mouse (or another app has the focus): never move the
+                    // cursor under them. Cancel our drag and release where the pointer is.
+                    escapeIfMoved()
+                    up.location = location() ?? lastMove
+                case .cancelled, .failed:
+                    // Nobody else is using the pointer: return to the start so the value is unchanged.
+                    escapeIfMoved()
                     try? warp(from)
                     hid(back)
                 }
                 hid(up)
             }
-            for i in 1...10 {
-                try await sleep(.milliseconds(12))
-                let t = CGFloat(i) / 10
-                let point = i == 10 ? to : CGPoint(x: from.x + t * (to.x - from.x), y: from.y + t * (to.y - from.y))
-                let move = try mouse(.leftMouseDragged, point)
-                try await ready()
-                try warp(point)
-                hid(move)
-                lastMove = point
+            do {
+                for (point, move) in zip(points, moves).dropFirst() {
+                    try await sleep(.milliseconds(12))
+                    try await ready()
+                    try warp(point)
+                    hid(move)
+                    lastMove = point
+                }
+            } catch is LeaseLost {
+                outcome = .userTookOver
+                throw LeaseLost()
+            } catch is CancellationError {
+                // Already at the destination (short drags get there on the first segment): it is done.
+                if lastMove == to { outcome = .completed; return }
+                outcome = .cancelled
+                throw CancellationError()
+            } catch let error as Failure where error == .inactive {
+                outcome = .userTookOver
+                throw error
             }
             // A concurrent cancellation after the final move must release at the destination.
-            completed = true
+            outcome = .completed
         }
     }
 

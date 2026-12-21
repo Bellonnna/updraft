@@ -18,7 +18,8 @@ final class MCPServer: @unchecked Sendable {
     private var clientSupportsElicitation = false
     private let gate = SafetyGate()
     // Keep an idle baseline across separate act calls (including hover → screenshot → drag).
-    private let monitor = PresenceMonitor(agentInput: CUAPointerInput.windows)
+    private let monitor = PresenceMonitor(probe: LivePresenceProbe(frontPID: { MCPServer.focusedPID() }),
+                                          agentInput: CUAPointerInput.windows)
     /// Refuse to act if the user touched mouse/keyboard this recently (user always wins).
     var userGraceSeconds: Double = 1.5
     // Between drag segments: a real mouse/keyboard event in the last 250 ms means the user took over;
@@ -258,7 +259,8 @@ final class MCPServer: @unchecked Sendable {
     }
 
     static func secondsSinceUserInput() -> Double {
-        let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel, .leftMouseDragged]
+        let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .flagsChanged,
+                                    .scrollWheel, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged]
         let location = CGEvent(source: nil)?.location
         return types.compactMap { type -> Double? in
             let idle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type)
@@ -270,6 +272,13 @@ final class MCPServer: @unchecked Sendable {
 
     /// AX stays fresh without a run loop.
     static func focusedPID() -> pid_t? {
+        // Some apps fail the system-wide focus query (WeChat: -25204). Without a run loop
+        // NSWorkspace can be stale, so it is the last resort.
+        axFocusedPID() ?? LivePresenceProbe.frontWindowOwner()
+            ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+    }
+
+    private static func axFocusedPID() -> pid_t? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString,
                                             &value) == .success, let v = value,

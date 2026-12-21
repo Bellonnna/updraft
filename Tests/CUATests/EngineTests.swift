@@ -222,11 +222,10 @@ final class EngineTests: XCTestCase {
             state.isWebWindowHidden = hidden && web
             state.isWindowThumbnail = hidden
             for action in ax { XCTAssertEqual(CUAEngine.need(for: action, target: state), expected) }
-            for action in [CUAAction.click(.zero), .scroll(dx: 1, dy: 1)] {
-                XCTAssertEqual(CUAEngine.need(for: action, target: state), .foreground)
-            }
+            XCTAssertEqual(CUAEngine.need(for: .click(.zero), target: state), .foreground)
+            // Scrolling lands under the pointer, so a borrowed screen must be allowed to move it.
             for action in [CUAAction.hover(.zero), .hoverAt(target), .drag(from: .zero, to: .zero),
-                           .dragFrom(target, to: .zero)] {
+                           .dragFrom(target, to: .zero), .scroll(dx: 1, dy: 1)] {
                 XCTAssertEqual(CUAEngine.need(for: action, target: state), .pointer)
             }
         }

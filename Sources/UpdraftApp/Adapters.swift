@@ -16,6 +16,8 @@ final class OverlayAdapter: OverlaySink, HUDSink {
     private var status: HUDStatus = .standby
     /// Fired whenever the controller enters standby (manual, idle timeout or the model's go_standby).
     var onStandby: (@MainActor () -> Void)?
+    /// Every sticky notice card shown (results, "while you were away"); the app logs them.
+    var onNotice: (@MainActor (String) -> Void)?
 
     init(controller: OverlayController) { self.controller = controller }
 
@@ -48,6 +50,7 @@ final class OverlayAdapter: OverlaySink, HUDSink {
 
     func notice(_ text: String, sound: Bool, onClick: @escaping @Sendable () -> Void) async {
         controller.notice(String(text.prefix(120)), kind: Self.kind(of: text)) { onClick() }
+        onNotice?(text)
         if sound, let chime = NSSound(named: "Tink") { chime.volume = 0.35; chime.play() }
     }
 

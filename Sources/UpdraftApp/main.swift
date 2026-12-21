@@ -209,7 +209,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let monitor = PresenceMonitor(agentInput: agentInputWindows)
         let awayAfter = InteractionController.Settings().presenceThresholds.awayAfter
         presenceTask?.cancel()
-        presenceTask = Task { for await s in monitor.changes(awayAfter: awayAfter) { await ic.updatePresence(s) } }
+        adapter.onNotice = { [appLog] in appLog.write("卡片：\($0)") }
+        presenceTask = Task { [appLog] in
+            var last: Presence?
+            for await s in monitor.changes(awayAfter: awayAfter) {
+                await ic.updatePresence(s)
+                let now = await ic.presence
+                if now != last { appLog.write("在场状态：\(now.map { "\($0)" } ?? "未知")"); last = now }
+            }
+        }
         // Clicking a notice wakes us the same way the hotkey does (recorder, listeners, menu state).
         await ic.setWakeRequester { [weak self] source in await self?.wake(source) }
         if powerKeeper == nil { powerKeeper = PowerKeeper(hub: hub) }

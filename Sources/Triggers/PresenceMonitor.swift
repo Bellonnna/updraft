@@ -29,7 +29,30 @@ public extension PresenceProbe {
 }
 
 public struct LivePresenceProbe: PresenceProbe {
-    public init() {}
+    private let frontPID: (@Sendable () -> pid_t?)?
+
+    /// Processes without a main run loop (the MCP server) get a stale `NSWorkspace.frontmostApplication`;
+    /// they pass a fresher lookup here.
+    public init(frontPID: (@Sendable () -> pid_t?)? = nil) { self.frontPID = frontPID }
+
+    /// Owner of the front-most ordinary on-screen window: the active app, even when its AX
+    /// focus query fails (some apps return kAXErrorCannotComplete) and without a run loop.
+    public static func frontWindowOwner(excluding own: pid_t = getpid()) -> pid_t? {
+        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
+        for info in list {
+            guard (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, pid != own,
+                  // Stage Manager strip thumbnails belong to WindowManager; agents and helpers aren't "the app".
+                  NSRunningApplication(processIdentifier: pid)?.activationPolicy == .regular,
+                  ((info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1) > 0,
+                  let b = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: b as CFDictionary),
+                  rect.width >= 50, rect.height >= 50 else { continue }
+            return pid
+        }
+        return nil
+    }
 
     public func hidIdleSeconds() -> Double {
         let anyInput = CGEventType(rawValue: ~0)!
@@ -42,6 +65,9 @@ public struct LivePresenceProbe: PresenceProbe {
     }
 
     public func frontmost() -> (pid: pid_t, bundleID: String?)? {
+        if let frontPID, let pid = frontPID() {
+            return (pid: pid, bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier)
+        }
         guard let app = NSWorkspace.shared.frontmostApplication else { return nil }
         return (pid: app.processIdentifier, bundleID: app.bundleIdentifier)
     }

@@ -143,8 +143,8 @@ public actor CUAEngine {
     /// might only appear once a hidden browser window is brought forward.
     public nonisolated static func need(for action: CUAAction, target: AppState) -> StepNeed {
         switch action {
-        case .drag, .dragFrom, .hover, .hoverAt: .pointer
-        case .click, .scroll: .foreground
+        case .drag, .dragFrom, .hover, .hoverAt, .scroll: .pointer
+        case .click: .foreground
         default:
             target.webContentUnavailable == "background_window" ||
             (target.isWebProcess && (target.isWebWindowHidden || target.isWindowThumbnail || target.windowVisible == false))
@@ -683,6 +683,11 @@ public actor CUAEngine {
             case .drag, .hover:
                 try await InputEvents.$dragLeaseValid.withValue(options.pointerLeaseValid) {
                     try await backend.dispatch(action, pid: app.pid)
+                }
+            case .scroll:
+                let borrowed = timing.decision == "goThenRestore"
+                timing.note = try await InputEvents.$pointerBorrowed.withValue(borrowed) {
+                    try await backend.dispatchWithNote(action, pid: app.pid)
                 }
             default:
                 timing.note = try await backend.dispatchWithNote(action, pid: app.pid)
