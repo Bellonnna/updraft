@@ -93,7 +93,10 @@ public final class AppleTextToSpeech: TextToSpeech, @unchecked Sendable {
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = voice
         utterance.rate = rate
-        synth.write(utterance) { buffer in
+        // `[self]`: the synthesizer must outlive the write even if the caller dropped us (e.g. `AppleTextToSpeech().synthesize`);
+        // AVSpeechSynthesizer releases this block once the last buffer is delivered, which breaks the cycle.
+        synth.write(utterance) { [self] buffer in
+            _ = self
             guard let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 else { cont.finish(); return }
             cont.yield((Self.int16(pcm), Int(pcm.format.sampleRate)))
         }

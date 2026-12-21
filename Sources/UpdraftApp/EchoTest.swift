@@ -10,7 +10,9 @@ enum EchoTest {
         let log = AppLog(name: "echo-test", truncate: true)
         let phrase = "这是一段回声测试，助手说话的声音不应该被当成用户插话。"
         var pcm = Data(), rate = 22050
-        for await chunk in AppleTextToSpeech().synthesize(phrase) { pcm.append(chunk.pcm); rate = chunk.sampleRate }
+        let tts = AppleTextToSpeech()
+        for await chunk in tts.synthesize(phrase) { pcm.append(chunk.pcm); rate = chunk.sampleRate }
+        withExtendedLifetime(tts) {}
         let seconds = Double(pcm.count / 2) / Double(rate)
         log.write(String(format: "测试语音 %.1f 秒", seconds))
         var results: [(Bool, Double, Double, Double)] = []
