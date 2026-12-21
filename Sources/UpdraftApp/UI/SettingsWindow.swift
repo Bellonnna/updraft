@@ -12,9 +12,9 @@ final class SettingsWindowController: NSWindowController {
     static let shared = SettingsWindowController()
 
     enum Tab: Int, CaseIterable {
-        case general, model, voice, permissions
-        var title: String { ["通用", "模型", "语音", "权限"][rawValue] }
-        var symbol: String { ["gearshape", "cpu", "waveform", "lock.shield"][rawValue] }
+        case general, model, executors, voice, permissions
+        var title: String { ["通用", "模型", "执行器", "语音", "权限"][rawValue] }
+        var symbol: String { ["gearshape", "cpu", "hammer", "waveform", "lock.shield"][rawValue] }
     }
 
     let model = SettingsModel()
@@ -57,6 +57,7 @@ struct SettingsPane: View {
             switch tab {
             case .general: GeneralPane()
             case .model: ModelPane()
+            case .executors: ExecutorPane()
             case .voice: VoicePane()
             case .permissions: PermissionsPane()
             }
@@ -84,7 +85,19 @@ final class SettingsModel {
     var modelName: String { didSet { d.set(modelName.trimmingCharacters(in: .whitespaces), forKey: "llmModel"); markRestart() } }
     var supportsImages: Bool { didSet { d.set(supportsImages, forKey: "llmImages"); markRestart() } }
     var subscriptionModel: String { didSet { d.set(subscriptionModel, forKey: "subscriptionModel"); markRestart() } }
+    var gptLiveModel: String { didSet { d.set(gptLiveModel.trimmingCharacters(in: .whitespaces), forKey: "gptLiveModel"); markRestart() } }
+    var gptLiveBackend: String { didSet { d.set(gptLiveBackend.trimmingCharacters(in: .whitespaces), forKey: "gptLiveBackend"); markRestart() } }
+    /// OpenAI Realtime gateway (api.openai.com by default; OpenRouter's realtime endpoint works too).
+    var realtimeEndpoint: String { didSet { d.set(realtimeEndpoint.trimmingCharacters(in: .whitespaces), forKey: "realtimeEndpoint"); markRestart() } }
+    var realtimeModel: String { didSet { d.set(realtimeModel.trimmingCharacters(in: .whitespaces), forKey: "realtimeModel"); markRestart() } }
     var connection: ConnectionState = .idle
+
+    // Executors
+    /// "" = automatic (first available, in the order of `executorChoices`).
+    var defaultExecutor: String { didSet { d.set(defaultExecutor, forKey: "defaultExecutor"); markRestart() } }
+    var customACPCommand: String { didSet { d.set(customACPCommand.trimmingCharacters(in: .whitespaces), forKey: "customACPCommand"); markRestart() } }
+    /// Filled off the main thread: finding CLIs reads the login shell's PATH once.
+    private(set) var executorChoices: [ExecutorChoice] = []
 
     // Voice
     var echoMode: EchoMode { didSet { EchoMode.current = echoMode; markRestart() } }
@@ -112,20 +125,53 @@ final class SettingsModel {
     enum ConnectionState: Equatable { case idle, testing, ok(String), failed(String) }
 
     init() {
-        provider = d.string(forKey: "realtimeProvider") ?? "subscription"
+        provider = d.string(forKey: "realtimeProvider") ?? ""
         baseURL = d.string(forKey: "llmBaseURL") ?? ""
         modelName = d.string(forKey: "llmModel") ?? ""
         supportsImages = d.bool(forKey: "llmImages")
+        gptLiveModel = d.string(forKey: "gptLiveModel") ?? ""
+        gptLiveBackend = d.string(forKey: "gptLiveBackend") ?? ""
+        realtimeEndpoint = d.string(forKey: "realtimeEndpoint") ?? ""
+        realtimeModel = d.string(forKey: "realtimeModel") ?? ""
+        defaultExecutor = d.string(forKey: "defaultExecutor") ?? ""
+        customACPCommand = d.string(forKey: "customACPCommand") ?? ""
         subscriptionModel = d.string(forKey: "subscriptionModel") ?? "gpt-6-luna"
         echoMode = EchoMode.current
         voiceID = d.string(forKey: "voiceIdentifier") ?? ""
         launchAtLogin = SMAppService.mainApp.status == .enabled
+        // Nothing chosen yet: show what the app will actually use (first ready, full duplex first).
+        if provider.isEmpty { provider = providerChoices.first(where: \.ready)?.id ?? "subscription" }
         refresh()
     }
 
     func refresh() {
         permissions = Permissions.status()
         outputRoute = AudioRoute.outputDescription()
+        Task.detached { [weak self] in
+            let found = Self.detectExecutors()
+            await MainActor.run { self?.executorChoices = found }
+        }
+    }
+
+    /// Synchronous detection, for offscreen renders that cannot wait for the async refresh.
+    func detectExecutorsNow() { executorChoices = Self.detectExecutors() }
+
+    struct ExecutorChoice: Identifiable, Equatable, Sendable {
+        let id: String, name: String, account: String, installed: Bool, install: String
+    }
+
+    /// Codex and Claude Code have dedicated adapters; everything else speaks ACP.
+    nonisolated static func detectExecutors() -> [ExecutorChoice] {
+        var out: [ExecutorChoice] = [
+            .init(id: "codex", name: "Codex", account: "ChatGPT 订阅；能操作界面",
+                  installed: CodexAppServerExecutor.resolvePath() != nil, install: "安装 ChatGPT 桌面版，或 npm i -g @openai/codex"),
+            .init(id: "claude-code", name: "Claude Code", account: "Claude 订阅或 Anthropic API Key",
+                  installed: ClaudeCodeExecutor.resolvePath() != nil, install: "npm i -g @anthropic-ai/claude-code"),
+        ]
+        out += ACPCatalog.all.map {
+            .init(id: $0.id, name: $0.name, account: $0.account, installed: AgentEnvironment.which($0.binaries) != nil, install: $0.install)
+        }
+        return out
     }
 
     private func markRestart() { needsRestart = true }
@@ -143,6 +189,9 @@ final class SettingsModel {
     // Provider availability, shown on each choice.
     struct ProviderChoice: Identifiable {
         let id: String, title: String, subtitle: String, symbol: String, ready: Bool, status: String
+        /// Full duplex: the model hears and speaks itself (interruptible, natural voice). Otherwise a cascade through
+        /// Apple's on-device recognition and speech, which is noticeably weaker.
+        var duplex: Bool { ["gptlive", "moss", "openai"].contains(id) }
     }
 
     var providerChoices: [ProviderChoice] {
@@ -150,15 +199,18 @@ final class SettingsModel {
         let apiReady = URL(string: baseURL)?.scheme != nil && !modelName.isEmpty
         let moss = Keychain.secret("moss-live", env: "MOSS_API_KEY") != nil
         let openai = Keychain.secret("openai", env: "OPENAI_API_KEY") != nil
+        let realtime = openai || Keychain.secret("realtime", env: "REALTIME_API_KEY") != nil
         return [
-            .init(id: "subscription", title: "ChatGPT 订阅", subtitle: "用 ChatGPT 桌面版的登录，不需要 Key。本机识别和朗读",
-                  symbol: "person.crop.circle.badge.checkmark", ready: codex, status: codex ? "可用" : "未安装 ChatGPT 桌面版"),
-            .init(id: "api", title: "兼容 OpenAI 的 API", subtitle: "DeepSeek、Ollama 等任何兼容接口。本机识别和朗读",
-                  symbol: "network", ready: apiReady, status: apiReady ? "已配置" : "需要地址和模型名"),
-            .init(id: "moss", title: "MOSS-Live", subtitle: "全双工实时语音，可以边听边说",
+            .init(id: "gptlive", title: "GPT-Live", subtitle: "OpenAI 全双工语音，后台模型替它看屏幕和动手",
+                  symbol: "waveform.badge.mic", ready: openai, status: openai ? "已配置" : "需要 OpenAI Key"),
+            .init(id: "moss", title: "MOSS-Live", subtitle: "全双工语音，自带看屏幕，价格最低",
                   symbol: "waveform.circle", ready: moss, status: moss ? "已配置" : "需要 Key"),
-            .init(id: "openai", title: "OpenAI Realtime", subtitle: "OpenAI 实时语音接口",
-                  symbol: "bolt.horizontal.circle", ready: openai, status: openai ? "已配置" : "需要 Key"),
+            .init(id: "openai", title: "OpenAI Realtime", subtitle: "gpt-realtime，也可以走 OpenRouter",
+                  symbol: "bolt.horizontal.circle", ready: realtime, status: realtime ? "已配置" : "需要 Key"),
+            .init(id: "subscription", title: "ChatGPT 订阅", subtitle: "不用 Key，免费；本机识别和朗读，音质一般",
+                  symbol: "person.crop.circle.badge.checkmark", ready: codex, status: codex ? "可用" : "未安装 ChatGPT 桌面版"),
+            .init(id: "api", title: "兼容 OpenAI 的 API", subtitle: "DeepSeek、Ollama 等；本机识别和朗读",
+                  symbol: "network", ready: apiReady, status: apiReady ? "已配置" : "需要地址和模型名"),
         ]
     }
 
@@ -213,7 +265,9 @@ struct FooterNote: View {
     let text: String
     init(_ text: String) { self.text = text }
     var body: some View {
-        Text(text).font(.dsCaption).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
+        Text(text).font(.dsCaption).foregroundStyle(.secondary)
+            .multilineTextAlignment(.leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -272,7 +326,6 @@ private struct GeneralPane: View {
                         NSWorkspace.shared.activateFileViewerSelecting([Self.workspace])
                     }
                 }
-                LabeledContent("执行器") { Text("Codex（ChatGPT 订阅）、Claude Code").foregroundStyle(.secondary) }
             } header: {
                 Text("后台任务")
             }
@@ -306,23 +359,101 @@ struct KeyCap: View {
     }
 }
 
+private struct ExecutorPane: View {
+    @Environment(SettingsModel.self) private var model
+    @State private var showMore = false
+
+    var body: some View {
+        @Bindable var model = model
+        let installed = model.executorChoices.filter(\.installed)
+        let missing = model.executorChoices.filter { !$0.installed }
+        Form {
+            Section {
+                Picker("默认执行器", selection: $model.defaultExecutor) {
+                    Text("自动（第一个可用的）").tag("")
+                    ForEach(installed) { Text($0.name).tag($0.id) }
+                }
+            } footer: {
+                FooterNote("对话模型把耗时的任务交给执行器，自己继续陪你聊。执行器用它自己的账号和额度，和对话模型互不影响")
+            }
+            Section("已安装") {
+                if model.executorChoices.isEmpty {
+                    ProgressView().controlSize(.small)
+                } else if installed.isEmpty {
+                    Text("还没有检测到执行器").foregroundStyle(.secondary)
+                }
+                ForEach(installed) { ExecutorRow(choice: $0) }
+            }
+            if !missing.isEmpty {
+                Section {
+                    DisclosureGroup("还支持 \(missing.count) 种，装好后自动出现", isExpanded: $showMore) {
+                        ForEach(missing) { ExecutorRow(choice: $0) }
+                    }
+                }
+            }
+            Section {
+                TextField("ACP 命令", text: $model.customACPCommand, prompt: Text("npx some-agent-acp"))
+            } header: {
+                Text("自定义")
+            } footer: {
+                FooterNote("任何支持 Agent Client Protocol（ACP）的工具都能接入：填它启动 ACP 服务的命令")
+            }
+            Section {
+                Text("执行器沿用你在它自己那里的设置，比如你已经允许 Codex 访问的文件夹。超出范围的操作会弹出确认卡片，只有你点了才会执行。Claude Code 在后台没法弹出确认，超出它已允许范围的操作会被跳过")
+                    .font(.dsCallout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            } header: {
+                Text("权限")
+            }
+            RestartFooter()
+        }
+    }
+}
+
+struct ExecutorRow: View {
+    let choice: SettingsModel.ExecutorChoice
+    var body: some View {
+        HStack(alignment: .center, spacing: DS.Space.m) {
+            VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                Text(choice.name).font(.dsHeadline)
+                Text(choice.installed ? choice.account : choice.install)
+                    .font(choice.installed ? .dsCaption : .system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            Spacer(minLength: DS.Space.s)
+            if choice.installed { StatusBadge(text: "可用", ok: true) }
+        }
+        .padding(.vertical, DS.Space.xxs)
+    }
+}
+
 private struct ModelPane: View {
     @Environment(SettingsModel.self) private var model
     @State private var apiKey = ""
     @State private var mossKey = ""
     @State private var openAIKey = ""
+    @State private var realtimeKey = ""
 
     var body: some View {
         @Bindable var model = model
         Form {
             Section {
-                ForEach(model.providerChoices) { choice in
+                ForEach(model.providerChoices.filter(\.duplex)) { choice in
                     ProviderRow(choice: choice, selected: model.provider == choice.id) { model.provider = choice.id }
                 }
             } header: {
-                Text("实时模型")
+                Text("全双工（推荐）")
             } footer: {
-                FooterNote("选中的模型不可用时，会自动改用下一个可用的")
+                FooterNote("模型自己听和说：可以随时打断，声音自然，能听出语气")
+            }
+            Section {
+                ForEach(model.providerChoices.filter { !$0.duplex }) { choice in
+                    ProviderRow(choice: choice, selected: model.provider == choice.id) { model.provider = choice.id }
+                }
+            } header: {
+                Text("轮流对话")
+            } footer: {
+                FooterNote("用苹果本机识别和朗读：要等你说完才回答，声音偏机械。选中的模型不可用时，会自动改用下一个可用的")
             }
             switch model.provider {
             case "subscription":
@@ -345,8 +476,26 @@ private struct ModelPane: View {
                 }
             case "moss":
                 Section("MOSS-Live") { KeyField(title: "API Key", account: "moss-live", text: $mossKey) }
+            case "gptlive":
+                Section {
+                    KeyField(title: "OpenAI Key", account: "openai", text: $openAIKey)
+                    TextField("语音模型", text: $model.gptLiveModel, prompt: Text("gpt-live-1.2"))
+                    TextField("后台模型", text: $model.gptLiveBackend, prompt: Text("gpt-6-luna"))
+                } header: {
+                    Text("GPT-Live")
+                } footer: {
+                    FooterNote("语音按分钟计费（约 $0.05/分钟，待机不计）；看屏幕和操作由后台模型完成，按 token 另计")
+                }
             default:
-                Section("OpenAI Realtime") { KeyField(title: "API Key", account: "openai", text: $openAIKey) }
+                Section {
+                    KeyField(title: "API Key", account: "realtime", text: $realtimeKey)
+                    TextField("地址", text: $model.realtimeEndpoint, prompt: Text("wss://api.openai.com/v1/realtime"))
+                    TextField("模型", text: $model.realtimeModel, prompt: Text("gpt-realtime"))
+                } header: {
+                    Text("OpenAI Realtime")
+                } footer: {
+                    FooterNote("走 OpenRouter：地址填 wss://openrouter.ai/api/alpha/realtime，模型填 openai/gpt-realtime-2.1，Key 用 OpenRouter 的。留空 Key 时使用上面的 OpenAI Key")
+                }
             }
             RestartFooter()
         }

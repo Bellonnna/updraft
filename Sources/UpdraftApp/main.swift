@@ -134,6 +134,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         await hub.register(CodexAppServerExecutor(config: .init(cwd: workspace)))
         await hub.register(ClaudeCodeExecutor(config: .init(cwd: workspace)))
+        // Every ACP agent (dsh, Gemini CLI, OpenCode, Qwen Code, Cursor…) through one adapter, with Updraft's
+        // computer-use MCP attached so they can operate apps too.
+        let cua = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("updraft-cua-mcp")
+        let mcp = FileManager.default.isExecutableFile(atPath: cua.path)
+            ? [ACPExecutor.MCPServer(name: "updraft-cua", command: cua.path)] : []
+        var acp = ACPCatalog.all
+        if let line = UserDefaults.standard.string(forKey: "customACPCommand"), let custom = ACPCatalog.custom(commandLine: line) {
+            acp.append(custom)
+        }
+        for agent in acp { await hub.register(ACPExecutor(agent: agent, config: .init(cwd: workspace, mcpServers: mcp))) }
+        if let preferred = UserDefaults.standard.string(forKey: "defaultExecutor") { await hub.prefer(preferred) }
         do { try await hub.restoreWaiting() }
         catch { appLog.write("恢复等待任务失败：\(error)"); overlay.toast("上次等待中的任务没能恢复：\(error.localizedDescription)", kind: .error) }
 
@@ -195,14 +206,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func makeProvider() -> (any RealtimeProvider)? {
         let d = UserDefaults.standard
         let preferred = d.string(forKey: "realtimeProvider")
-        let fallback = ["moss", "openai", "api", "subscription"]
+        // Full-duplex first: Apple's on-device recognition and speech (the cascade) is the weakest experience.
+        let fallback = ["gptlive", "moss", "openai", "api", "subscription"]
         let order = (preferred.map { [$0] } ?? []) + fallback.filter { $0 != preferred }
         for id in order {
             switch id {
             case "moss":
                 if let key = Keychain.secret("moss-live", env: "MOSS_API_KEY") { return MossLiveProvider(options: .init(apiKey: key)) }
+            case "gptlive":
+                if let key = Keychain.secret("openai", env: "OPENAI_API_KEY") {
+                    var o = GPTLiveProvider.Options(apiKey: key)
+                    if let m = d.string(forKey: "gptLiveModel"), !m.isEmpty { o.model = m }
+                    if let m = d.string(forKey: "gptLiveBackend"), !m.isEmpty { o.backendModel = m }
+                    return GPTLiveProvider(options: o)
+                }
             case "openai":
-                if let key = Keychain.secret("openai", env: "OPENAI_API_KEY") { return OpenAIRealtimeProvider(options: .init(apiKey: key)) }
+                // A dedicated gateway key (e.g. OpenRouter) wins; otherwise the OpenAI key.
+                if let key = Keychain.secret("realtime", env: "REALTIME_API_KEY") ?? Keychain.secret("openai", env: "OPENAI_API_KEY") {
+                    var o = OpenAIRealtimeProvider.Options(apiKey: key)
+                    if let e = d.string(forKey: "realtimeEndpoint").flatMap(URL.init(string:)), e.scheme != nil { o.endpoint = e }
+                    if let m = d.string(forKey: "realtimeModel"), !m.isEmpty { o.model = m }
+                    return OpenAIRealtimeProvider(options: o)
+                }
             case "api":
                 if let base = d.string(forKey: "llmBaseURL").flatMap(URL.init(string:)), let model = d.string(forKey: "llmModel"), !model.isEmpty {
                     let brain = OpenAICompatBrain(config: .init(baseURL: base, apiKey: Keychain.secret("llm-api", env: "UPDRAFT_LLM_KEY"),
@@ -224,6 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static func label(_ id: String) -> String {
         if id.contains("codex-subscription") { return "ChatGPT 订阅（\(id.split(separator: ":").last ?? "")）" }
         if id.contains("openai-compat") { return "自定义 API（\(id.split(separator: ":").last ?? "")）" }
+        if id.hasPrefix("gpt-live") { return "GPT-Live" }
         if id.contains("moss") { return "MOSS-Live" }
         if id.contains("openai") { return "OpenAI Realtime" }
         return id

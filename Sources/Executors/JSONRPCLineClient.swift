@@ -81,9 +81,12 @@ public final class JSONRPCLineClient: @unchecked Sendable {
     public let inbound: AsyncStream<Inbound>
     private let inboundCont: AsyncStream<Inbound>.Continuation
     private var readTask: Task<Void, Never>?
+    /// Strict JSON-RPC peers (ACP agents) want `"jsonrpc": "2.0"` on every message; Codex app-server omits it.
+    private let header: Bool
 
-    public init(transport: LineTransport) {
+    public init(transport: LineTransport, jsonrpcHeader: Bool = false) {
         self.transport = transport
+        self.header = jsonrpcHeader
         (inbound, inboundCont) = AsyncStream.makeStream(of: Inbound.self)
         readTask = Task { [weak self] in
             for await line in transport.incoming { self?.handle(line) }
@@ -97,7 +100,7 @@ public final class JSONRPCLineClient: @unchecked Sendable {
     /// Times out (and frees the slot) so a wedged server can never block callers such as an emergency stop.
     public func request(_ method: String, _ params: JSONValue = .object([:]), timeout: TimeInterval = 30) async throws -> JSONValue {
         let id: Int = lock.withLock { defer { nextID += 1 }; return nextID }
-        let msg: JSONValue = ["id": .number(Double(id)), "method": .string(method), "params": params]
+        let msg = framed(["id": .number(Double(id)), "method": .string(method), "params": params])
         let timer = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
@@ -124,15 +127,21 @@ public final class JSONRPCLineClient: @unchecked Sendable {
     public func notify(_ method: String, _ params: JSONValue? = nil) throws {
         var o: [String: JSONValue] = ["method": .string(method)]
         if let params { o["params"] = params }
-        try transport.send(JSONValue.object(o).encodedLine())
+        try transport.send(framed(o).encodedLine())
+    }
+
+    private func framed(_ o: [String: JSONValue]) -> JSONValue {
+        var o = o
+        if header { o["jsonrpc"] = .string("2.0") }
+        return .object(o)
     }
 
     public func respond(to id: JSONValue, result: JSONValue) throws {
-        try transport.send(JSONValue.object(["id": id, "result": result]).encodedLine())
+        try transport.send(framed(["id": id, "result": result]).encodedLine())
     }
 
     public func respond(to id: JSONValue, error: JSONRPCError) throws {
-        try transport.send(JSONValue.object(["id": id, "error": ["code": .number(Double(error.code)), "message": .string(error.message)]]).encodedLine())
+        try transport.send(framed(["id": id, "error": ["code": .number(Double(error.code)), "message": .string(error.message)]]).encodedLine())
     }
 
     public func close() { transport.close() }

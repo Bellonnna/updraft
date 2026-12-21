@@ -14,7 +14,9 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
         public var codexPath: String?
         public var cwd: URL
         public var model: String?
-        public var sandbox: String            // read-only | workspace-write | danger-full-access
+        /// read-only | workspace-write | danger-full-access. nil = the user's own Codex config (~/.codex/config.toml),
+        /// so folders they already allowed Codex to use stay allowed; anything beyond that is asked through approval.
+        public var sandbox: String?
         public var approvalPolicy: String     // untrusted | on-request | never
         public var developerInstructions: String
         /// Extra config overrides sent with thread/start (e.g. ["model_reasoning_effort": "low"]).
@@ -22,7 +24,7 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
         public init(codexPath: String? = nil,
                     cwd: URL = FileManager.default.homeDirectoryForCurrentUser,
                     model: String? = nil,
-                    sandbox: String = "workspace-write",
+                    sandbox: String? = nil,
                     approvalPolicy: String = "on-request",
                     developerInstructions: String = CodexAppServerExecutor.defaultInstructions) {
             self.codexPath = codexPath; self.cwd = cwd; self.model = model
@@ -76,13 +78,15 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
                 guard let path = cfg.codexPath ?? CodexAppServerExecutor.resolvePath() else {
                     throw ExecutorError("找不到 codex 可执行文件")
                 }
-                return try ProcessLineTransport(executable: URL(fileURLWithPath: path), arguments: ["app-server"], cwd: cfg.cwd)
+                return try ProcessLineTransport(executable: URL(fileURLWithPath: path), arguments: ["app-server"], cwd: cfg.cwd,
+                                                environment: AgentEnvironment.environment())
             }
         }
     }
 
     public static func resolvePath() -> String? {
-        candidatePaths.first { FileManager.default.isExecutableFile(atPath: $0) }
+        // The ChatGPT app's bundled CLI first (always matches the signed-in account), then the user's own install.
+        candidatePaths.first { FileManager.default.isExecutableFile(atPath: $0) } ?? AgentEnvironment.which(["codex"])
     }
 
     public func isAvailable() async -> Bool {
@@ -146,10 +150,10 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
                     var params: [String: JSONValue] = [
                         "cwd": .string(self.config.cwd.path),
                         "approvalPolicy": .string(self.config.approvalPolicy),
-                        "sandbox": .string(self.config.sandbox),
                         "developerInstructions": .string(self.config.developerInstructions),
                     ]
                     if let m = self.config.model { params["model"] = .string(m) }
+                    if let sb = self.config.sandbox { params["sandbox"] = .string(sb) }
                     if !self.config.extraConfig.isEmpty { params["config"] = .object(self.config.extraConfig) }
                     let r = try await c.request("thread/start", .object(params))
                     guard let threadID = r["thread"]?["id"]?.string else { throw ExecutorError("thread/start 没有返回 thread.id") }

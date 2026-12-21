@@ -61,6 +61,13 @@ public actor TaskHub {
         executors[executor.id] = executor
     }
 
+    /// Moves `id` to the front of the fallback order (the user's default executor).
+    public func prefer(_ id: String) {
+        guard executors[id] != nil else { return }
+        executorOrder.removeAll { $0 == id }
+        executorOrder.insert(id, at: 0)
+    }
+
     /// Picks the hinted executor if available, else the first available one whose caps fit.
     func chooseExecutor(for spec: TaskSpec) async -> (any Executor)? {
         if let hint = spec.executorHint, let e = executors[hint], await e.isAvailable() { return e }

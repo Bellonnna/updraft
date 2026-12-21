@@ -10,6 +10,7 @@ enum RenderUI {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var out: [URL] = []
         let model = SettingsWindowController.shared.model
+        model.detectExecutorsNow()
         for (appearance, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
             for tab in SettingsWindowController.Tab.allCases {
                 let view = SettingsPane(tab: tab).environment(model)
@@ -40,7 +41,7 @@ enum RenderUI {
         host.frame = CGRect(origin: .zero, size: size)
         host.layoutSubtreeIfNeeded()
         // Let SwiftUI finish its first layout pass.
-        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
         let scale: CGFloat = 2
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale), pixelsHigh: Int(size.height * scale),
                                          bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,

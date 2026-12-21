@@ -39,19 +39,15 @@ public final class ClaudeCodeExecutor: Executor, @unchecked Sendable {
             let cfg = config
             self.transportFactory = { args in
                 guard let path = cfg.claudePath ?? ClaudeCodeExecutor.resolvePath() else { throw ExecutorError("找不到 claude 可执行文件") }
-                return try ProcessLineTransport(executable: URL(fileURLWithPath: path), arguments: args, cwd: cfg.cwd)
+                return try ProcessLineTransport(executable: URL(fileURLWithPath: path), arguments: args, cwd: cfg.cwd,
+                                                environment: AgentEnvironment.environment())
             }
         }
     }
 
     public static func resolvePath() -> String? {
-        if let p = candidatePaths.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) { return p }
-        // nvm installs: search PATH from a login-ish environment
-        for dir in (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":") {
-            let p = "\(dir)/claude"
-            if FileManager.default.isExecutableFile(atPath: p) { return p }
-        }
-        return nil
+        // Login-shell PATH first (nvm, pnpm, bun…), then the fixed install locations.
+        AgentEnvironment.which(["claude"]) ?? candidatePaths.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     public func isAvailable() async -> Bool { (config.claudePath ?? Self.resolvePath()) != nil }

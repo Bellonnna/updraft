@@ -5,7 +5,7 @@ import SwiftUI
 /// First-launch guide (spec §3.8): welcome → permissions → model → ready. Skippable at any point; everything here is
 /// also in Settings.
 enum OnboardingStep: Int, CaseIterable {
-    case welcome, permissions, model, ready
+    case welcome, permissions, model, executors, ready
 }
 
 @MainActor @Observable
@@ -100,6 +100,7 @@ struct OnboardingView: View {
                 case .welcome: Welcome()
                 case .permissions: PermissionsStep(settings: model.settings)
                 case .model: ModelStep(settings: model.settings)
+                case .executors: ExecutorStep(settings: model.settings)
                 case .ready: Ready()
                 }
             }
@@ -268,17 +269,101 @@ private struct PermissionsStep: View {
 private struct ModelStep: View {
     @Bindable var settings: SettingsModel
     var body: some View {
-        VStack(spacing: DS.Space.xxl) {
-            StepHeader(title: "选择模型", subtitle: "登录了 ChatGPT 桌面版就能直接用订阅，以后可以在设置里更换").appear(0)
-            GlassList {
-                ForEach(Array(settings.providerChoices.enumerated()), id: \.element.id) { i, choice in
-                    if i > 0 { Divider().padding(.leading, DS.Space.xxl + DS.Space.xs + DS.Space.m) }
-                    ProviderRow(choice: choice, selected: settings.provider == choice.id) { settings.provider = choice.id }
-                        .padding(.vertical, DS.Space.s)
-                }
+        VStack(spacing: DS.Space.l) {
+            StepHeader(title: "选择对话模型", subtitle: "推荐全双工：随时能打断，声音自然。没有 Key 也可以先用 ChatGPT 订阅").appear(0)
+            VStack(alignment: .leading, spacing: DS.Space.s) {
+                GroupCaption("全双工（推荐）")
+                GlassList { rows(settings.providerChoices.filter(\.duplex)) }
+                GroupCaption("轮流对话 · 苹果本机识别和朗读，音质一般").padding(.top, DS.Space.xs)
+                GlassList { rows(settings.providerChoices.filter { !$0.duplex }) }
             }
             .appear(1)
         }
+    }
+
+    @ViewBuilder
+    private func rows(_ choices: [SettingsModel.ProviderChoice]) -> some View {
+        ForEach(Array(choices.enumerated()), id: \.element.id) { i, choice in
+            if i > 0 { Divider().padding(.leading, DS.Space.xxl + DS.Space.xs + DS.Space.m) }
+            ProviderRow(choice: choice, selected: settings.provider == choice.id) { settings.provider = choice.id }
+                .padding(.vertical, DS.Space.xs + DS.Space.xxs)
+        }
+    }
+}
+
+private struct GroupCaption: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+    var body: some View {
+        Text(text).font(.dsCaption).foregroundStyle(.secondary).padding(.leading, DS.Space.l)
+    }
+}
+
+/// Spec 3.8: explain the split. The conversation model talks; executors do the long work on the user's own accounts.
+private struct ExecutorStep: View {
+    @Bindable var settings: SettingsModel
+    var body: some View {
+        let installed = settings.executorChoices.filter(\.installed)
+        let missing = settings.executorChoices.filter { !$0.installed }
+        let hidden = max(0, installed.count - 4)
+        let examples = missing.prefix(3).map(\.name).joined(separator: "、")
+        let moreLine = missing.isEmpty ? "" : "还支持 \(examples) 等 \(missing.count) 种，装好后自动出现"
+        let hiddenLine = hidden > 0 ? "另外 \(hidden) 个已安装的可在设置里选。" : ""
+        VStack(spacing: DS.Space.l) {
+            StepHeader(title: "选择后台执行器",
+                       subtitle: "对话模型负责听和说；耗时的活交给执行器，它用你自己的账号和额度").appear(0)
+            VStack(alignment: .leading, spacing: DS.Space.s) {
+                GroupCaption("已安装 · 点选默认")
+                GlassList {
+                    if installed.isEmpty {
+                        Text(settings.executorChoices.isEmpty ? "正在检测…" : "还没有检测到执行器，可以先跳过")
+                            .font(.dsCallout).foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.vertical, DS.Space.m)
+                    }
+                    ForEach(Array(installed.prefix(4).enumerated()), id: \.element.id) { i, choice in
+                        if i > 0 { Divider() }
+                        ExecutorPick(choice: choice, selected: isDefault(choice, installed)) { settings.defaultExecutor = choice.id }
+                    }
+                }
+                Text("执行器沿用你在它那里的权限设置；超出范围的操作会弹出确认卡片，由你决定。\(hiddenLine)\(moreLine)")
+                    .font(.dsCaption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, DS.Space.l)
+                    .padding(.top, DS.Space.xs)
+            }
+            .frame(width: OnboardingLayout.contentWidth)
+            .appear(1)
+        }
+    }
+
+    private func isDefault(_ c: SettingsModel.ExecutorChoice, _ installed: [SettingsModel.ExecutorChoice]) -> Bool {
+        settings.defaultExecutor.isEmpty ? c.id == installed.first?.id : settings.defaultExecutor == c.id
+    }
+}
+
+private struct ExecutorPick: View {
+    let choice: SettingsModel.ExecutorChoice
+    let selected: Bool
+    let pick: () -> Void
+    var body: some View {
+        Button(action: pick) {
+            HStack(spacing: DS.Space.m) {
+                VStack(alignment: .leading, spacing: DS.Space.xxs) {
+                    Text(choice.name).font(.dsHeadline)
+                    Text(choice.account).font(.dsCaption).foregroundStyle(.secondary)
+                }
+                Spacer(minLength: DS.Space.s)
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 16))
+                    .foregroundStyle(selected ? Color.dsInk : Color.secondary.opacity(0.5))
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .contentShape(Rectangle())
+            .padding(.vertical, DS.Space.s)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 
