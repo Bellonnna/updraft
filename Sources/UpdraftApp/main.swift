@@ -464,6 +464,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+if CommandLine.arguments.contains("--echo-test") {
+    Task { await EchoTest.run(); exit(0) }
+    RunLoop.main.run(until: Date().addingTimeInterval(60))
+    exit(2)
+}
+
 if CommandLine.arguments.contains("--audio-probe") {
     // Off the main thread so a CoreAudio stall cannot wedge anything else; bounded at 30 s.
     Thread.detachNewThread { AudioProbe.run(); exit(0) }
