@@ -5,7 +5,12 @@ import Foundation
 /// changes independent of the running microphone and voice processing graph.
 final class PlaybackConverter {
     static let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
+    private let target: AVAudioFormat
     private var converter: AVAudioConverter?
+
+    init(target: AVAudioFormat = PlaybackConverter.format) {
+        self.target = target
+    }
 
     /// AVAudioConverter invokes the input block synchronously. Each invocation
     /// consumes at most the requested frames, even for a multi-second payload.
@@ -42,7 +47,7 @@ final class PlaybackConverter {
             // filter padding on every rate change (audible gaps between clips).
             guard let source = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(sampleRate),
                                              channels: 1, interleaved: false) else { return }
-            converter = AVAudioConverter(from: source, to: Self.format)
+            converter = AVAudioConverter(from: source, to: target)
             converter?.primeMethod = .none
         }
         guard let converter, let input = Input(pcm16, format: converter.inputFormat) else { return }
@@ -53,7 +58,8 @@ final class PlaybackConverter {
         while true {
             // The player retains scheduled buffers. Give it a fresh one for
             // each 20 ms quantum and check for interruption between quanta.
-            guard let output = AVAudioPCMBuffer(pcmFormat: Self.format, frameCapacity: 960) else { return false }
+            let frames = AVAudioFrameCount(max(1, target.sampleRate / 50))
+            guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: frames) else { return false }
             let status = converter.convert(to: output, error: nil) { count, status in
                 if let buffer = input.read(count) {
                     status.pointee = .haveData

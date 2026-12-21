@@ -121,6 +121,64 @@ final class DuplexAudioTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(out.dropFirst(7200).first), -0.125, accuracy: 0.01)
     }
 
+    func testSevenChannelVPResamplesOnlyProcessedVoiceAt16k() async throws {
+        let io = FakeDuplex()
+        let capture = AudioCapture(input: io, isScreenLocked: { false })
+        defer { capture.stop() }
+        let blocks = Mutex([Data]())
+        try capture.start(active: true, onAudio: { block in blocks.withLock { $0.append(block) } })
+        // The other six channels would reverse the sign if averaged in.
+        try io.feed(tap: 0, rate: 48_000, frames: 9_600, levels: [0.25, -1, -1, -1, -1, -1, -1])
+        try await eventually { blocks.withLock { $0.count >= 9 } }
+        XCTAssertEqual(io.state.withLock { $0.starts }, [true])
+        let pcm = capture.snapshot()
+        XCTAssertEqual(pcm.count, 3200 * 2, accuracy: 128)
+        let block = try XCTUnwrap(blocks.withLock { $0.last })
+        XCTAssertEqual(block.count, 640)
+        let sample = block.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 320, as: Int16.self) }
+        XCTAssertEqual(Int(sample), 8192, accuracy: 8)
+    }
+
+    func testVoiceRoutesStopAtFirstSuccessAndNeverRetryCancellationOrPermission() throws {
+        var tried = [VoiceProcessingRoute]()
+        let selected = try VoiceProcessingRoute.firstWorking { route in
+            tried.append(route)
+            guard route == .explicitMixer else { throw AudioCaptureError.format }
+            return route
+        }
+        XCTAssertEqual(selected, .explicitMixer)
+        XCTAssertEqual(tried, [.outputFirst, .mixerFirst, .bothNodes, .explicitMixer])
+        for error in [CancellationError(), AudioCaptureError.permission] as [Error] {
+            tried.removeAll()
+            XCTAssertThrowsError(try VoiceProcessingRoute.firstWorking { route -> Void in
+                tried.append(route)
+                throw error
+            })
+            XCTAssertEqual(tried, [.outputFirst])
+        }
+        tried.removeAll()
+        XCTAssertThrowsError(try VoiceProcessingRoute.firstWorking { route -> Void in
+            tried.append(route)
+            throw AudioCaptureError.format
+        }) { error in
+            XCTAssertTrue(tried.allSatisfy { error.localizedDescription.contains($0.rawValue) })
+        }
+        XCTAssertEqual(tried, [.outputFirst, .mixerFirst, .bothNodes, .explicitMixer, .hardwarePlayer])
+    }
+
+    func testHardwarePlayerUsesTargetRateAndChannels() throws {
+        let stereo = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
+        let converter = PlaybackConverter(target: stereo)
+        var frames = 0
+        converter.convert(pcm(8192, frames: 3200), sampleRate: 16_000) { buffer in
+            XCTAssertEqual(buffer.format, stereo)
+            XCTAssertLessThanOrEqual(buffer.frameLength, 882)
+            frames += Int(buffer.frameLength)
+            return true
+        }
+        XCTAssertEqual(frames, 8820, accuracy: 160)
+    }
+
     func testFlushDropsScheduledAndPendingSpeechWithoutStoppingInput() async throws {
         let io = FakeDuplex()
         let capture = AudioCapture(input: io, isScreenLocked: { false })

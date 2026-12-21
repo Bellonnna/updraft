@@ -49,6 +49,7 @@ public enum AudioCaptureError: LocalizedError {
 /// One tap, one worker. Release/acquire indices transfer ownership of the written region.
 /// Producer never calls Dispatch or allocates a data object. Overload drops one input buffer.
 private final class MicrophoneFIFO: @unchecked Sendable {
+    private let processed: Bool
     private let capacity = 32_768
     private let samples: UnsafeMutablePointer<Float>
     private let head = Atomic<Int>(0)
@@ -57,7 +58,8 @@ private final class MicrophoneFIFO: @unchecked Sendable {
     private let closed = Atomic<Bool>(true)
     private let writing = Atomic<Bool>(false)
 
-    init() {
+    init(processed: Bool) {
+        self.processed = processed
         samples = .allocate(capacity: capacity)
         samples.initialize(repeating: 0, count: capacity)
     }
@@ -72,7 +74,9 @@ private final class MicrophoneFIFO: @unchecked Sendable {
         let start = head.load(ordering: .relaxed)
         let count = Int(input.frameLength)
         guard count <= capacity - (start - tail.load(ordering: .acquiring)) else { return }
-        let channels = Int(input.format.channelCount)
+        // VoiceProcessingIO delivers processed speech on channel zero. Mixing
+        // auxiliary channels back in dilutes it and can reintroduce echo.
+        let channels = processed ? min(1, Int(input.format.channelCount)) : Int(input.format.channelCount)
         let stride = input.stride
         guard channels > 0 else { return }
         for i in 0..<count {
@@ -173,7 +177,7 @@ private final class AudioGraph: @unchecked Sendable {
     let output: any DuplexAudioDevice
     let io = DispatchQueue(label: "updraft.audio.device", qos: .userInitiated)
     private let generation = Atomic<UInt64>(0)
-    private var converter = PlaybackConverter()
+    private var converter: PlaybackConverter?
 
     init(_ input: any MicrophoneInput) {
         self.input = input
@@ -184,6 +188,8 @@ private final class AudioGraph: @unchecked Sendable {
         let ticket = generation.load(ordering: .acquiring)
         io.async { [self] in
             guard generation.load(ordering: .acquiring) == ticket else { return }
+            if converter == nil { converter = PlaybackConverter(target: output.playbackFormat) }
+            guard let converter else { return }
             converter.convert(data, sampleRate: rate) { buffer in
                 guard generation.load(ordering: .acquiring) == ticket else { return false }
                 do { try output.schedule(buffer); return true }
@@ -197,7 +203,7 @@ private final class AudioGraph: @unchecked Sendable {
         generation.wrappingAdd(1, ordering: .releasing)
         let done = DispatchSemaphore(value: 0)
         io.async { [self] in
-            converter = PlaybackConverter()
+            converter = nil
             if stopInput { input.stop() }
             if !stopInput || !(input is any DuplexAudioDevice) { output.flush() }
             done.signal()
@@ -234,7 +240,15 @@ private final class AudioStartup: Sendable {
             do {
                 let opened: Ready
                 if processed, graph.input is any DuplexAudioDevice {
-                    do { opened = try open(graph, processed: true) }
+                    do {
+                        if graph.input is EngineInput {
+                            opened = try VoiceProcessingRoute.firstWorking { route in
+                                try open(graph, processed: true, route: route)
+                            }
+                        } else {
+                            opened = try open(graph, processed: true)
+                        }
+                    }
                     catch AudioCaptureError.permission { throw AudioCaptureError.permission }
                     catch {
                         processingError.withLock { $0 = error }
@@ -257,11 +271,12 @@ private final class AudioStartup: Sendable {
         }
     }
 
-    private func open(_ graph: AudioGraph, processed: Bool) throws -> Ready {
-        let fifo = MicrophoneFIFO()
+    private func open(_ graph: AudioGraph, processed: Bool, route: VoiceProcessingRoute? = nil) throws -> Ready {
+        guard !cancelled.load(ordering: .acquiring) else { throw CancellationError() }
+        let fifo = MicrophoneFIFO(processed: processed)
         let rate: Double
         if let engine = graph.input as? EngineInput {
-            rate = try engine.start(voiceProcessing: processed, checkCancellation: {
+            rate = try engine.start(route: route, checkCancellation: {
                 if cancelled.load(ordering: .acquiring) { throw CancellationError() }
             }) { fifo.push($0) }
         } else if let device = graph.input as? any DuplexAudioDevice {
