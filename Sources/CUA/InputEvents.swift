@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 
-/// Keyboard events are PID-directed. Pointers use foreground-only global Quartz points.
+/// Keyboard events are PID-directed. Ordinary pointers still require the foreground.
 enum InputEvents {
     private enum Failure: Error, CustomStringConvertible {
         case inactive, wrongTarget, invalidInput, unsupportedKey, creationFailed, secureInput, spacesTooLong
@@ -139,7 +139,7 @@ enum InputEvents {
         }
     }
 
-    private static func mouse(_ type: CGEventType, _ point: CGPoint,
+    static func mouse(_ type: CGEventType, _ point: CGPoint,
                               _ button: CGMouseButton = .left, _ count: Int = 1) throws -> CGEvent {
         guard let event = CGEvent(mouseEventSource: nil, mouseType: type,
                                   mouseCursorPosition: point, mouseButton: button)

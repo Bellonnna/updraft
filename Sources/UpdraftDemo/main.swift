@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import UpdraftCore
+import CUA
 
 // updraft-demo <subcommand>
 //   cua-bench   — CUA latency benchmark (implemented in CUABench.swift by Codex)
@@ -16,6 +18,10 @@ case "preroll":
     exit(0)
 case "cascade-smoke":
     await CascadeSmoke.run(Array(args.dropFirst()))
+    exit(0)
+case "progress-bench":
+    _ = await MainActor.run { NSApplication.shared }   // ScreenCaptureKit needs a WindowServer connection
+    print(await CUADiagnostics.measureProgressCapture(windowID: args.dropFirst().first.flatMap(UInt32.init)))
     exit(0)
 case "ground":
     await GroundSmoke.run(Array(args.dropFirst()))

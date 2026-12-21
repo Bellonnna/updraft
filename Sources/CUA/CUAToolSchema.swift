@@ -31,6 +31,7 @@ public enum CUAToolSchema {
              尽量一次提交多步并写上 expect，这比逐步调用快得多。优先用 press/set_value（辅助功能直达，不动鼠标）。\
              定位元素：index+version（来自 get_app_state），或 selector；click 可以给元素，也可以给坐标 x/y。\
              select_text 默认在聚焦文本框内选中 value 并自动校验，可直接接 press_key cmd+b。\
+             可用紧邻的 prefix/suffix 限定上下文，仍有多处匹配时须指定 occurrence，否则返回候选片段。\
              value_equals 和 selected_text_equals 省略 selector 时检查聚焦元素。\
              例：[{"type":"click","selector":{"role":"AXTextArea"}},{"type":"type_text","value":"你好"},\
              {"type":"press_key","value":"cmd+s"}]。\
@@ -48,7 +49,9 @@ public enum CUAToolSchema {
                     "version": ["type": "integer"],
                     "selector": selectorSchema,
                     "value": ["type": "string", "description": "set_value 的值 / type_text 或 select_text 的文本 / press_key 的组合键如 cmd+s"],
-                    "occurrence": ["type": "integer", "minimum": 1, "default": 1, "description": "select_text 匹配第几次出现"],
+                    "prefix": ["type": "string", "description": "select_text 匹配文本紧邻的前文，不含在选区内"],
+                    "suffix": ["type": "string", "description": "select_text 匹配文本紧邻的后文，不含在选区内"],
+                    "occurrence": ["type": "integer", "minimum": 1, "description": "select_text 经上下文筛选后第几次出现，从 1 开始；省略时须唯一"],
                     "before": ["type": "boolean", "description": "将光标置于匹配前，与 after 互斥"],
                     "after": ["type": "boolean", "description": "将光标置于匹配后，与 before 互斥"],
                     "x": ["type": "number"], "y": ["type": "number"],
@@ -119,10 +122,16 @@ public enum CUAToolSchema {
             return .setValue(try target(a), value)
         case "select_text":
             guard let value, !value.isEmpty else { throw BadArgs(description: "select_text 需要非空 value") }
-            let number = (a["occurrence"] ?? 1) as? NSNumber
-            guard let number, CFGetTypeID(number) != CFBooleanGetTypeID(),
-                  let occurrence = Int(exactly: number), occurrence > 0 else {
-                throw BadArgs(description: "occurrence 必须是从 1 开始的整数")
+            var occurrence: Int?
+            if let raw = a["occurrence"] {
+                guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      let n = Int(exactly: number), n > 0 else {
+                    throw BadArgs(description: "occurrence 必须是从 1 开始的整数")
+                }
+                occurrence = n
+            }
+            for key in ["prefix", "suffix"] where a[key] != nil && !(a[key] is String) {
+                throw BadArgs(description: "\(key) 必须是字符串")
             }
             func flag(_ key: String) throws -> Bool {
                 guard let raw = a[key] else { return false }
@@ -135,7 +144,7 @@ public enum CUAToolSchema {
             guard !(before && after) else { throw BadArgs(description: "before 和 after 不能同时为 true") }
             let explicit = (selectorKeys + ["index", "version", "selector"]).contains { a[$0] != nil }
             return .selectText(explicit ? try target(a) : nil, value, occurrence: occurrence,
-                               before: before, after: after)
+                               before: before, after: after, prefix: a["prefix"] as? String, suffix: a["suffix"] as? String)
         case "click":
             let b = MouseButton(rawValue: a["button"] as? String ?? "left") ?? .left
             let count = (a["count"] as? NSNumber)?.intValue ?? 1
@@ -236,6 +245,10 @@ public enum CUAToolSchema {
         if !r.diff.added.isEmpty { lines.append("新增：" + r.diff.added.joined(separator: "；")) }
         if !r.diff.removed.isEmpty { lines.append("消失：" + r.diff.removed.joined(separator: "；")) }
         if !r.diff.changed.isEmpty { lines.append("变化：" + r.diff.changed.joined(separator: "；")) }
+        if let changed = r.screenChanged, let ratio = r.changedRatio {
+            lines.append("screen_changed: \(changed) changed_ratio: \(ratio)")
+        }
+        if let warning = r.warning { lines.append("warning: \(warning)") }
         return lines.joined(separator: "\n")
     }
 }

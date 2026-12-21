@@ -1,4 +1,5 @@
 import Foundation
+import AppKit
 import ApplicationServices
 import CoreGraphics
 import ImageIO
@@ -113,14 +114,55 @@ struct WindowChoice {
     }
 }
 
+/// Bounded to avoid retaining windows indefinitely as the user switches apps.
+/// Slow SCK calls run outside the cache. A late failure can't evict a newer entry.
+actor ProgressFilterCache<Value: AnyObject & Sendable> {
+    private struct Key: Hashable {
+        let pid: pid_t
+        let id: CGWindowID
+    }
+    private var entries: [(Key, Value)] = []
+
+    func get(pid: pid_t, id: CGWindowID) -> Value? {
+        let key = Key(pid: pid, id: id)
+        guard let i = entries.firstIndex(where: { $0.0 == key }) else { return nil }
+        let item = entries.remove(at: i)
+        entries.append(item)
+        return item.1
+    }
+
+    func insert(_ value: Value, pid: pid_t, id: CGWindowID) {
+        let key = Key(pid: pid, id: id)
+        entries.removeAll { $0.0 == key }
+        if entries.count >= 8 { entries.removeFirst() }
+        entries.append((key, value))
+    }
+
+    func invalidate(_ value: Value) { entries.removeAll { $0.1 === value } }
+}
+
 // The MCP executable links CUA without the recorder or its capture pipeline.
 enum WindowSnapshots {
+    // The filter is constructed once and never mutated after publication.
+    private final class ProgressTarget: @unchecked Sendable {
+        let window: SCWindow
+        let filter: SCContentFilter
+        let launchDate: Date?
+
+        init(_ window: SCWindow, launchDate: Date?) {
+            self.window = window
+            filter = SCContentFilter(desktopIndependentWindow: window)
+            self.launchDate = launchDate
+        }
+    }
+
+    private static let targets = ProgressFilterCache<ProgressTarget>()
     private static func size(_ width: CGFloat, _ height: CGFloat) -> (Int, Int) {
         let ratio = min(1, 1280 / max(width, height))
         return (max(1, Int((width * ratio).rounded())), max(1, Int((height * ratio).rounded())))
     }
 
-    static func capture(pid: pid_t, windowID: CGWindowID?) async throws -> WindowSnapshot {
+    private static func targetWindow(pid: pid_t, windowID: CGWindowID?, pinned: Bool) async throws -> SCWindow {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         let candidates = content.windows.filter {
             $0.owningApplication?.processID == pid && $0.windowLayer == 0 && !$0.frame.isEmpty && !$0.frame.isInfinite
@@ -132,6 +174,12 @@ enum WindowSnapshots {
               !SafetyGate().deniedApps.contains(owner.bundleIdentifier) else {
             throw CUAError.failure("目标应用不允许截图")
         }
+        if pinned {
+            guard let target = candidates.first(where: { $0.windowID == windowID }),
+                  target.owningApplication?.bundleIdentifier == owner.bundleIdentifier
+            else { throw CUAError.failure("原窗口已关闭") }
+            return target
+        }
         let preferred = windowID.flatMap { id in candidates.contains { $0.windowID == id } ? [id] : nil }
             ?? WindowChoice.preferredIDs(pid: pid)
         guard let target = WindowChoice.select(candidates, preferred: preferred, displays: content.displays.map(\.frame),
@@ -139,25 +187,69 @@ enum WindowSnapshots {
               target.owningApplication?.bundleIdentifier == owner.bundleIdentifier
         else { throw CUAError.failure("找不到目标应用的主窗口") }
 
+        return target
+    }
+
+    static func progressImage(pid: pid_t, windowID: CGWindowID) async throws -> CGImage? {
+        guard CGPreflightScreenCaptureAccess(), !SessionState.screenLocked,
+              let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return nil }
+        let launch = app.launchDate
+        let size = (WindowSignature.side, WindowSignature.side)
+        if let cached = await targets.get(pid: pid, id: windowID) {
+            if cached.launchDate == launch, cached.window.owningApplication?.bundleIdentifier == app.bundleIdentifier {
+                do { return try await image(cached.filter, size: size) }
+                catch is CancellationError { throw CancellationError() }
+                catch { /* A closed or invalidated window must be resolved again. */ }
+            }
+            await targets.invalidate(cached)
+        }
+        try Task.checkCancellation()
+        let window = try await targetWindow(pid: pid, windowID: windowID, pinned: true)
+        guard !app.isTerminated, window.owningApplication?.bundleIdentifier == app.bundleIdentifier else { return nil }
+        let target = ProgressTarget(window, launchDate: launch)
+        // Even a cold lookup that outlasts this act can warm the next one.
+        await targets.insert(target, pid: pid, id: windowID)
+        do { return try await image(target.filter, size: size) }
+        catch is CancellationError { throw CancellationError() }
+        catch {
+            await targets.invalidate(target)
+            throw error
+        }
+    }
+
+    static func capture(pid: pid_t, windowID: CGWindowID?) async throws -> WindowSnapshot {
+        let app = NSRunningApplication(processIdentifier: pid)
+        let target = try await targetWindow(pid: pid, windowID: windowID, pinned: false)
         let axSize = WindowChoice.axSize(pid: pid, windowID: target.windowID)
         // AX is diagnostic only. Never request more pixels than SCK exposes.
-        let filter = SCContentFilter(desktopIndependentWindow: target)
+        let entry = ProgressTarget(target, launchDate: app?.launchDate)
+        let filter = entry.filter
         let scale = CGFloat(filter.pointPixelScale)
         let contentSize = filter.contentRect.isEmpty ? target.frame.size : filter.contentRect.size
         let width = contentSize.width * scale, height = contentSize.height * scale
         guard width.isFinite, height.isFinite, width > 0, height > 0 else {
             throw CUAError.failure("目标窗口尺寸无效")
         }
+        let image = try await image(filter, size: size(width, height))
+        // A screenshot requested alongside state also warms the next act's baseline.
+        if let app, !app.isTerminated, app.bundleIdentifier == target.owningApplication?.bundleIdentifier {
+            await targets.insert(entry, pid: pid, id: target.windowID)
+        }
+        return try WindowSnapshot(jpeg: jpeg(image), windowID: target.windowID, windowTitle: target.title,
+                                  axSize: axSize, scSize: target.frame.size, isOnScreen: target.isOnScreen)
+    }
+
+    private static func image(_ filter: SCContentFilter, size: (Int, Int)) async throws -> CGImage {
         let config = SCStreamConfiguration()
-        (config.width, config.height) = size(width, height)
+        (config.width, config.height) = size
+        config.preservesAspectRatio = false
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
         try Task.checkCancellation()
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         try Task.checkCancellation()
-        return try WindowSnapshot(jpeg: jpeg(image), windowID: target.windowID, windowTitle: target.title,
-                                  axSize: axSize, scSize: target.frame.size, isOnScreen: target.isOnScreen)
+        return image
     }
 
     static func jpeg(_ image: CGImage) throws -> Data {

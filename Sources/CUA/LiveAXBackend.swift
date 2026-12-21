@@ -2,21 +2,24 @@ import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
 import Geometry
+import UpdraftCore
 
 /// Keep AX handles off the main actor. Only observer installation needs the main run loop.
 public actor LiveAXBackend: AXBackend {
     private struct Snapshot {
         let state: AppState
+        let process: AXProcessIdentity?
         let window: AXUIElement?
         let handles: [AXUIElement]
         let labels: [Int: AXUIElement]
     }
     private var snapshot: Snapshot?
+    private var history = ElementHistory<AXUIElement>()
     private var lastSelection: (ref: ElementRef, range: NSRange)?
-    private var version = UInt64.random(in: 1 ... (1 << 52))
     private var windowID = UInt64.random(in: 1 ... (1 << 52))
     private let writer: any AXAttributeWriter
     private let idleTimeout: Duration
+    private let warmupTimeout: Duration
     private let injectedTree: (@Sendable (AppSummary, Int) throws -> AppState)?
     private var assertions: [pid_t: AXEnablementAssertion] = [:]
     private var closed = false
@@ -24,21 +27,25 @@ public actor LiveAXBackend: AXBackend {
     public init(attributeWriter: (any AXAttributeWriter)? = nil) {
         writer = attributeWriter ?? SystemAXAttributeWriter()
         idleTimeout = .seconds(60)
+        warmupTimeout = .milliseconds(600)
         injectedTree = nil
         // AX applies a system-wide element's timeout to this client's subsequent requests.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.15)
     }
 
     init(attributeWriter: any AXAttributeWriter, idleTimeout: Duration = .seconds(60),
+         warmupTimeout: Duration = .milliseconds(600),
          readTree: @escaping @Sendable (AppSummary, Int) throws -> AppState) {
         writer = attributeWriter
         self.idleTimeout = idleTimeout
+        self.warmupTimeout = warmupTimeout
         injectedTree = readTree
     }
 
     public func close() async {
         closed = true
         snapshot = nil
+        history = ElementHistory()
         assertions.removeAll()
     }
 
@@ -230,25 +237,40 @@ public actor LiveAXBackend: AXBackend {
         let identity = writer.identity(pid: pid)
         if assertions[pid]?.identity != identity {
             assertions[pid] = nil
-            if snapshot?.state.pid == pid { snapshot = nil }
+            if let old = snapshot, old.state.pid == pid, old.process != identity {
+                history.retire()
+                snapshot = nil
+            }
             if let identity {
-                let entry = AXEnablementAssertion(pid: pid, identity: identity, writer: writer)
+                let entry = AXEnablementAssertion(pid: pid, identity: identity, writer: writer, warmup: warmupTimeout)
                 assertions[pid] = entry
                 armExpiry(pid)
             }
         }
         touch(pid)
         defer { touch(pid) }
-        while true {
-            let state = try injectedTree?(app, maxElements) ?? readTree(app, maxElements: maxElements, start: start)
-            guard state.elements.count <= 2, maxElements > 2,
-                  let until = assertions[pid]?.warmupDeadline, ContinuousClock.now < until else {
-                assertions[pid]?.warmupDeadline = nil
-                return state
+        while let until = assertions[pid]?.warmupDeadline {
+            let injected = try injectedTree?(app, maxElements)
+            let present: Bool?
+            if let injected {
+                present = injected.elements.contains { $0.role == "AXWebArea" } ? true : (injected.truncated ? nil : false)
+            } else {
+                present = await WebAreaScan.focusedWindow(pid: pid)
+                try Task.checkCancellation()
+                guard !closed, writer.identity(pid: pid) == identity else { throw CUAError.stale }
+                // A concurrent read may already have advanced the assertion.
+                guard assertions[pid]?.warmupDeadline == until else { continue }
+            }
+            if present == true || ContinuousClock.now >= until {
+                assertions[pid]?.finishWarmup(webAreaMissing: present == false)
+                if assertions[pid]?.warmupDeadline != nil { continue }
+                if let injected { return injected }
+                break
             }
             try await Task.sleep(until: min(until, .now + .milliseconds(50)), clock: .continuous)
             guard !closed, writer.identity(pid: pid) == identity else { throw CUAError.stale }
         }
+        return try injectedTree?(app, maxElements) ?? readTree(app, maxElements: maxElements, start: start)
     }
 
     private func readTree(_ app: AppSummary, maxElements: Int, start: ContinuousClock.Instant) throws -> AppState {
@@ -294,17 +316,9 @@ public actor LiveAXBackend: AXBackend {
             elements[index].title = label
             labels[index] = sources[source]
         }
-        // Stable only while numbered handles still denote the same controls in the same window.
-        // Expanding a capped read leaves all previously issued indices valid.
-        let sameMapping = snapshot.map { old in
-            old.state.pid == app.pid && old.window == root && old.handles.count <= handles.count &&
-            zip(old.handles, handles).allSatisfy { CFEqual($0, $1) } &&
-            zip(old.state.elements, elements).allSatisfy { a, b in
-                a.role == b.role && a.subrole == b.subrole && a.identifier == b.identifier &&
-                a.title == b.title && a.desc == b.desc && a.url == b.url
-            }
-        } ?? false
-        if !sameMapping { version &+= 1 }
+        let process = writer.identity(pid: app.pid)
+        let version = history.update(pid: app.pid, process: process, window: root,
+                                     handles: handles, elements: elements)
         if snapshot?.state.pid != app.pid || snapshot?.window != root { windowID &+= 1 }
         let number = root.flatMap(WindowChoice.number)
         let state = AppState(app: app, windowTitle: title, stateVersion: version, elements: elements,
@@ -312,8 +326,21 @@ public actor LiveAXBackend: AXBackend {
                              windowID: windowID, windowNumber: number, windowFrame: windowFrame,
                              windowVisible: windowFrame != nil,
                              displayFrames: displays.map(\.frame))
-        snapshot = Snapshot(state: state, window: root, handles: handles, labels: labels)
+        snapshot = Snapshot(state: state, process: process, window: root, handles: handles, labels: labels)
         return state
+    }
+
+    public func readForModel(_ app: AppSummary, maxElements: Int) async throws -> AppState {
+        let state = try await read(app, maxElements: maxElements)
+        history.pin(state.stateVersion)
+        return state
+    }
+
+    public func revalidatedIndex(_ ref: ElementRef, in state: AppState) async throws -> Int {
+        guard let snapshot, snapshot.state.pid == state.pid,
+              snapshot.state.stateVersion == state.stateVersion else { throw CUAError.stale }
+        return try history.index(ref, in: state, process: snapshot.process,
+                                 window: snapshot.window, handles: snapshot.handles)
     }
 
     private func currentInfo(_ fields: [AnyObject], prior: UIElementInfo) throws -> UIElementInfo {
@@ -326,9 +353,17 @@ public actor LiveAXBackend: AXBackend {
     }
 
     private func lookup(_ ref: ElementRef, pid: pid_t) throws -> (AXUIElement, UIElementInfo) {
-        guard let snapshot, snapshot.state.pid == pid, snapshot.state.stateVersion == ref.stateVersion,
-              snapshot.handles.indices.contains(ref.index) else { throw CUAError.stale }
-        return (snapshot.handles[ref.index], snapshot.state.elements[ref.index])
+        guard let snapshot, snapshot.state.pid == pid else { throw CUAError.stale("process") }
+        // Another state request can refresh the table while a confirmation is open.
+        let index = snapshot.state.stateVersion == ref.stateVersion ? ref.index :
+            try history.index(ref, in: snapshot.state, process: snapshot.process,
+                              window: snapshot.window, handles: snapshot.handles)
+        guard snapshot.handles.indices.contains(index) else { throw CUAError.stale }
+        let handle = snapshot.handles[index]
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(handle, &owner) == .success else { throw CUAError.stale("gone") }
+        guard owner == pid else { throw CUAError.stale("process") }
+        return (handle, snapshot.state.elements[index])
     }
 
     private func focused(_ attribute: String, pid: pid_t) throws -> AXUIElement? {
@@ -489,15 +524,17 @@ public actor LiveAXBackend: AXBackend {
     public func dispatch(_ action: CUAAction, pid: pid_t) throws {
         try Task.checkCancellation()
         touch(pid)
-        guard let snapshot, snapshot.state.pid == pid else { throw CUAError.stale }
+        guard let snapshot, snapshot.state.pid == pid, writer.identity(pid: pid) == snapshot.process
+        else { throw CUAError.stale("process") }
         func validated(_ ref: ElementRef, fields: [AnyObject]? = nil) throws -> AXUIElement {
             let (node, prior) = try lookup(ref, pid: pid)
             let now = try currentInfo(fields ?? attributes(node, Self.fields), prior: prior)
             if case .setValue = action { try now.requireWritableValue() }
-            guard now.enabled, now.role == prior.role, now.identifier == prior.identifier,
-                  now.subrole == prior.subrole, now.url == prior.url,
-                  now.label == prior.label, now.frame == prior.frame, now.value == prior.value else {
-                throw CUAError.stale
+            try RowIdentity(prior).validate(now)
+            guard now.enabled else { throw CUAError.failure("目标不可用") }
+            if !prior.isText, now.value != prior.value {
+                // Quote selection has its own compare-and-set, including on nonstandard roles.
+                guard case .selectText = action else { throw CUAError.stale("value") }
             }
             return node
         }
@@ -520,6 +557,7 @@ public actor LiveAXBackend: AXBackend {
                     guard try hasFocus(node, pid: pid) else { throw focusChanged }
                     if first {
                         let now = try currentInfo(attributes(node, Self.fields), prior: prior)
+                        if case .ref = action.keyboardTarget { try RowIdentity(prior).validate(now) }
                         try InputEvents.checkKeyboardFocus(now, prior: prior, target: action.keyboardTarget)
                     }
                 }
@@ -541,28 +579,77 @@ public actor LiveAXBackend: AXBackend {
         case .setValue(.ref(let ref), let value):
             try check(AXUIElementSetAttributeValue(try validated(ref), kAXValueAttribute as CFString,
                                                    value as CFString), "AXSetValue")
-        case .selectText(.ref(let ref), let text, let occurrence, let before, let after):
+        case .selectText(.ref(let ref), let text, let occurrence, let before, let after, let prefix, let suffix):
             let (node, prior) = try lookup(ref, pid: pid)
             guard !prior.isSecure else { throw CUAError.failure("安全文本框禁止选取文本") }
-            let fields = try attributes(node, Self.fields)
-            _ = try validated(ref, fields: fields)
-            if prior.focused {
-                guard fields[9] as? Bool == true, try hasFocus(node, pid: pid)
-                else { throw CUAError.stale }
-            }
-            guard let value = fields[3] as? String else { throw CUAError.failure("无法读取文本元素的 AXValue") }
-            let range = try TextSelection.range(in: value, text: text, occurrence: occurrence, before: before, after: after)
-            var cfRange = CFRange(location: range.location, length: range.length)
-            guard let selection = AXValueCreate(.cfRange, &cfRange) else { throw CUAError.failure("无法创建选区") }
-            try Task.checkCancellation()
-            try check(AXUIElementSetAttributeValue(node, kAXSelectedTextRangeAttribute as CFString, selection),
-                      "AXSelectedTextRange")
-            lastSelection = (ref, range)
+            try TextSelection.apply(read: {
+                if prior.focused, try !hasFocus(node, pid: pid) { throw CUAError.stale }
+                let fields = try attributes(node, Self.fields)
+                _ = try validated(ref, fields: fields)
+                if prior.focused, fields[9] as? Bool != true { throw CUAError.stale }
+                guard let value = fields[3] as? String else { throw CUAError.failure("无法读取文本元素的 AXValue") }
+                return value
+            }, resolve: { value in
+                try TextSelection.range(in: value, text: text, occurrence: occurrence, before: before,
+                                        after: after, prefix: prefix, suffix: suffix)
+            }, write: { range in
+                var cfRange = CFRange(location: range.location, length: range.length)
+                guard let selection = AXValueCreate(.cfRange, &cfRange) else { throw CUAError.failure("无法创建选区") }
+                try check(AXUIElementSetAttributeValue(node, kAXSelectedTextRangeAttribute as CFString, selection),
+                          "AXSelectedTextRange")
+                lastSelection = (ref, range)
+            })
         case .focus(.ref(let ref)):
             try check(AXUIElementSetAttributeValue(try validated(ref), kAXFocusedAttribute as CFString,
                                                    kCFBooleanTrue), "AXFocus")
         case .press, .setValue, .focus, .selectText: throw CUAError.failure("需要已解析的元素编号")
         default: try InputEvents.postPointer(action, pid: pid)
+        }
+    }
+}
+
+extension LiveAXBackend: BackgroundClickBackend {
+    func prepareBackgroundClick(at point: CGPoint, in state: AppState) throws -> BackgroundClick {
+        try Task.checkCancellation()
+        if SessionState.screenLocked { throw CUAError.failure(SessionState.lockedMessage) }
+        let pid = state.pid
+        guard !closed, pid > 0, pid != getpid(), Float(point.x).isFinite, Float(point.y).isFinite,
+              let snapshot, snapshot.state.pid == pid, snapshot.state.stateVersion == state.stateVersion,
+              let root = snapshot.window, try window(pid) == root,
+              let number = state.windowNumber, number == WindowChoice.number(root)
+        else { throw CUAError.failure("后台点击目标窗口已变化或不可用") }
+        touch(pid)
+        // Global hit testing here would inspect the app obscuring our target. Query the
+        // requested application only, and retain the result for post-approval validation.
+        var node: AXUIElement?
+        let status = AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid),
+                                                     Float(point.x), Float(point.y), &node)
+        var hit: UIElementInfo?
+        if status == .success, let node {
+            var owner: pid_t = 0
+            guard AXUIElementGetPid(node, &owner) == .success, owner == pid else { throw CUAError.stale }
+            if !CFEqual(root, node) {
+                let fields = try attributes(node, Self.fields + [kAXWindowAttribute])
+                guard CFEqual(fields[Self.fields.count], root) else { throw CUAError.stale }
+                if let index = snapshot.handles.firstIndex(where: { CFEqual($0, node) }) {
+                    let prior = snapshot.state.elements[index]
+                    hit = try currentInfo(fields, prior: prior)
+                } else {
+                    hit = info(fields, at: -1, actions: [])
+                }
+            }
+        } else if status != .noValue && status != .attributeUnsupported && status != .notImplemented {
+            throw CUAError.failure("无法确认后台点击位置的元素")
+        }
+        return try .live(state: state, point: point, hit: hit)
+    }
+
+    func dispatchBackgroundClick(_ action: CUAAction, target: BackgroundClick) throws {
+        guard let state = snapshot?.state, state.pid == target.pid else { throw CUAError.stale }
+        try WindowPointerPoster.live.click(action, target: target) {
+            guard try prepareBackgroundClick(at: target.point, in: state) == target else {
+                throw CUAError.failure("后台点击目标已变化，请刷新状态")
+            }
         }
     }
 }

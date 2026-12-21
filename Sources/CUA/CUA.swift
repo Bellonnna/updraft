@@ -147,7 +147,8 @@ public enum MouseButton: String, Codable, Sendable { case left, right, middle }
 
 public enum CUAAction: Codable, Sendable {
     case press(ElementTarget), setValue(ElementTarget, String), focus(ElementTarget)
-    case selectText(ElementTarget?, String, occurrence: Int = 1, before: Bool = false, after: Bool = false)
+    case selectText(ElementTarget?, String, occurrence: Int? = nil, before: Bool = false, after: Bool = false,
+                    prefix: String? = nil, suffix: String? = nil)
     case click(CGPoint, button: MouseButton = .left, count: Int = 1)
     case typeText(String), pressKey(String), scroll(dx: Int32, dy: Int32)
     case typeTextAt(ElementTarget, String), pressKeyAt(ElementTarget, String)
@@ -202,6 +203,13 @@ public struct StateDiff: Codable, Sendable {
 }
 
 public struct ActReport: Codable, Sendable {
+    public internal(set) var screenChanged: Bool?
+    public internal(set) var changedRatio: Double?
+    public internal(set) var warning: String?
+    enum CodingKeys: String, CodingKey {
+        case completed, failedIndex, reason, diff, timings, warning
+        case screenChanged = "screen_changed", changedRatio = "changed_ratio"
+    }
     public internal(set) var completed = 0
     public internal(set) var failedIndex: Int?
     public internal(set) var reason: String?
@@ -210,11 +218,12 @@ public struct ActReport: Codable, Sendable {
 }
 
 public enum CUAError: Error, CustomStringConvertible, Sendable {
-    case stale, unsupportedPress, failure(String)
+    case stale(String), unsupportedPress, failure(String)
+    public static var stale: Self { .stale("gone") }
 
     public var description: String {
         switch self {
-        case .stale: "元素编号已过期，请刷新 state 或使用 selector 重新定位"
+        case .stale(let why): "元素编号已过期（\(why)），请刷新 state 或使用 selector 重新定位"
         case .unsupportedPress: "目标不支持 AXPress"
         case .failure(let message): message
         }
@@ -230,6 +239,10 @@ public protocol AXBackend: Sendable {
     func isFocused(_ ref: ElementRef, pid: pid_t) async throws -> Bool
     func listApps() -> [AppSummary]
     func read(_ app: AppSummary, maxElements: Int) async throws -> AppState
+    /// Only outlines sent to the caller change the version protected from history eviction.
+    func readForModel(_ app: AppSummary, maxElements: Int) async throws -> AppState
+    /// Resolve an older reference using durable backend identity, never a reused index.
+    func revalidatedIndex(_ ref: ElementRef, in state: AppState) async throws -> Int
     /// nil means that this observation requires a full read.
     func probe(_ e: Expectation, pid: pid_t, hint: ElementRef?) async throws -> Bool?
     /// Reuse is opt-in. Both handles must still belong to the same window and version.
@@ -246,6 +259,10 @@ public protocol AXBackend: Sendable {
 }
 
 public extension AXBackend {
+    func readForModel(_ app: AppSummary, maxElements: Int) async throws -> AppState {
+        try await read(app, maxElements: maxElements)
+    }
+    func revalidatedIndex(_ ref: ElementRef, in state: AppState) async throws -> Int { throw CUAError.stale }
     func close() async {}
     func secureInputEnabled() async -> Bool { false }
     func isFrontmost(pid: pid_t) async -> Bool { true }

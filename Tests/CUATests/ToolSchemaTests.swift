@@ -60,18 +60,19 @@ import Testing
         let fields = item["properties"] as! [String: Any]
         let types = fields["type"] as! [String: Any]
         #expect((types["enum"] as! [String]).contains("select_text"))
-        for key in ["occurrence", "before", "after"] { #expect(fields[key] != nil) }
+        for key in ["occurrence", "before", "after", "prefix", "suffix"] { #expect(fields[key] != nil) }
     }
 
     @Test func selectTextDefaultsAndRejectsInvalidTargets() throws {
         let base: [String: Any] = ["type": "select_text", "value": "two"]
-        guard case .selectText(nil, "two", 1, false, false) = try CUAToolSchema.action(base) else {
-            Issue.record("Expected first match in focused editor")
+        guard case .selectText(nil, "two", nil, false, false, nil, nil) = try CUAToolSchema.action(base) else {
+            Issue.record("Expected a unique match in focused editor")
             return
         }
         let bad: [[String: Any]] = [["index": 1], ["selector": [:]], ["occurrence": 0],
                                     ["occurrence": 1.5], ["occurrence": true], ["value": ""],
-                                    ["before": "true"], ["before": true, "after": true]]
+                                    ["before": "true"], ["before": true, "after": true],
+                                    ["prefix": 1], ["suffix": false]]
         for args in bad {
             #expect(throws: CUAToolSchema.BadArgs.self) {
                 try CUAToolSchema.action(base.merging(args) { _, updated in updated })

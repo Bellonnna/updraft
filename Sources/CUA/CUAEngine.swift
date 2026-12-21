@@ -9,14 +9,29 @@ public actor CUAEngine {
     private var nextStepID: UInt64 = 0
     private var stage: (pid: pid_t, window: CGWindowID, visible: Bool, expires: ContinuousClock.Instant)?
     private let backend: any AXBackend
+    private let options: CUAOptions
+    private let sampler: WindowSampler?
+    private var progress = ProgressGuard()
+    private var baseline: WindowSampler.Pending?
+    private var pendingWindow: CGWindowID?
     private let snapshotSource: @Sendable (pid_t, CGWindowID?) async throws -> WindowSnapshot
     private let preflight: @Sendable (ActionDescriptor) async -> Bool
     private var acting = false
     private var lastRead: (pid: pid_t, limit: Int, windowNumber: CGWindowID?)?
 
     public init(backend: any AXBackend = LiveAXBackend(),
+                progressSource: (@Sendable (pid_t, CGWindowID) async throws -> CGImage?)? = nil,
                 windowSource: (@Sendable (pid_t) async throws -> CGImage)? = nil,
+                options: CUAOptions = .init(),
                 preflight: @escaping @Sendable (ActionDescriptor) async -> Bool) {
+        self.options = options
+        if let progressSource {
+            sampler = WindowSampler(source: progressSource)
+        } else if let windowSource {
+            sampler = WindowSampler { pid, _ in try await windowSource(pid) }
+        } else {
+            sampler = backend is LiveAXBackend ? WindowSampler(source: WindowSnapshots.progressImage) : nil
+        }
         self.backend = backend
         if let windowSource {
             snapshotSource = { pid, _ in
@@ -31,7 +46,10 @@ public actor CUAEngine {
 
     init(backend: any AXBackend,
          snapshotSource: @escaping @Sendable (pid_t, CGWindowID?) async throws -> WindowSnapshot,
+         sampler: WindowSampler? = nil,
          preflight: @escaping @Sendable (ActionDescriptor) async -> Bool) {
+        options = .init()
+        self.sampler = sampler
         self.backend = backend
         self.snapshotSource = snapshotSource
         self.preflight = preflight
@@ -94,7 +112,7 @@ public actor CUAEngine {
     public func state(of target: AppTarget, maxElements: Int = 300) async throws -> AppState {
         guard maxElements > 0 else { throw CUAError.failure("maxElements 必须大于 0") }
         let app = try resolve(target)
-        let result = try await backend.read(app, maxElements: maxElements)
+        let result = try await backend.readForModel(app, maxElements: maxElements)
         lastRead = (app.pid, maxElements, result.windowNumber)
         return result
     }
@@ -123,7 +141,7 @@ public actor CUAEngine {
         }
         acting = true
         lastRead?.windowNumber = nil
-        defer { acting = false }
+        defer { acting = false; pendingWindow = nil; baseline = nil }
 
         let app: AppSummary
         let first: AppState
@@ -138,6 +156,11 @@ public actor CUAEngine {
             report.reason = String(describing: error)
             return report
         }
+        let evidence = AXEvidence()
+        var finalObserver: (@Sendable () async -> Void)?
+        var finalSettle: AXSettle?
+        var countForProgress = false
+        pendingWindow = first.windowNumber
         var latest = first
         var dirty = false
         var timedOut: Expectation?
@@ -170,15 +193,23 @@ public actor CUAEngine {
                     }
                 }
                 let plan = try await prepare(step.action, state: latest)
+                let settle = AXSettle()
                 let (signals, sink) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-                let stop = await backend.observe(pid: app.pid, ref: plan.ref) { sink.yield(()) }
+                let stop = await backend.observe(pid: app.pid, ref: plan.ref) {
+                    settle.notify()
+                    evidence.notify()
+                    sink.yield(())
+                }
                 var timing = StepTiming()
                 do {
                     let start = ContinuousClock.now
                     var checkFocus: ElementRef?
                     do {
-                        checkFocus = try await send(plan, app: app) {
+                        checkFocus = try await send(plan, app: app) { dispatched in
+                            if dispatched.countsForProgress { countForProgress = true }
                             guard event == nil else { return } // AXPress fallback is still one step.
+                            settle.arm()
+                            evidence.arm()
                             let pending = CUAStepEvent(id: stepID, action: step.action, state: latest,
                                                        element: plan.element, onStage: onStage(latest, app: app))
                             event = pending
@@ -189,6 +220,8 @@ public actor CUAEngine {
                         throw error
                     }
                     let sent = ContinuousClock.now
+                    // Count two frames from the end of dispatch (including multi-chunk typing).
+                    settle.arm()
                     timing.dispatchMs = start.duration(to: sent).millisecondsDouble
                     hint = plan.ref
                     dirty = true
@@ -206,7 +239,7 @@ public actor CUAEngine {
                     defer { poller.cancel() }
                     var changes = signals.makeAsyncIterator()
                     var checkSelection: String?
-                    if case .selectText(_, let text, _, let before, let after) = plan.action {
+                    if case .selectText(_, let text, _, let before, let after, _, _) = plan.action {
                         checkSelection = before || after ? "" : text
                     }
                     while true {
@@ -217,12 +250,16 @@ public actor CUAEngine {
                             defer { timing.verifyMs += checking.duration(to: .now).millisecondsDouble }
                             if let ref = checkFocus {
                                 timing.probeCount += 1
-                                if try await backend.isFocused(ref, pid: app.pid) { checkFocus = nil }
+                                if try await backend.isFocused(ref, pid: app.pid) {
+                                    if plan.element?.focused == false { evidence.notify() }
+                                    checkFocus = nil
+                                }
                             }
                             if let text = checkSelection, let ref = plan.ref {
                                 timing.probeCount += 1
                                 if let actual = try await backend.verifiedSelection(ref, pid: app.pid, text: text) {
                                     timing.selectedText = actual
+                                    if (plan.element?.selectedText ?? "") != String(actual.prefix(60)) { evidence.notify() }
                                     checkSelection = nil
                                 } else {
                                     guard ContinuousClock.now < deadline else { throw CUAError.failure("选区校验失败") }
@@ -233,7 +270,10 @@ public actor CUAEngine {
                                 timing.probeCount += 1
                                 if let result = try await backend.probe(step.expect, pid: app.pid, hint: hint) {
                                     dirty = true
-                                    if result { break }
+                                    if result {
+                                        if baseline != nil { evidence.verified(step.expect, from: latest) }
+                                        break
+                                    }
                                 } else {
                                     timing.fullReads += 1
                                     latest = try await backend.read(app, maxElements: limit)
@@ -261,7 +301,12 @@ public actor CUAEngine {
                     }
                 }
                 sink.finish()
-                await stop()
+                if baseline != nil, event != nil, report.failedIndex != nil || report.completed == steps.count {
+                    finalObserver = stop
+                    finalSettle = settle
+                } else {
+                    await stop()
+                }
                 report.timings.append(timing)
                 if report.failedIndex != nil { break }
             }
@@ -282,6 +327,14 @@ public actor CUAEngine {
                 report.reason?.append("，最接近的候选为 \(hint)")
             }
         }
+        if let baseline, let window = first.windowNumber, let finalSettle,
+           let (before, after) = await sampler?.finish(baseline, pid: app.pid, window: window, settle: finalSettle) {
+            let axChanged = evidence.changed || first.elements != latest.elements ||
+                first.windowTitle != latest.windowTitle || first.windowNumber != latest.windowNumber
+            progress.record(pid: app.pid, before: before, after: after, axChanged: axChanged,
+                            count: countForProgress, report: &report)
+        }
+        await finalObserver?()
         return report
     }
 
@@ -370,6 +423,7 @@ public actor CUAEngine {
         let ref: ElementRef?
         var destination: UIElementInfo?
         var requiresFrontmost = false
+        var backgroundClick: BackgroundClick?
     }
 
     private func prepare(_ action: CUAAction, state s: AppState) async throws -> Plan {
@@ -377,16 +431,20 @@ public actor CUAEngine {
         switch action {
         case .typeText, .pressKey, .typeTextAt, .pressKeyAt:
             try InputEvents.checkKeyboardSafety(action, secure: await backend.secureInputEnabled())
-        case .click, .drag, .scroll:
+        case .drag, .scroll:
             try InputEvents.checkPointerSafety(frontmost: await backend.isFrontmost(pid: s.pid))
         default: break
         }
+        let remapped: Int?
+        if let ref = action.explicitRef, ref.stateVersion != s.stateVersion {
+            remapped = try await backend.revalidatedIndex(ref, in: s)
+        } else { remapped = nil }
         func resolveElement(_ target: ElementTarget) throws -> UIElementInfo {
             let element: UIElementInfo
             switch target {
             case .ref(let ref):
-                guard ref.stateVersion == s.stateVersion,
-                      let match = s.elements.first(where: { $0.index == ref.index }) else { throw CUAError.stale }
+                guard let match = s.elements.first(where: { $0.index == (remapped ?? ref.index) })
+                else { throw CUAError.stale }
                 element = match
             case .selector(let sel):
                 guard !s.truncated else {
@@ -431,8 +489,8 @@ public actor CUAEngine {
             let e = try resolveElement(t)
             try e.requireWritableValue()
             return plan("set_value", .setValue(.ref(s.ref(e.index)), value), e, text: value)
-        case .selectText(let target, let text, let occurrence, let before, let after):
-            guard occurrence > 0, !text.isEmpty, !(before && after) else {
+        case .selectText(let target, let text, let occurrence, let before, let after, let prefix, let suffix):
+            guard (occurrence ?? 1) > 0, !text.isEmpty, !(before && after) else {
                 throw CUAError.failure("select_text 参数无效")
             }
             let e: UIElementInfo
@@ -447,15 +505,23 @@ public actor CUAEngine {
             }
             guard !e.isSecure else { throw CUAError.failure("安全文本框禁止选取文本") }
             let resolved = CUAAction.selectText(.ref(s.ref(e.index)), text, occurrence: occurrence,
-                                                before: before, after: after)
+                                                before: before, after: after, prefix: prefix, suffix: suffix)
             return plan("select_text", resolved, e, text: text)
         case .focus(let t):
             let e = try resolveElement(t)
             return plan("focus", .focus(.ref(s.ref(e.index))), e)
         case .axAction(let ref, let name):
             let e = try resolveElement(.ref(ref))
-            return plan("ax_action", action, e, text: name, label: "\(e.label) \(name)")
+            return plan("ax_action", .axAction(s.ref(e.index), name: name), e, text: name, label: "\(e.label) \(name)")
         case .click(let point, let button, let count):
+            let frontmost = await backend.isFrontmost(pid: s.pid)
+            if !frontmost, options.backgroundPointerClicks, let pointer = backend as? any BackgroundClickBackend {
+                let click = try await pointer.prepareBackgroundClick(at: point, in: s)
+                var routed = plan("click", action, label: click.label)
+                routed.backgroundClick = click
+                return routed
+            }
+            try InputEvents.checkPointerSafety(frontmost: frontmost)
             let hit = try await backend.hitTest(point, pid: s.pid)
             if let hit, button == .left, count == 1, hit.actions.contains("AXPress"),
                s.elements.contains(hit) {
@@ -466,10 +532,12 @@ public actor CUAEngine {
             return plan("click", action, hit)
         case .pressKey(let combo), .pressKeyAt(_, let combo):
             let canonical = try InputEvents.canonicalCombo(combo)
-            let resolved = action.keyboardTarget.map { CUAAction.pressKeyAt($0, canonical) } ?? .pressKey(canonical)
+            let target = remapped.map { ElementTarget.ref(s.ref($0)) } ?? action.keyboardTarget
+            let resolved = target.map { CUAAction.pressKeyAt($0, canonical) } ?? .pressKey(canonical)
             return try plan("press_key", resolved, keyboardFocus(), text: canonical)
         case .typeText(let value), .typeTextAt(_, let value):
-            return try plan("type", action, keyboardFocus(), text: value)
+            let resolved = remapped.map { CUAAction.typeTextAt(.ref(s.ref($0)), value) } ?? action
+            return try plan("type", resolved, keyboardFocus(), text: value)
         case .scroll: return plan("scroll", action)
         case .drag(let from, let to):
             let start = try await backend.hitTest(from, pid: s.pid)
@@ -481,10 +549,14 @@ public actor CUAEngine {
     }
 
     /// Return the exact element to verify if a background press became AXFocus.
-    private func send(_ plan: Plan, app: AppSummary, willDispatch: () -> Void) async throws -> ElementRef? {
+    private func send(_ plan: Plan, app: AppSummary, willDispatch: (CUAAction) -> Void) async throws -> ElementRef? {
         func authorizedDispatch(_ action: CUAAction, _ descriptor: ActionDescriptor) async throws {
             try Task.checkCancellation()
             guard await preflight(descriptor) else { throw CUAError.failure("preflight 拒绝派发 \(descriptor.kind)") }
+            if let window = pendingWindow {
+                pendingWindow = nil
+                baseline = sampler?.start(pid: app.pid, window: window)
+            }
             try Task.checkCancellation()
             if plan.requiresFrontmost {
                 try InputEvents.checkPointerSafety(frontmost: await backend.isFrontmost(pid: app.pid))
@@ -492,6 +564,12 @@ public actor CUAEngine {
             // A confirmation can outlive the UI it referred to, even within one window.
             switch action {
             case .click(let point, _, _):
+                if let click = plan.backgroundClick, let pointer = backend as? any BackgroundClickBackend {
+                    try Task.checkCancellation()
+                    willDispatch(action)
+                    try await pointer.dispatchBackgroundClick(action, target: click)
+                    return
+                }
                 guard try await backend.hitTest(point, pid: app.pid) == plan.element else { throw CUAError.stale }
             case .drag(let from, let to):
                 guard try await backend.hitTest(from, pid: app.pid) == plan.element,
@@ -499,7 +577,7 @@ public actor CUAEngine {
             default: break
             }
             try Task.checkCancellation()
-            willDispatch()
+            willDispatch(action)
             try await backend.dispatch(action, pid: app.pid)
         }
         func focus(_ ref: ElementRef) async throws -> ElementRef {
@@ -538,7 +616,7 @@ private extension CUAAction {
         switch self {
         case .press(.ref(let ref)), .focus(.ref(let ref)), .setValue(.ref(let ref), _), .axAction(let ref, _),
              .typeTextAt(.ref(let ref), _), .pressKeyAt(.ref(let ref), _),
-             .selectText(.ref(let ref), _, _, _, _):
+             .selectText(.ref(let ref), _, _, _, _, _, _):
             return ref
         default: return nil
         }

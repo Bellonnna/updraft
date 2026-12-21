@@ -125,10 +125,10 @@ private actor MockAX: AXBackend {
             guard ref == ElementRef(index: 0, stateVersion: version) else { throw CUAError.stale }
             load(value)
             if invalidateAfterWrite { version += 1 }
-        case .selectText(.ref(let ref), let needle, let occurrence, let before, let after):
+        case .selectText(.ref(let ref), let needle, let occurrence, let before, let after, let prefix, let suffix):
             guard ref == ElementRef(index: 0, stateVersion: version) else { throw CUAError.stale }
             selection = try TextSelection.range(in: text, text: needle, occurrence: occurrence,
-                                                before: before, after: after)
+                                                before: before, after: after, prefix: prefix, suffix: suffix)
         case .typeText(let value), .typeTextAt(_, let value):
             if effect == .staleAfterTyping {
                 load(value)
@@ -425,6 +425,25 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(approvals.map(\.kind), ["select_text", "press_key"])
         let state = try await engine.state(of: app)
         XCTAssertTrue(engine.describe(state).contains("selected=\"🌊行\""))
+    }
+
+    func testContextSelectionRejectsAmbiguityAndCountsAnchoredQuotes() async throws {
+        let ax = MockAX(), engine = ax.engine()
+        let before = "旁例：猫。\n甲🌊猫。\n乙🌊猫！\n丙🌊"
+        await ax.load(before + "猫。")
+        var step: [String: Any] = ["type": "select_text", "value": "猫", "prefix": "🌊", "suffix": "。"]
+        let failed = await engine.act(try CUAToolSchema.steps([step]), in: app)
+        XCTAssertEqual(failed.failedIndex, 0)
+        XCTAssertTrue(failed.reason?.contains("选中目标不唯一（2 处）") == true)
+        XCTAssertTrue(failed.reason?.contains("甲🌊猫") == true)
+        XCTAssertTrue(failed.reason?.contains("丙🌊猫") == true)
+        let initial = await ax.selection
+        XCTAssertNil(initial)
+        step["occurrence"] = 2
+        let success = await engine.act(try CUAToolSchema.steps([step]), in: app)
+        XCTAssertEqual(success.completed, 1, success.reason ?? "")
+        let range = await ax.selection
+        XCTAssertEqual(range, NSRange(location: before.utf16.count, length: 1))
     }
 
     func testBeforeAfterPlaceCaretAndDescribeOffset() async throws {

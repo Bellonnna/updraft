@@ -59,38 +59,49 @@ final class AXEnablementAssertion {
     private let pid: pid_t
     private let writer: any AXAttributeWriter
     private var changed: [(String, Bool)] = []
-    var warmupDeadline: ContinuousClock.Instant?
+    private var enhanced = false
+    private let enhancedWarmup: Duration
+    private(set) var warmupDeadline: ContinuousClock.Instant?
     var lastUse = ContinuousClock.now
     var timer: Task<Void, Never>?
 
-    init(pid: pid_t, identity: AXProcessIdentity, writer: any AXAttributeWriter) {
+    init(pid: pid_t, identity: AXProcessIdentity, writer: any AXAttributeWriter,
+         warmup: Duration = .milliseconds(600)) {
         self.pid = pid
         self.identity = identity
         self.writer = writer
+        enhancedWarmup = min(warmup, .milliseconds(250))
         let framework = identity.bundleURL?.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
         let isBrowser = Self.browsers.contains(identity.bundleID ?? "")
         let isElectron = framework.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
         guard isBrowser || isElectron else { return }
-        // Electron honours AXManualAccessibility. AXEnhancedUserInterface is only for Chromium
-        // browsers: in Electron apps it is known to break window animation/positioning.
-        let attributes = isBrowser ? ["AXManualAccessibility", "AXEnhancedUserInterface"] : ["AXManualAccessibility"]
+        // Inspired by freefall's SecureFieldMask: manual accessibility normally suffices
+        // for Chromium too. Enhanced UI can change window movement and animation.
+        enable("AXManualAccessibility")
+        warmupDeadline = .now + warmup
+    }
 
-        // Read all before any write: enabling one can affect the other.
-        var originals: [(String, Bool)] = []
-        for name in attributes {
-            do {
-                // Some Electron builds only implement the setter. Disable it again on release.
-                let original = try writer.read(name, pid: pid) ?? false
-                originals.append((name, original))
-            } catch { continue }
+    @discardableResult
+    private func enable(_ name: String) -> Bool {
+        do {
+            // Some builds only implement the setter. Disable it again on release.
+            let original = try writer.read(name, pid: pid) ?? false
+            guard !original else { return false }
+            try writer.write(name, value: true, pid: pid)
+            changed.append((name, original))
+            return true
+        } catch { return false }
+    }
+
+    func finishWarmup(webAreaMissing: Bool) {
+        warmupDeadline = nil
+        // Read this flag only now: another client may have enabled it during warm-up.
+        if !enhanced, webAreaMissing, writer.identity(pid: pid) == identity,
+           enable("AXEnhancedUserInterface") {
+            enhanced = true
+            // Chromium and Electron may expose the web subtree asynchronously.
+            warmupDeadline = .now + enhancedWarmup
         }
-        for (name, original) in originals where !original {
-            do {
-                try writer.write(name, value: true, pid: pid)
-                changed.append((name, original))
-            } catch { continue }
-        }
-        if !changed.isEmpty { warmupDeadline = .now + .milliseconds(600) }
     }
 
     deinit {
