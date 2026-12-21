@@ -28,6 +28,20 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
     private let options: Options
     private let connectionFactory: @Sendable (URLRequest) -> WSConnection
     private let lock = NSLock()
+
+    // One `.disconnected` per connection, however many paths notice its end (our close, the socket erroring
+    // out under it, the server's own close message). The controller counts on that.
+    private var connSerial = 0
+    private var announcedSerial = 0
+    private func announceDisconnect(_ reason: String?, serial: Int? = nil) {
+        let send = lock.withLock { () -> Bool in
+            let s = serial ?? connSerial
+            guard s == connSerial, s > announcedSerial else { return false }
+            announcedSerial = s
+            return true
+        }
+        if send { cont.yield(.disconnected(reason: reason)) }
+    }
     private var ws: WSConnection?
     private var receiveTask: Task<Void, Never>?
     private var sendQueue: [WSMessage] = []
@@ -64,6 +78,7 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
         let ws = connectionFactory(req)
         lock.withLock {
             self.ws = ws
+            connSerial += 1
             // A reconnect is a new server conversation: old item ids and response state mean nothing there.
             turnImageIDs.removeAll(); responseActive = false; queuedResponses.removeAll(); createEventIDs.removeAll()
         }
@@ -81,7 +96,8 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
             ],
         ]
         try await ws.send(.text(JSONText.encode(["type": "session.update", "session": session])))
-        receiveTask = Task { [weak self] in await self?.receiveLoop(ws) }
+        let serial = lock.withLock { connSerial }
+        receiveTask = Task { [weak self] in await self?.receiveLoop(ws, serial: serial) }
         cont.yield(.connected)
     }
 
@@ -212,17 +228,19 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
     public func close() async {
         receiveTask?.cancel()
         lock.withLock { ws }?.close()
-        cont.yield(.disconnected(reason: "closed by client"))
+        announceDisconnect("closed by client")
     }
 
     // MARK: Receive
 
-    private func receiveLoop(_ ws: WSConnection) async {
+    private func receiveLoop(_ ws: WSConnection, serial: Int) async {
         while !Task.isCancelled {
             do {
-                if case .text(let s) = try await ws.receive() { handle(s) }
+                let m = try await ws.receive()
+                guard lock.withLock({ serial == connSerial }) else { return }   // a stale socket after a reconnect
+                if case .text(let s) = m { handle(s) }
             } catch {
-                cont.yield(.disconnected(reason: String(describing: error)))
+                announceDisconnect(String(describing: error), serial: serial)
                 return
             }
         }

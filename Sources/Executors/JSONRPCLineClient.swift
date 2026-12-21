@@ -81,6 +81,9 @@ public final class JSONRPCLineClient: @unchecked Sendable {
     public let inbound: AsyncStream<Inbound>
     private let inboundCont: AsyncStream<Inbound>.Continuation
     private var readTask: Task<Void, Never>?
+    private var ended = false
+    /// The peer's output ended (process exited or the transport was closed).
+    public var isClosed: Bool { lock.withLock { ended } }
     /// Strict JSON-RPC peers (ACP agents) want `"jsonrpc": "2.0"` on every message; Codex app-server omits it.
     private let header: Bool
 
@@ -90,6 +93,7 @@ public final class JSONRPCLineClient: @unchecked Sendable {
         (inbound, inboundCont) = AsyncStream.makeStream(of: Inbound.self)
         readTask = Task { [weak self] in
             for await line in transport.incoming { self?.handle(line) }
+            if let self { self.lock.withLock { self.ended = true } }
             self?.failAll(JSONRPCError(code: -32000, message: "transport closed"))
             self?.inboundCont.finish()
         }

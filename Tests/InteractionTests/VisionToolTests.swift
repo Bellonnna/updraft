@@ -136,3 +136,100 @@ final class TurnFrameChangeTests: XCTestCase {
         XCTAssertTrue(InteractionController.visiblyChanged([1, 2], [1, 2, 3]))
     }
 }
+
+final class ScriptedGrounder: ScreenGrounder, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _calls: [(w: Int, h: Int, target: String)] = []
+    var calls: [(w: Int, h: Int, target: String)] { lock.withLock { _calls } }
+    let answer: GroundingAnswer
+    init(_ answer: GroundingAnswer) { self.answer = answer }
+    func locate(imageJPEG: Data, pixelWidth: Int, pixelHeight: Int, target: String) async throws -> GroundingAnswer {
+        lock.withLock { _calls.append((pixelWidth, pixelHeight, target)) }
+        return answer
+    }
+}
+
+final class LocateToolTests: XCTestCase {
+    func testOfferedOnlyWithGrounderAndVision() async {
+        let withBoth = InteractionController(provider: FakeProvider(), hub: TaskHub(), vision: FakeVision(),
+                                             grounder: ScriptedGrounder(.notFound("x")))
+        let noGrounder = InteractionController(provider: FakeProvider(), hub: TaskHub(), vision: FakeVision())
+        let noVision = InteractionController(provider: FakeProvider(), hub: TaskHub(), grounder: ScriptedGrounder(.notFound("x")))
+        let a = await withBoth.allTools.map(\.name), b = await noGrounder.allTools.map(\.name), c = await noVision.allTools.map(\.name)
+        XCTAssertTrue(a.contains("locate_on_screen"))
+        XCTAssertFalse(b.contains("locate_on_screen"))
+        XCTAssertFalse(c.contains("locate_on_screen"))
+    }
+
+    func testFoundPointIsMappedToScreenAndPointedAt() async throws {
+        let p = FakeProvider(), v = FakeVision(), o = RecordingOverlay()
+        let g = ScriptedGrounder(.point(GroundedPoint(x: 30, y: 40)))
+        let ic = InteractionController(provider: p, hub: TaskHub(), overlay: o, vision: v, grounder: g)
+        try await ic.wake(.hotkey)
+        let r = await ic.handleTool(name: "locate_on_screen", argumentsJSON: #"{"target":"红色关闭按钮","app":"Preview"}"#)
+        let o1 = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(r.utf8)) as? [String: Any])
+        XCTAssertEqual(o1["status"] as? String, "found")
+        XCTAssertEqual(o1["screen_x"] as? Double, 130)
+        XCTAssertEqual(o1["screen_y"] as? Double, 240)
+        XCTAssertEqual(o1["shot_id"] as? String, "w1")
+        XCTAssertEqual(v.appLooks, ["Preview"])
+        XCTAssertEqual(g.calls.first?.w, 800)
+        XCTAssertEqual(g.calls.first?.target, "红色关闭按钮")
+        XCTAssertEqual(o.shown.count, 1)
+        if case .point(let x, let y, _) = o.shown.first { XCTAssertEqual(x, 130); XCTAssertEqual(y, 240) }
+        else { XCTFail("expected a pointer annotation") }
+
+        // Without an app it looks at the screen under the mouse; show=false leaves the overlay alone.
+        _ = await ic.handleTool(name: "locate_on_screen", argumentsJSON: #"{"target":"x","show":false}"#)
+        XCTAssertEqual(v.looks, [.screen])
+        XCTAssertEqual(o.shown.count, 1)
+    }
+
+    func testNotFoundAndStaleLayout() async throws {
+        let v = FakeVision()
+        let missing = InteractionController(provider: FakeProvider(), hub: TaskHub(), vision: v,
+                                            grounder: ScriptedGrounder(.notFound("没看到")))
+        let r1 = await missing.handleTool(name: "locate_on_screen", argumentsJSON: #"{"target":"x"}"#)
+        XCTAssertTrue(r1.contains("not_found") && r1.contains("没看到"))
+
+        v.stale = true
+        let found = InteractionController(provider: FakeProvider(), hub: TaskHub(), vision: v,
+                                          grounder: ScriptedGrounder(.point(GroundedPoint(x: 1, y: 1))))
+        let r2 = await found.handleTool(name: "locate_on_screen", argumentsJSON: #"{"target":"x"}"#)
+        XCTAssertTrue(r2.contains("error") && r2.contains("失效"))
+        let r3 = await found.handleTool(name: "locate_on_screen", argumentsJSON: #"{"target":"  "}"#)
+        XCTAssertTrue(r3.contains("缺少 target"))
+    }
+}
+
+final class CoveredVision: VisionSource, @unchecked Sendable {
+    let base = FakeVision()
+    let owner: WindowOwner?
+    init(owner: WindowOwner?) { self.owner = owner }
+    func look(_ target: LookTarget) async throws -> LookShot { try await base.look(target) }
+    func toGlobal(shotID: String, x: Double, y: Double) async throws -> (x: Double, y: Double) { (x, y) }
+    func watch(_ target: LookTarget, threshold: Double) -> AsyncStream<Void> { base.watch(target, threshold: threshold) }
+    func lookApp(_ app: String) async throws -> LookShot { try await base.lookApp(app) }
+    func windowOwner(atX x: Double, y: Double) async -> WindowOwner? { owner }
+}
+
+final class LocateOcclusionTests: XCTestCase {
+    func testCoveredTargetGetsNoClickableCoordinates() async throws {
+        let o = RecordingOverlay()
+        let ic = InteractionController(provider: FakeProvider(), hub: TaskHub(), overlay: o,
+                                       vision: CoveredVision(owner: WindowOwner(name: "Safari", bundleID: "com.apple.Safari")),
+                                       grounder: ScriptedGrounder(.point(GroundedPoint(x: 5, y: 5))))
+        let r = await ic.handleTool(name: "locate_on_screen", argumentsJSON: #"{"target":"按钮","app":"Preview"}"#)
+        XCTAssertTrue(r.contains("covered") && r.contains("Safari"))
+        XCTAssertFalse(r.contains("screen_x"))
+        XCTAssertTrue(o.shown.isEmpty)
+    }
+
+    func testOwnAppOnTopIsFine() async throws {
+        let ic = InteractionController(provider: FakeProvider(), hub: TaskHub(),
+                                       vision: CoveredVision(owner: WindowOwner(name: "预览", bundleID: "com.apple.Preview")),
+                                       grounder: ScriptedGrounder(.point(GroundedPoint(x: 5, y: 5))))
+        let r = await ic.handleTool(name: "locate_on_screen", argumentsJSON: #"{"target":"按钮","app":"com.apple.Preview"}"#)
+        XCTAssertTrue(r.contains("\"found\"") && r.contains("screen_x"))
+    }
+}

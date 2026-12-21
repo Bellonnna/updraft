@@ -196,7 +196,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        audio: selfTestMic ?? SpeakerAndMic(recorder: recorder) { [overlay] in overlay.setAudioLevel($0) },
                                        confirmUI: OverlayConfirmationUI(controller: overlay),
                                        ledger: ledger,
-                                       vision: RecorderVision(recorder: recorder, includeH264: ((provider as? LoggingProvider)?.base ?? provider) is MossLiveProvider))
+                                       vision: RecorderVision(recorder: recorder, includeH264: ((provider as? LoggingProvider)?.base ?? provider) is MossLiveProvider),
+                                       grounder: makeGrounder())
         await ic.start()
         appLog.write("模型：\(Self.label(provider.id))")
         modelLabel = Self.label(provider.id)
@@ -208,6 +209,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The menu choice if it is usable, otherwise the first usable one. Without any key this is the
     /// ChatGPT subscription through the local Codex app-server.
+    /// Vision model for locate_on_screen (targets the AX tree doesn't expose). Off with `defaults write … visualGrounding -bool NO`.
+    /// Prefers the ChatGPT subscription (no key); otherwise a custom API whose model takes images.
+    private func makeGrounder() -> (any ScreenGrounder)? {
+        let d = UserDefaults.standard
+        if d.object(forKey: "visualGrounding") as? Bool == false { return nil }
+        if CodexAppServerExecutor.resolvePath() != nil {
+            let model = d.string(forKey: "groundingModel") ?? d.string(forKey: "subscriptionModel") ?? "gpt-6-luna"
+            return BrainGrounder(makeBrain: { CodexSubscriptionBrain(config: .init(model: model)) })
+        }
+        if d.bool(forKey: "llmImages"), let base = d.string(forKey: "llmBaseURL").flatMap(URL.init(string:)),
+           let model = d.string(forKey: "llmModel"), !model.isEmpty {
+            let key = Keychain.secret("llm-api", env: "UPDRAFT_LLM_KEY")
+            return BrainGrounder(makeBrain: { OpenAICompatBrain(config: .init(baseURL: base, apiKey: key, model: model, supportsImages: true)) })
+        }
+        return nil
+    }
+
     private func makeProvider() -> (any RealtimeProvider)? {
         let d = UserDefaults.standard
         let preferred = d.string(forKey: "realtimeProvider")

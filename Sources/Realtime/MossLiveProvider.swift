@@ -26,6 +26,20 @@ public final class MossLiveProvider: RealtimeProvider, @unchecked Sendable {
     private let connectionFactory: @Sendable (URLRequest) -> WSConnection
 
     private let lock = NSLock()
+
+    // One `.disconnected` per connection, however many paths notice its end (our close, the socket erroring
+    // out under it, the server's own close message). The controller counts on that.
+    private var connSerial = 0
+    private var announcedSerial = 0
+    private func announceDisconnect(_ reason: String?, serial: Int? = nil) {
+        let send = lock.withLock { () -> Bool in
+            let s = serial ?? connSerial
+            guard s == connSerial, s > announcedSerial else { return false }
+            announcedSerial = s
+            return true
+        }
+        if send { cont.yield(.disconnected(reason: reason)) }
+    }
     private var ws: WSConnection?
     private var receiveTask: Task<Void, Never>?
     private var expectAudioChunk = false
@@ -51,7 +65,7 @@ public final class MossLiveProvider: RealtimeProvider, @unchecked Sendable {
         var req = URLRequest(url: comps.url!)
         req.setValue("Bearer \(options.apiKey)", forHTTPHeaderField: "Authorization")
         let ws = connectionFactory(req)
-        lock.withLock { self.ws = ws }
+        lock.withLock { self.ws = ws; connSerial += 1 }
 
         try await ws.send(.text(JSONText.encode(["action": "attach_session", "delegation": ["type": "none"]])))
         // Wait for session_attached before configuring.
@@ -86,7 +100,8 @@ public final class MossLiveProvider: RealtimeProvider, @unchecked Sendable {
         for s in setup { try await ws.send(.text(JSONText.encode(s))) }
         if let v = config.voice { try await ws.send(.text(JSONText.encode(["action": "change_voice", "voice_name": v]))) }
 
-        receiveTask = Task { [weak self] in await self?.receiveLoop(ws) }
+        let serial = lock.withLock { connSerial }
+        receiveTask = Task { [weak self] in await self?.receiveLoop(ws, serial: serial) }
         cont.yield(.connected)
     }
 
@@ -187,18 +202,19 @@ public final class MossLiveProvider: RealtimeProvider, @unchecked Sendable {
         try? await Task.sleep(nanoseconds: 300_000_000)
         receiveTask?.cancel()
         lock.withLock { ws }?.close()
-        cont.yield(.disconnected(reason: "closed by client"))
+        announceDisconnect("closed by client")
     }
 
     // MARK: Receive
 
-    private func receiveLoop(_ ws: WSConnection) async {
+    private func receiveLoop(_ ws: WSConnection, serial: Int) async {
         while !Task.isCancelled {
             do {
                 let m = try await ws.receive()
+                guard lock.withLock({ serial == connSerial }) else { return }   // a stale socket after a reconnect
                 handle(m)
             } catch {
-                cont.yield(.disconnected(reason: String(describing: error)))
+                announceDisconnect(String(describing: error), serial: serial)
                 return
             }
         }
@@ -237,7 +253,7 @@ public final class MossLiveProvider: RealtimeProvider, @unchecked Sendable {
                 let e = data["error"] as? [String: Any] ?? obj["error"] as? [String: Any] ?? [:]
                 cont.yield(.error("\(e["code"] ?? "error"): \(e["message"] ?? "")"))
             case "session.closing", "session.closed":
-                cont.yield(.disconnected(reason: data["reason"] as? String ?? action))
+                announceDisconnect(data["reason"] as? String ?? action)
             default: break
             }
         }

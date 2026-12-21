@@ -155,16 +155,57 @@ public final class ACPExecutor: Executor, @unchecked Sendable {
         }
     }
 
-    private func run(_ taskID: TaskID, _ spec: TaskSpec) async {
-        do {
-            guard let path = executablePath else { throw ExecutorError("找不到 \(agent.name)（\(agent.binaries.joined(separator: " / "))）。安装：\(agent.install)") }
-            let client = JSONRPCLineClient(transport: try transportFactory(path), jsonrpcHeader: true)
-            guard update(taskID, { $0.client = client }) else { client.close(); return }
-            Task { [weak self] in
-                for await msg in client.inbound { self?.handle(msg, taskID: taskID, client: client) }
-                self?.finish(taskID, error: ExecutorError("\(self?.agent.name ?? "agent") 进程退出了"))
-            }
+    // MARK: Prewarm
 
+    /// A process that has already done initialize + session/new, kept for the next task (≈1–4 s saved).
+    private struct Spare { let client: JSONRPCLineClient; let sessionID: String; let at: Date }
+    private var spare: Spare?
+    private var warming: Task<Void, Never>?
+    static let spareTTL: TimeInterval = 90
+
+    public func prewarm() async {
+        guard let path = executablePath else { return }
+        let t: Task<Void, Never>? = lock.withLock {
+            guard spare == nil, warming == nil else { return nil }
+            let t = Task { [weak self] in
+                guard let self else { return }
+                if let (client, sid) = try? await self.handshake(path) {
+                    let at = Date()
+                    self.lock.withLock { self.spare = Spare(client: client, sessionID: sid, at: at) }
+                    Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(Self.spareTTL))
+                        self?.dropSpare(createdAt: at)
+                    }
+                }
+                self.lock.withLock { self.warming = nil }
+            }
+            warming = t
+            return t
+        }
+        await t?.value
+    }
+
+    private func dropSpare(createdAt: Date) {
+        let stale: JSONRPCLineClient? = lock.withLock {
+            guard let s = spare, s.at == createdAt else { return nil }
+            spare = nil
+            return s.client
+        }
+        stale?.close()
+    }
+
+    /// A fresh, still-running spare, or nil. A stale or dead one is closed here (its TTL task will find nothing).
+    private func takeSpare() -> (JSONRPCLineClient, String)? {
+        let s: Spare? = lock.withLock { let s = spare; spare = nil; return s }
+        guard let s else { return nil }
+        guard Date().timeIntervalSince(s.at) < Self.spareTTL, !s.client.isClosed else { s.client.close(); return nil }
+        return (s.client, s.sessionID)
+    }
+
+    /// Spawn the agent, check the protocol version and open a session in `config.cwd`.
+    private func handshake(_ path: String) async throws -> (JSONRPCLineClient, String) {
+        let client = JSONRPCLineClient(transport: try transportFactory(path), jsonrpcHeader: true)
+        do {
             let initResult = try await client.request("initialize", [
                 "protocolVersion": .number(Double(Self.protocolVersion)),
                 "clientCapabilities": ["fs": ["readTextFile": false, "writeTextFile": false], "terminal": false],
@@ -173,7 +214,6 @@ public final class ACPExecutor: Executor, @unchecked Sendable {
             if case .number(let v)? = initResult["protocolVersion"], Int(v) != Self.protocolVersion {
                 throw ExecutorError("\(agent.name) 的 ACP 版本是 \(Int(v))，Updraft 只支持 \(Self.protocolVersion)")
             }
-
             let session: JSONValue
             do {
                 session = try await client.request("session/new", [
@@ -187,6 +227,24 @@ public final class ACPExecutor: Executor, @unchecked Sendable {
                 throw ExecutorError("\(agent.name) 还没登录：先在终端里运行一次 \(agent.binaries[0]) 完成登录（\(agent.account)）")
             }
             guard let sessionID = session["sessionId"]?.string else { throw ExecutorError("\(agent.name) 没有返回 sessionId") }
+            return (client, sessionID)
+        } catch {
+            client.close()
+            throw error
+        }
+    }
+
+    private func run(_ taskID: TaskID, _ spec: TaskSpec) async {
+        do {
+            guard let path = executablePath else { throw ExecutorError("找不到 \(agent.name)（\(agent.binaries.joined(separator: " / "))）。安装：\(agent.install)") }
+            // A warm spare (already initialized, session open) if one is fresh, else the full handshake now.
+            let warm = takeSpare()
+            let (client, sessionID) = if let warm { warm } else { try await handshake(path) }
+            guard update(taskID, { $0.client = client }) else { client.close(); return }
+            Task { [weak self] in
+                for await msg in client.inbound { self?.handle(msg, taskID: taskID, client: client) }
+                self?.finish(taskID, error: ExecutorError("\(self?.agent.name ?? "agent") 进程退出了"))
+            }
             guard update(taskID, { $0.sessionID = sessionID }) else { return }
             emit(taskID, .started(sessionRef: sessionID))
 

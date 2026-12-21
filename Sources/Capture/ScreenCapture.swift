@@ -38,6 +38,8 @@ public protocol ScreenCapturing: Sendable {
     func setFailureHandler(_ handler: (@Sendable (Error) -> Void)?)
     func start(active: Bool, excluding: Set<String>, onFrame: @escaping @Sendable (CapturedFrame) -> Void) async throws
     func setActive(_ active: Bool) async throws
+    /// Pace the stream while active (live-video providers). Default: keep the current rate.
+    func setFPS(_ fps: Int) async throws
     func stop() async
     func wipe()
     func latestRaw() -> RawFrame?
@@ -47,6 +49,7 @@ public protocol ScreenCapturing: Sendable {
 
 public extension ScreenCapturing {
     func setFailureHandler(_ handler: (@Sendable (Error) -> Void)?) {}
+    func setFPS(_ fps: Int) async throws {}
 
     func latestRawFrames() -> [UInt32: RawFrame] {
         guard let raw = latestRaw() else { return [:] }
@@ -219,6 +222,8 @@ public final class ScreenCapture: ScreenCapturing {
     public func latestRawFrames() -> [UInt32: RawFrame] { state.withLock { $0.latest } }
     public func rawFrames() -> AsyncStream<RawFrame> { rawFeed.stream() }
     public func setActive(_ active: Bool) async throws { try await source.setFPS(active ? 5 : 2) }
+    /// Live-video pacing while active (Claude): full rate while someone talks or acts, lower when idle.
+    public func setFPS(_ fps: Int) async throws { try await source.setFPS(max(1, min(fps, 10))) }
     public func wipe() { state.withLock { $0 = State(); rawFeed.finish() } }
     public func stop() async {
         wipe()

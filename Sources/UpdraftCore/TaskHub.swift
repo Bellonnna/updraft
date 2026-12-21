@@ -68,6 +68,20 @@ public actor TaskHub {
         executorOrder.insert(id, at: 0)
     }
 
+    /// Warm up the executor a task without a hint would go to (the user's default), at most once per 30 s.
+    public func prewarmDefault() {
+        if let last = lastPrewarm, Date().timeIntervalSince(last) < 30 { return }
+        lastPrewarm = Date()
+        let order = executorOrder, all = executors
+        Task {
+            for id in order {
+                guard let e = all[id] else { continue }
+                if await e.isAvailable() { await e.prewarm(); return }
+            }
+        }
+    }
+    private var lastPrewarm: Date?
+
     /// Picks the hinted executor if available, else the first available one whose caps fit.
     func chooseExecutor(for spec: TaskSpec) async -> (any Executor)? {
         if let hint = spec.executorHint, let e = executors[hint], await e.isAvailable() { return e }

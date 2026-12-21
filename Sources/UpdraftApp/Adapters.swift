@@ -71,6 +71,8 @@ final class RecorderContext: ContextSource {
         await recorder.contextPack(wakeSource: source)
     }
 
+    func setLiveFPS(_ fps: Int) async { await recorder.setLiveFPS(fps) }
+
     nonisolated func liveFrames() -> AsyncStream<EncodedFrame> {
         AsyncStream { cont in
             let t = Task { @MainActor in
@@ -268,6 +270,24 @@ final class RecorderVision: VisionSource, @unchecked Sendable {
     }
 
     static func mouse() -> CGPoint { CGEvent(source: nil)?.location ?? .zero }
+
+    func windowOwner(atX x: Double, y: Double) async -> WindowOwner? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [[String: Any]] else { return nil }
+        let me = ProcessInfo.processInfo.processIdentifier
+        for w in list {   // front to back
+            guard (w[kCGWindowLayer as String] as? Int) == 0,
+                  let pid = w[kCGWindowOwnerPID as String] as? Int32, pid != me,
+                  (w[kCGWindowAlpha as String] as? Double ?? 1) > 0.05,
+                  let b = w[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: b as CFDictionary),
+                  rect.contains(CGPoint(x: x, y: y)) else { continue }
+            let app = NSRunningApplication(processIdentifier: pid)
+            return WindowOwner(name: app?.localizedName ?? (w[kCGWindowOwnerName as String] as? String ?? "?"),
+                               bundleID: app?.bundleIdentifier)
+        }
+        return nil
+    }
 
     func screenSignature() async -> [UInt8]? {
         let recorder = self.recorder

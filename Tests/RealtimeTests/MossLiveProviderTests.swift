@@ -29,6 +29,11 @@ final class FakeWS: WSConnection, @unchecked Sendable {
         }
     }
     func close() {}
+    /// Make pending and future receives throw, like a socket torn down under the reader.
+    func failPending() {
+        let ws: [CheckedContinuation<WSMessage, Error>] = lock.withLock { let w = waiters; waiters = []; return w }
+        for w in ws { w.resume(throwing: URLError(.networkConnectionLost)) }
+    }
     var sentJSON: [[String: Any]] { lock.withLock { sent }.compactMap { if case .text(let s) = $0 { JSONText.decode(s) } else { nil } } }
     var sentActions: [String] { sentJSON.compactMap { $0["action"] as? String } }
 }

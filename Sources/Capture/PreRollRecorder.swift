@@ -323,6 +323,16 @@ public final class PreRollRecorder {
                            timeline: buffers.timeline.snapshot(at: now))
     }
 
+    /// Pace the live stream while active (1…10 fps). Ignored in standby/off and while the screen is unavailable;
+    /// the next standby/active switch resets the rate.
+    public func setLiveFPS(_ fps: Int) async {
+        guard mode == .active, screenError == nil, !changing else { return }
+        try? await screen.setFPS(fps)
+        // A mode switch may have landed while this was in flight; it set its own rate, which this one just
+        // overwrote. Put the standby rate back.
+        if mode == .standby, !changing { try? await screen.setActive(false) }
+    }
+
     public func recentFrames() -> [CapturedFrame] { screenError == nil ? buffers.frames.snapshot() : [] }
     public func latestRaw() -> RawFrame? { mode == .off || screenError != nil ? nil : screen.latestRaw() }
 

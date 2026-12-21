@@ -17,9 +17,12 @@ case "preroll":
 case "cascade-smoke":
     await CascadeSmoke.run(Array(args.dropFirst()))
     exit(0)
+case "ground":
+    await GroundSmoke.run(Array(args.dropFirst()))
+    exit(0)
 case "exec-smoke":
     await ExecSmoke.run(Array(args.dropFirst()))
     exit(0)
 default:
-    print("usage: updraft-demo cua-bench | overlay | preroll | cascade-smoke [model] | exec-smoke [codex|claude] [goal]")
+    print("usage: updraft-demo cua-bench | overlay | preroll | cascade-smoke [model] | exec-smoke [codex|claude] [goal] | ground <jpg> <W> <H> \"<target>\" [model]")
 }

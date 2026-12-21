@@ -210,4 +210,34 @@ private final class SeenFlag: @unchecked Sendable {
     private let lock = NSLock(); private var v = false
     func set() { lock.withLock { v = true } }
     var value: Bool { lock.withLock { v } }
+
+}
+
+
+extension OpenAIRealtimeProviderTests {
+    func testOneDisconnectedPerConnectionHoweverItEnds() async throws {
+        let ws = FakeWS()
+        let p = OpenAIRealtimeProvider(options: .init(apiKey: "sk"), connectionFactory: { _ in ws })
+        let n = DisconnectCount()
+        let counter = Task { for await e in p.events { if case .disconnected = e { n.bump() } } }
+        defer { counter.cancel() }
+        try await p.connect(RealtimeSessionConfig(instructions: "", tools: []))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await p.close()            // announces once
+        ws.failPending()           // the reader's own error must not announce again
+        try await Task.sleep(nanoseconds: 100_000_000)
+        try await p.connect(RealtimeSessionConfig(instructions: "", tools: []))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        ws.failPending()           // a real drop of the second connection: announced once
+        try await Task.sleep(nanoseconds: 100_000_000)
+        await p.close()            // already announced: silent
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(n.value, 2)
+    }
+}
+
+final class DisconnectCount: @unchecked Sendable {
+    private let lock = NSLock(); private var n = 0
+    func bump() { lock.withLock { n += 1 } }
+    var value: Int { lock.withLock { n } }
 }

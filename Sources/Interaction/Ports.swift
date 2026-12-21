@@ -52,10 +52,25 @@ public protocol VisionSource: Sendable {
     func lookApp(_ app: String) async throws -> LookShot
     /// 32×32 luminance of the latest captured screen, for cheap "did anything change" checks. nil if unknown.
     func screenSignature() async -> [UInt8]?
+    /// Owner of the topmost normal window at a global point (ignoring Updraft's own windows). nil if unknown.
+    func windowOwner(atX x: Double, y: Double) async -> WindowOwner?
 }
 
 public extension VisionSource {
     func screenSignature() async -> [UInt8]? { nil }
+    func windowOwner(atX x: Double, y: Double) async -> WindowOwner? { nil }
+}
+
+/// The app owning the topmost ordinary window at a screen point.
+public struct WindowOwner: Sendable, Equatable {
+    public let name: String
+    public let bundleID: String?
+    public init(name: String, bundleID: String?) { self.name = name; self.bundleID = bundleID }
+    /// Whether `app` (a name or bundle id, as the model passes it) refers to this owner.
+    public func matches(_ app: String) -> Bool {
+        if let bundleID, bundleID.caseInsensitiveCompare(app) == .orderedSame { return true }
+        return name.caseInsensitiveCompare(app) == .orderedSame || name.localizedCaseInsensitiveContains(app)
+    }
 }
 
 public struct VisionUnsupported: Error, CustomStringConvertible {
@@ -83,6 +98,12 @@ public protocol ContextSource: Sendable {
     func snapshot(for source: WakeSource) async -> ContextPack
     /// Live frames while active (already redacted).
     func liveFrames() -> AsyncStream<EncodedFrame>
+    /// Change the live frame rate while active (pacing for live-video providers).
+    func setLiveFPS(_ fps: Int) async
+}
+
+public extension ContextSource {
+    func setLiveFPS(_ fps: Int) async {}
 }
 
 public protocol AudioIO: Sendable {

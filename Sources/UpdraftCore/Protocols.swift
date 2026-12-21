@@ -12,9 +12,14 @@ public protocol Executor: Sendable {
     func cancel(_ taskID: TaskID) async
     /// Answer the most recent `.needsConfirmation` for this task.
     func resolveConfirmation(_ taskID: TaskID, approved: Bool) async throws
+    /// Start the expensive part (process spawn, handshake, session) ahead of a likely task, e.g. while the user is
+    /// still talking. Must be cheap to call repeatedly and must not spend model tokens.
+    func prewarm() async
 }
 
 public extension Executor {
+    func prewarm() async {}
+
     /// Default: treat approval as a steering message; rejection cancels the task.
     func resolveConfirmation(_ taskID: TaskID, approved: Bool) async throws {
         if approved { try await steer(taskID, "用户已确认，继续执行。") } else { await cancel(taskID) }

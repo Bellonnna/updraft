@@ -93,6 +93,9 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
         (config.codexPath ?? Self.resolvePath()).map { FileManager.default.isExecutableFile(atPath: $0) } ?? false
     }
 
+    /// Spawn and handshake the app-server now (≈1.4 s) so the first task doesn't wait for it. No thread, no tokens.
+    public func prewarm() async { _ = try? await connected() }
+
     // MARK: Connection
 
     private func connected() async throws -> JSONRPCLineClient {

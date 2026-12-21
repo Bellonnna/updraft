@@ -15,6 +15,22 @@ public actor InteractionController {
         /// When the user stops talking, attach the focused window if the screen changed since the model last saw it,
         /// so "what's this / click that" is answered without a look_screen round trip. Live-video providers ignore it.
         public var autoAttachTurnFrame = true
+        /// Warm up the default background executor when the user starts talking.
+        public var prewarmExecutorOnSpeech = true
+        /// Live-video pacing (providers that take the screen stream): full rate while the user talks or an action
+        /// runs, then this idle rate. Halves-to-fifths the video cost of a quiet active session.
+        public var liveVideoBusyFPS = 5
+        public var liveVideoIdleFPS = 1
+        public var liveVideoBoost: TimeInterval = 3
+        /// Long sessions get slower and dearer as the provider's own context grows (every turn image stays in it).
+        /// Past any of these budgets the connection is rotated at the next quiet moment: the new one starts from a
+        /// folded recap out of the local ledger instead of the full history.
+        public var rotateAfterTurns = 40
+        public var rotateAfterImages = 48
+        public var rotateAfter: TimeInterval = 25 * 60
+        /// How long the conversation must have been quiet (nobody talking, no reply or tool pending) before rotating.
+        public var rotateQuietGap: TimeInterval = 2.5
+        public var recapChars = 2000
         public var maxWatches = 4
         public var allowTaskWake = true
         /// A finished task wakes us to report it if the user talked with us within this window.
@@ -47,6 +63,7 @@ public actor InteractionController {
     private let audio: (any AudioIO)?
     private let confirmUI: (any ConfirmationUI)?
     private let ledger: ContextLedger?
+    private let grounder: (any ScreenGrounder)?
     private let vision: (any VisionSource)?
     private var lastLookAt: Date?
     /// Screen signature at the last frame the model received (auto-attached or looked at).
@@ -63,6 +80,18 @@ public actor InteractionController {
     private var pendingNotices: [(String, NoticePriority)] = []
     private var loops: [Task<Void, Never>] = []
     private var connected = false
+    /// `.disconnected` events our own close() will still deliver; they describe a connection we already dropped.
+    private var ownDisconnects = 0
+    private var eventsLoop: Task<Void, Never>?
+    private var connectGen = 0
+    private var connectWaiters: [CheckedContinuation<Void, Never>] = []
+    private var sessionStartedAt = Date()
+    private var sessionTurns = 0
+    private var sessionImages = 0
+    private var awaitingReplySince: Date?
+    private var toolsInFlight = 0
+    private var rotating = false
+    private let micGate = MicGate()
     /// Sessions started so far; from the second one on we inject a recap (provider lost its memory).
     private var sessionCount = 0
     /// Set when a connection was opened speculatively (speech heard in standby) and not yet used.
@@ -71,7 +100,9 @@ public actor InteractionController {
     public init(provider: any RealtimeProvider, hub: TaskHub, overlay: (any OverlaySink)? = nil,
                 hud: (any HUDSink)? = nil, quick: (any QuickActions)? = nil, context: (any ContextSource)? = nil,
                 audio: (any AudioIO)? = nil, confirmUI: (any ConfirmationUI)? = nil,
-                ledger: ContextLedger? = nil, vision: (any VisionSource)? = nil, settings: Settings = Settings()) {
+                ledger: ContextLedger? = nil, vision: (any VisionSource)? = nil, grounder: (any ScreenGrounder)? = nil,
+                settings: Settings = Settings()) {
+        self.grounder = grounder
         self.provider = provider; self.hub = hub; self.overlay = overlay; self.hud = hud
         self.quick = quick; self.context = context; self.audio = audio; self.confirmUI = confirmUI
         self.ledger = ledger; self.vision = vision; self.settings = settings
@@ -118,8 +149,16 @@ public actor InteractionController {
                  parametersJSON: #"{"type":"object","properties":{"watch_id":{"type":"string"}},"required":["watch_id"]}"#),
     ]
 
+    /// Visual grounding: only offered when both a screen source and a grounding model are attached.
+    public static let groundingTools: [ToolSpec] = [
+        ToolSpec(name: "locate_on_screen",
+                 description: "quick_state 的元素列表里找不到目标时（画布、游戏、图片、网页里的自绘控件、没有无障碍信息的按钮），用视觉模型在截图里找它的位置。target 用自然语言描述（如“右上角的红色关闭按钮”“棋盘第二行第三格”）；给 app 就在那个应用的窗口里找（后台窗口也行），否则在鼠标所在的屏幕上找。返回 screen_x/screen_y（屏幕坐标，可直接作为 quick_act 里 click 的 x/y）以及 shot_id 和像素坐标；默认会在屏幕上指出这个位置。要几秒钟，能用元素 index 时优先用 index。",
+                 parametersJSON: #"{"type":"object","properties":{"target":{"type":"string","description":"要找的东西"},"app":{"type":"string","description":"应用名或 bundle id，可选"},"show":{"type":"boolean","description":"是否在屏幕上指出，默认 true"},"label":{"type":"string","description":"指出时显示的文字，可选"}},"required":["target"]}"#),
+    ]
+
     public var allTools: [ToolSpec] {
-        Self.coreTools + (ledger == nil ? [] : Self.memoryTools) + (vision == nil ? [] : Self.visionTools) + (quick?.tools ?? [])
+        Self.coreTools + (ledger == nil ? [] : Self.memoryTools) + (vision == nil ? [] : Self.visionTools)
+            + (vision == nil || grounder == nil ? [] : Self.groundingTools) + (quick?.tools ?? [])
     }
 
     // MARK: Lifecycle
@@ -143,6 +182,8 @@ public actor InteractionController {
         watches.removeAll()
         for l in loops { l.cancel() }
         loops.removeAll()
+        eventsLoop?.cancel(); eventsLoop = nil
+        connectWaiters.forEach { $0.resume() }; connectWaiters.removeAll()
         if connected { await provider.close(); connected = false }
         await quick?.release()
         mode = .off
@@ -163,6 +204,8 @@ public actor InteractionController {
             await provider.injectContext(pack)
         }
         startStreaming()
+        videoBusy = false; videoBoostUntil = .distantPast
+        await boostVideo()   // the recorder starts active at the busy rate; this schedules the drop to idle
         await flushNotices()
     }
 
@@ -179,18 +222,73 @@ public actor InteractionController {
         try await provider.connect(RealtimeSessionConfig(instructions: settings.instructions, tools: allTools))
         connected = true
         sessionCount += 1
-        loops.append(Task { [weak self] in
-            guard let self else { return }
-            for await e in self.provider.events { await self.onProvider(e) }
-        })
+        sessionStartedAt = Date(); sessionTurns = 0; sessionImages = 0; awaitingReplySince = nil
+        connectGen += 1
+        connectWaiters.forEach { $0.resume() }; connectWaiters.removeAll()
+        if eventsLoop == nil { startEventsLoop() }
         if let ledger {
-            let recap = await ledger.summary(maxChars: 1500, includeTurns: sessionCount > 1)
+            let recap = await ledger.summary(maxChars: settings.recapChars, includeTurns: sessionCount > 1)
             if !recap.isEmpty {
                 let head = sessionCount > 1 ? "（实时连接已重建，以下是之前的上下文摘要，仅供参考，不要复述）" : "（本地记住的信息，仅供参考，不要复述）"
                 await provider.injectNotice(head + "\n" + recap, priority: .ambient)
             }
         }
     }
+
+    /// One consumer for the provider's events for the controller's whole life. Some providers keep a single stream
+    /// across connections, others start a new one per connect and finish the old one on close; a second concurrent
+    /// `for await` on the same AsyncStream traps, so reconnecting must never add a consumer.
+    private func startEventsLoop() {
+        eventsLoop = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let gen = await self.connectGen
+                for await e in self.provider.events { await self.onProvider(e) }
+                await self.waitForConnect(after: gen)   // the stream ended: pick up the next connection's
+            }
+        }
+    }
+
+    private func waitForConnect(after gen: Int) async {
+        guard connectGen <= gen, eventsLoop?.isCancelled == false else { return }
+        await withCheckedContinuation { connectWaiters.append($0) }
+    }
+
+    /// Close a connection we no longer want, without its `.disconnected` echo being mistaken for a drop.
+    private func closeOwnConnection() async {
+        guard connected else { return }
+        connected = false
+        ownDisconnects += 1
+        await provider.close()
+    }
+
+    var needsRotation: Bool {
+        sessionTurns >= settings.rotateAfterTurns || sessionImages >= settings.rotateAfterImages
+            || Date().timeIntervalSince(sessionStartedAt) >= settings.rotateAfter
+    }
+
+    /// Swap the provider session for a fresh one seeded with the ledger recap, at a moment nobody would notice.
+    func rotateIfDue() async {
+        guard connected, !rotating, needsRotation, !userSpeaking, !assistantSpeaking, toolsInFlight == 0 else { return }
+        if let t = awaitingReplySince, Date().timeIntervalSince(t) < 30 { return }   // a reply may still come
+        guard Date().timeIntervalSince(lastActivity) >= settings.rotateQuietGap else { return }
+        rotating = true
+        micGate.hold()   // speech that starts during the swap is buffered, not sent into the gap
+        defer { rotating = false; micGate.release(to: provider) }
+        await closeOwnConnection()
+        guard mode == .active else { return }   // in standby the next wake reconnects (with the recap)
+        do {
+            try await ensureConnected()
+            // goStandby may have run while we were connecting: treat the fresh connection like a prewarm so the
+            // TTL closes it if no wake follows.
+            if mode != .active { prewarmedAt = Date() }
+        } catch {
+            await goStandby()
+            await hud?.toast("重建实时连接失败：\(error.localizedDescription)")
+        }
+    }
+
+    public var sessionStats: (turns: Int, images: Int, sessions: Int) { (sessionTurns, sessionImages, sessionCount) }
 
     /// Speculative connect while still in standby (e.g. local VAD heard speech), to hide connection latency
     /// if a wake follows. Sends nothing; dropped after `prewarmTTL` if no wake comes.
@@ -208,20 +306,49 @@ public actor InteractionController {
         guard mode == .active else { return }
         // Sentinels keep running in standby (they are local); their notices queue for the next wake.
         mode = .standby
+        videoIdleCheck?.cancel(); videoBusy = false
         for l in streamLoops { l.cancel() }
         streamLoops.removeAll()
         audio?.flushPlayback()
         await overlay?.clear()
         await hud?.setState(.standby)
         await quick?.release()   // CUA lifecycle: nothing stays enabled in other apps while we stand by
+        if connected, needsRotation, toolsInFlight == 0 { await closeOwnConnection() }   // next wake starts fresh
     }
 
     private var streamLoops: [Task<Void, Never>] = []
+    private var videoBoostUntil = Date.distantPast
+    private var videoBusy = false
+    private var videoIdleCheck: Task<Void, Never>?
+
+    /// Keep the live stream at the busy rate for `liveVideoBoost` more seconds (and while the user talks).
+    private func boostVideo() async {
+        guard provider.wantsLiveVideo, mode == .active, let context else { return }
+        videoBoostUntil = max(videoBoostUntil, Date().addingTimeInterval(settings.liveVideoBoost))
+        if !videoBusy { videoBusy = true; await context.setLiveFPS(settings.liveVideoBusyFPS) }
+        videoIdleCheck?.cancel()
+        let wait = videoBoostUntil.timeIntervalSinceNow
+        videoIdleCheck = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0.05, wait)))
+            guard !Task.isCancelled else { return }
+            await self?.settleVideo()
+        }
+    }
+
+    private func settleVideo() async {
+        guard videoBusy, mode == .active, let context else { return }
+        if userSpeaking || Date() < videoBoostUntil { await boostVideo(); return }
+        videoBusy = false
+        await context.setLiveFPS(settings.liveVideoIdleFPS)
+    }
 
     private func startStreaming() {
         if let audio {
             let p = provider
-            streamLoops.append(Task { for await chunk in audio.micStream() { if Task.isCancelled { break }; p.sendAudio(chunk) } })
+            let gate = micGate
+            streamLoops.append(Task {
+                for await chunk in audio.micStream() { if Task.isCancelled { break }; if gate.pass(chunk) { p.sendAudio(chunk) } }
+            })
         }
         if let context {
             let p = provider
@@ -234,10 +361,10 @@ public actor InteractionController {
     private func tickIdle() async {
         if mode == .standby, connected, let t = prewarmedAt, Date().timeIntervalSince(t) > settings.prewarmTTL {
             prewarmedAt = nil
-            await provider.close()
-            connected = false
+            await closeOwnConnection()
             return
         }
+        if mode == .active, connected, needsRotation { await rotateIfDue() }
         guard mode == .active, !userSpeaking, !assistantSpeaking else { return }
         if Date().timeIntervalSince(lastActivity) > settings.idleToStandby {
             let waiting = await hub.list().contains { if case .waitingConfirmation = $0.state { true } else { false } }
@@ -252,9 +379,15 @@ public actor InteractionController {
         case .userStartedSpeaking:
             userSpeaking = true; lastActivity = Date()
             await hud?.setState(.listening)
+            // Any utterance may end in "交给后台去做": start the default executor's process and session now,
+            // so delegate_task doesn't pay for the spawn and handshake. No tokens; rate-limited by the hub.
+            if settings.prewarmExecutorOnSpeech { await hub.prewarmDefault() }
+            await boostVideo()
         case .userStoppedSpeaking:
             userSpeaking = false; lastActivity = Date(); lastUserTurn = Date()
+            sessionTurns += 1; awaitingReplySince = Date()
             await hud?.setState(.thinking)
+            await boostVideo()
             await flushNotices()
         case .audioOut(let pcm, let sr):
             assistantSpeaking = true; lastActivity = Date()
@@ -263,7 +396,7 @@ public actor InteractionController {
         case .stopPlayback:
             audio?.flushPlayback()
         case .assistantTurnDone:
-            assistantSpeaking = false; lastActivity = Date()
+            assistantSpeaking = false; lastActivity = Date(); awaitingReplySince = nil
             await hud?.setState(.listening)
             await flushNotices()
         case .toolCall(let callID, let name, let args):
@@ -272,8 +405,14 @@ public actor InteractionController {
                 await provider.sendToolResult(callID: callID, outputJSON: #"{"error":"助手已待机，已忽略此调用"}"#)
                 return
             }
+            // Mid-rotation a call can only come from the connection being dropped: its result would go nowhere,
+            // so don't act on it.
+            guard !rotating else { return }
             lastActivity = Date()
+            toolsInFlight += 1
             let out = await handleTool(name: name, argumentsJSON: args)
+            toolsInFlight -= 1
+            lastActivity = Date()
             await provider.sendToolResult(callID: callID, outputJSON: out)
         case .userTranscript(let text, true):
             await ledger?.record(role: "user", text: text)
@@ -283,9 +422,10 @@ public actor InteractionController {
         case .assistantTranscript(let text, true):
             await ledger?.record(role: "assistant", text: text)
         case .disconnected:
+            if ownDisconnects > 0 { ownDisconnects -= 1; return }   // echo of a close we asked for
             connected = false
             prewarmedAt = nil
-            if mode == .active { mode = .standby; await hud?.setState(.standby) }
+            if mode == .active { await goStandby() }   // stops the mic stream and releases CUA too
         case .error(let m):
             await hud?.toast("模型连接出错：\(m)")
         default:
@@ -376,6 +516,8 @@ public actor InteractionController {
             return ok(await look(target, reason: "model"))
         case "watch_screen":
             return ok(startWatch(a))
+        case "locate_on_screen":
+            return ok(await locate(a))
         case "cancel_watch":
             let id = a["watch_id"] as? String ?? "all"
             let ids = id == "all" ? Array(watches.keys) : [id]
@@ -389,8 +531,10 @@ public actor InteractionController {
         default:
             if let quick, quick.tools.contains(where: { $0.name == name }) {
                 await hud?.setState(.acting)
+                await boostVideo()
                 let r = await quick.perform(name: name, argumentsJSON: argumentsJSON)
                 await hud?.setState(.listening)
+                await boostVideo()   // watch the reaction to the action at full rate
                 return r
             }
             return ok(["error": "未知工具 \(name)"])
@@ -447,6 +591,7 @@ public actor InteractionController {
         do {
             let shot = try await vision.look(target)
             lastLookAt = Date()
+            sessionImages += 1
             if target == .screen || target == .all || target == .focus { seenSignature = await vision.screenSignature() }
             provider.sendFrame(shot.frame)
             if reason == "deixis" {
@@ -472,7 +617,7 @@ public actor InteractionController {
                          delivered: { [weak self] in Task { await self?.markSeen(sig) } })
     }
 
-    private func markSeen(_ sig: [UInt8]?) { if let sig { seenSignature = sig } }
+    private func markSeen(_ sig: [UInt8]?) { sessionImages += 1; if let sig { seenSignature = sig } }
 
     /// True when enough of the 32×32 luminance grid moved to matter (a scrolled page, a new window, a changed panel).
     /// Cursor blinks and clock ticks stay under the bar.
@@ -486,10 +631,56 @@ public actor InteractionController {
         return false
     }
 
+    /// Find something the AX tree doesn't expose: screenshot (never sent to the realtime model, so it costs it no
+    /// context), ask the grounding model for a pixel, map it to screen points for quick_act / overlay.
+    func locate(_ a: [String: Any]) async -> [String: Any] {
+        guard let vision, let grounder else { return ["error": "没有启用视觉定位"] }
+        guard let target = (a["target"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty else {
+            return ["error": "缺少 target"]
+        }
+        let shot: LookShot
+        do {
+            if let app = a["app"] as? String, !app.isEmpty { shot = try await vision.lookApp(app) }
+            else { shot = try await vision.look(.screen) }
+        } catch {
+            return ["error": "截图失败：\(error)"]
+        }
+        let answer: GroundingAnswer
+        do {
+            answer = try await grounder.locate(imageJPEG: shot.frame.jpeg, pixelWidth: shot.frame.pixelWidth,
+                                               pixelHeight: shot.frame.pixelHeight, target: target)
+        } catch {
+            return ["error": "视觉定位失败：\(error.localizedDescription)"]
+        }
+        switch answer {
+        case .notFound(let why):
+            return ["status": "not_found", "reason": why, "covers": shot.note]
+        case .point(let p):
+            let g: (x: Double, y: Double)
+            do { g = try await vision.toGlobal(shotID: shot.id, x: p.x, y: p.y) }
+            catch { return ["error": "屏幕布局刚变了，坐标已失效，请重试：\(error)"] }
+            // An app's window is captured even when other windows cover it, but a click at these screen
+            // coordinates lands on whatever is on top. Don't hand out coordinates that would hit another app.
+            if let app = a["app"] as? String, !app.isEmpty, let owner = await vision.windowOwner(atX: g.x, y: g.y),
+               !owner.matches(app) {
+                return ["status": "covered", "covered_by": owner.name, "shot_id": shot.id,
+                        "x": Int(p.x.rounded()), "y": Int(p.y.rounded()),
+                        "hint": "找到了，但这个位置现在被「\(owner.name)」的窗口挡着，按屏幕坐标点会点到它。请用户把目标应用切到前面，或改用 quick_state 里的元素 index 操作。"]
+            }
+            if a["show"] as? Bool ?? true {
+                await overlay?.show(.point(x: g.x, y: g.y, label: a["label"] as? String ?? target))
+            }
+            func r(_ v: Double) -> Double { (v * 10).rounded() / 10 }
+            return ["status": "found", "screen_x": r(g.x), "screen_y": r(g.y),
+                    "shot_id": shot.id, "x": Int(p.x.rounded()), "y": Int(p.y.rounded()), "covers": shot.note]
+        }
+    }
+
     func lookApp(_ app: String) async -> [String: Any] {
         guard let vision else { return ["error": "没有可用的截图来源"] }
         do {
             let shot = try await vision.lookApp(app)
+            sessionImages += 1
             lastLookAt = Date()
             provider.sendFrame(shot.frame)
             return ["status": "attached", "shot_id": shot.id, "covers": shot.note,
@@ -602,3 +793,32 @@ public actor InteractionController {
     // MARK: Test hooks
     public var pendingNoticeCount: Int { pendingNotices.count }
 }
+
+/// Holds mic audio while the provider connection is being swapped, then flushes it to the new one.
+/// Capped so a stuck swap can't grow without bound.
+final class MicGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var holding = false
+    private var buffered: [Data] = []
+    private var bytes = 0
+    private static let maxBytes = 16_000 * 2 * 8   // ~8 s of 16 kHz PCM16
+
+    func hold() { lock.withLock { holding = true } }
+    /// True if the chunk should be sent now; false if it was buffered.
+    func pass(_ chunk: Data) -> Bool {
+        lock.withLock {
+            guard holding else { return true }
+            if bytes + chunk.count <= Self.maxBytes { buffered.append(chunk); bytes += chunk.count }
+            return false
+        }
+    }
+    func release(to provider: any RealtimeProvider) {
+        let chunks = lock.withLock { () -> [Data] in
+            holding = false; let c = buffered; buffered = []; bytes = 0; return c
+        }
+        // Providers that pace audio in real time would choke on a burst; for them the held speech is dropped.
+        guard provider.acceptsFasterThanRealtimeAudio else { return }
+        for c in chunks { provider.sendAudio(c) }
+    }
+}
+
