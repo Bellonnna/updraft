@@ -16,12 +16,19 @@ An open-source, voice-first screen agent for macOS. It listens, looks at your sc
 
 ## 快速开始
 
-需要 macOS 15+ 和 Swift 6。默认使用 **ChatGPT 订阅**：本机装好并登录 ChatGPT 桌面版即可。
+默认使用 **ChatGPT 订阅**：本机装好并登录 ChatGPT 桌面版即可。
+
+### 从源码安装
+
+需要 macOS 15+，以及包含 Swift 6 的 Xcode 或 Command Line Tools（`xcode-select --install`）。
 
 ```bash
-tools/make-app.sh      # 构建并签名 build/Updraft.app
-open build/Updraft.app # 首次启动有引导：授权 → 选模型
+git clone https://github.com/Bellonnna/updraft.git
+cd updraft
+zsh tools/install.sh   # 编译、本机签名、安装并启动（首次启动有授权与选模型引导）
 ```
+
+不需要 Apple Developer ID：本机编译的应用没有下载隔离标记，安装脚本会自动创建仅存本机的签名身份，系统权限在更新后不会重置。以后升级只需 `git pull && zsh tools/install.sh`。
 
 - **唤醒**：按 ⌃⌥Space，或者说「updraft」「小伞」。说话时可以随时打断它；约 20 秒没人说话会自动回到待机。
 - **急停**：连按两次 Esc。
