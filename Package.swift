@@ -17,7 +17,9 @@ let package = Package(
         .target(name: "Geometry"),
         .target(name: "Capture", dependencies: ["RingBuffer", "UpdraftCore", "Geometry"]),
         .target(name: "CUA", dependencies: ["UpdraftCore", "Geometry"]),
-        .target(name: "Overlay", dependencies: ["UpdraftCore", "Geometry"]),
+        .target(name: "Overlay", dependencies: ["UpdraftCore", "Geometry", "DesignSystem"]),
+        // Design tokens shared by Overlay and app windows (docs/DESIGN-SYSTEM.md)
+        .target(name: "DesignSystem"),
         // Upper modules (Claude)
         .target(name: "Realtime", dependencies: ["UpdraftCore", "Executors"]),
         .target(name: "Executors", dependencies: ["UpdraftCore"]),
@@ -25,7 +27,7 @@ let package = Package(
         .target(name: "Triggers", dependencies: ["UpdraftCore"]),
         // Executables
         .executableTarget(name: "UpdraftApp",
-                          dependencies: ["UpdraftCore", "Capture", "CUA", "Overlay", "Realtime", "Executors", "Interaction", "Triggers"],
+                          dependencies: ["UpdraftCore", "Capture", "CUA", "Overlay", "Realtime", "Executors", "Interaction", "Triggers", "DesignSystem"],
                           exclude: ["Info.plist"],
                           // Embed usage descriptions so TCC (mic, speech) works for a bare SwiftPM binary.
                           linkerSettings: [.unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
