@@ -39,9 +39,11 @@ public enum CUAToolSchema {
              "inputSchema": ["type": "object", "required": ["app", "steps"], "properties": [
                 "app": ["type": "string"],
                 "return_state": ["type": "boolean", "default": true, "description": "结果末尾附带最新界面状态"],
-                "steps": ["type": "array", "items": ["type": "object", "required": ["type"], "properties": [
+                "steps": ["type": "array", "items": ["type": "object", "properties": [
                     "type": ["type": "string", "enum": ["press", "set_value", "focus", "click", "type_text",
-                                                       "select_text", "press_key", "scroll", "drag", "ax_action"]],
+                                                       "select_text", "press_key", "scroll", "drag", "ax_action",
+                                                       "check"] + checkTypes,
+                             "description": "check（或直接写 expect 类型名）= 只校验不动作，并入上一步的 expect"],
                     "index": ["type": "integer", "description": "元素 index（需同时给 version）"],
                     "version": ["type": "integer"],
                     "selector": selectorSchema,
@@ -65,6 +67,9 @@ public enum CUAToolSchema {
              ]]],
         ]
     }
+
+    /// Expectation names a model may also use as a step type for a check-only step.
+    static let checkTypes = ["exists", "gone", "value_equals", "selected_text_equals", "window_title_contains", "focused"]
 
     public struct BadArgs: Error, CustomStringConvertible { public let description: String }
 
@@ -173,22 +178,40 @@ public enum CUAToolSchema {
 
     public static func steps(_ o: Any?) throws -> [ActStep] {
         guard let arr = o as? [[String: Any]], !arr.isEmpty else { throw BadArgs(description: "steps 不能为空") }
-        return try arr.map { s in
-            // Flat steps ({"type": …}) are the documented form; the nested {"action": {…}} form and
-            // {"action": "click", …} are accepted for compatibility.
-            let a: [String: Any]
-            if let nested = s["action"] as? [String: Any] {
-                a = nested
-            } else if let name = s["action"] as? String {
-                a = s.merging(["type": name]) { _, new in new }
-            } else if s["type"] is String {
-                a = s
-            } else {
-                throw BadArgs(description: "step 缺少 type")
+        var out: [ActStep] = []
+        for s in arr {
+            // Check-only step: {"type":"check","expect":{…}}, {"expect":{…}} or {"type":"value_equals",…}.
+            // There is no no-op action, so it becomes the expectation of the previous step.
+            let t = s["type"] as? String
+            let isCheck = t == "check" || (t.map(checkTypes.contains) ?? false) || (t == nil && s["action"] == nil && s["expect"] != nil)
+            if isCheck {
+                var e = s["expect"] as? [String: Any] ?? [:]
+                if let t, t != "check" { e = s.filter { $0.key != "type" && $0.key != "timeout_ms" }.merging(["type": t]) { a, _ in a } }
+                guard let prev = out.popLast() else { throw BadArgs(description: "校验步骤要跟在一个动作后面（或者写进该动作的 expect）") }
+                let timeout = (s["timeout_ms"] as? NSNumber)?.intValue ?? prev.timeoutMs
+                out.append(ActStep(prev.action, expect: try expectation(e), timeoutMs: timeout))
+                continue
             }
-            return ActStep(try action(a), expect: try expectation(s["expect"]),
-                           timeoutMs: (s["timeout_ms"] as? NSNumber)?.intValue ?? 1500)
+            out.append(try step(s))
         }
+        return out
+    }
+
+    static func step(_ s: [String: Any]) throws -> ActStep {
+        // Flat steps ({"type": …}) are the documented form; the nested {"action": {…}} form and
+        // {"action": "click", …} are accepted for compatibility.
+        let a: [String: Any]
+        if let nested = s["action"] as? [String: Any] {
+            a = nested
+        } else if let name = s["action"] as? String {
+            a = s.merging(["type": name]) { _, new in new }
+        } else if s["type"] is String {
+            a = s
+        } else {
+            throw BadArgs(description: "step 缺少 type")
+        }
+        return ActStep(try action(a), expect: try expectation(s["expect"]),
+                       timeoutMs: (s["timeout_ms"] as? NSNumber)?.intValue ?? 1500)
     }
 
     /// Whether `act` should append the post-action state (default on: saves the model a get_app_state round trip).

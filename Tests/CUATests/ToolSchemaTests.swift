@@ -55,7 +55,7 @@ import Testing
         let act = CUAToolSchema.tools.first { $0["name"] as? String == "act" }!
         let items = ((act["inputSchema"] as! [String: Any])["properties"] as! [String: Any])["steps"] as! [String: Any]
         let item = items["items"] as! [String: Any]
-        #expect(item["required"] as? [String] == ["type"])
+        #expect(item["required"] == nil)   // check-only steps may omit type
         #expect((item["properties"] as! [String: Any])["action"] == nil)
         let fields = item["properties"] as! [String: Any]
         let types = fields["type"] as! [String: Any]
@@ -84,5 +84,27 @@ import Testing
     @Test func defaultsOnAndCanBeDisabled() {
         #expect(CUAToolSchema.returnState([:]))
         #expect(!CUAToolSchema.returnState(["return_state": false]))
+    }
+
+    @Test func checkOnlyStepsFoldIntoPreviousExpect() throws {
+        let steps = try CUAToolSchema.steps([
+            ["type": "type_text", "value": "hi"],
+            ["type": "value_equals", "selector": ["role": "AXTextArea"], "value": "hi"],
+            ["type": "press_key", "value": "cmd+b"],
+            ["expect": ["type": "exists", "selector": ["role": "AXCheckBox", "title_contains": "粗体"]]],
+            ["type": "press_key", "value": "cmd+s"],
+            ["type": "check", "expect": ["type": "window_title_contains", "value": "a.rtf"], "timeout_ms": 3000],
+        ])
+        #expect(steps.count == 3)
+        guard case .valueEquals(_, "hi") = steps[0].expect else { Issue.record("\(steps[0].expect)"); return }
+        guard case .exists = steps[1].expect else { Issue.record("\(steps[1].expect)"); return }
+        guard case .windowTitleContains("a.rtf") = steps[2].expect else { Issue.record("\(steps[2].expect)"); return }
+        #expect(steps[2].timeoutMs == 3000)
+        #expect(throws: CUAToolSchema.BadArgs.self) {
+            try CUAToolSchema.steps([["type": "check", "expect": ["type": "exists", "selector": ["role": "AXButton"]]]])
+        }
+        let act = CUAToolSchema.tools.first { ($0["name"] as? String) == "act" }?["inputSchema"] as? [String: Any]
+        let items = ((act?["properties"] as? [String: Any])?["steps"] as? [String: Any])?["items"] as? [String: Any]
+        #expect(items?["required"] == nil, "type must not be required")
     }
 }
