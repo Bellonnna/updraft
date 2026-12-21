@@ -54,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         // Relay mode: serve the bundled CUA MCP on a private unix socket (see CUARelay).
         if let i = CommandLine.arguments.firstIndex(of: "--serve-cua") {
-            let idle = CommandLine.arguments.dropFirst(i + 1).first.flatMap(Double.init) ?? 1800
+            let idle = CommandLine.arguments.dropFirst(i + 1).first.flatMap(Double.init) ?? 120
             startCUARelay(idleSeconds: idle)
             return
         }

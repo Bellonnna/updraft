@@ -99,8 +99,11 @@ final class CUARelay: @unchecked Sendable {
                 if n <= 0 { break }
                 if (try? input.fileHandleForWriting.write(contentsOf: Data(buf[0..<n]))) == nil { break }
             }
+            // EOF lets the child close its engine and exit by itself; SIGTERM (handled the same way) after 1.5 s.
             try? input.fileHandleForWriting.close()
-            p.terminate()
+            let deadline = Date().addingTimeInterval(1.5)
+            while p.isRunning, Date() < deadline { usleep(50_000) }
+            if p.isRunning { p.terminate() }
         }.start()
 
         // child stdout -> socket
@@ -122,7 +125,7 @@ final class CUARelay: @unchecked Sendable {
             }
             shutdown(c, SHUT_RDWR)
             close(c)
-            p.terminate()
+            if p.isRunning { p.terminate() }
             touch(-1)
             log("client disconnected")
         }.start()

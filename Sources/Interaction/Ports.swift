@@ -64,6 +64,12 @@ public protocol QuickActions: Sendable {
     var tools: [ToolSpec] { get }
     /// Returns a JSON string result for the model.
     func perform(name: String, argumentsJSON: String) async -> String
+    /// Release engine resources (AX enablement in other apps) when the assistant stands by or stops.
+    func release() async
+}
+
+public extension QuickActions {
+    func release() async {}
 }
 
 /// Produces the wake-time context pack from the local ring buffers.

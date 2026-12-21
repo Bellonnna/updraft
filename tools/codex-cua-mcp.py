@@ -13,7 +13,7 @@ Timings go to ~/Library/Logs/Updraft/codex-cua-mcp.log (one line per call).
 Usage: codex-cua-mcp.py            # MCP server on stdio
        codex-cua-mcp.py --probe    # print the tool list and exit
 """
-import json, os, subprocess, sys, threading, time, queue
+import atexit, json, os, signal, subprocess, sys, threading, time, queue
 
 CODEX = os.environ.get("CODEX_BIN",
     "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex")
@@ -45,12 +45,36 @@ def ask_user(text, allow_always=False):
 
 class AppServer:
     def __init__(self):
+        # Own process group: on exit we take down app-server *and* the SkyComputerUseClient it spawns,
+        # so no Codex virtual cursor or computer-use session outlives this bridge.
         self.p = subprocess.Popen([CODEX, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                  stderr=subprocess.DEVNULL, text=True, bufsize=1)
+                                  stderr=subprocess.DEVNULL, text=True, bufsize=1, start_new_session=True)
+        atexit.register(self.shutdown)
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, lambda *_: sys.exit(0))
         self.next_id = 1
         self.pending = {}
         self.lock = threading.Lock()
         threading.Thread(target=self._reader, daemon=True).start()
+
+    def shutdown(self):
+        if self.p.poll() is not None:
+            return
+        try:
+            self.p.stdin.close()
+            self.p.wait(timeout=1.5)
+        except Exception:
+            pass
+        if self.p.poll() is None:
+            try:
+                os.killpg(self.p.pid, signal.SIGTERM)
+                self.p.wait(timeout=1.5)
+            except Exception:
+                try:
+                    os.killpg(self.p.pid, signal.SIGKILL)
+                except Exception:
+                    pass
+        log("shutdown: app-server and its computer-use client stopped")
 
     def _send(self, obj):
         with self.lock:

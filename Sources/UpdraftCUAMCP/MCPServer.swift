@@ -30,6 +30,9 @@ final class MCPServer: @unchecked Sendable {
 
     // MARK: Loop
 
+    /// Release everything the engine holds (AX enablement in other apps, cached state).
+    func shutdown() async { await engine.close() }
+
     func run() async {
         for await line in Self.stdinLines() {
             guard let msg = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }

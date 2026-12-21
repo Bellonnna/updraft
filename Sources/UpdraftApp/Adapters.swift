@@ -154,6 +154,8 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
         return nil
     }
 
+    func release() async { await engine.close() }
+
     func perform(name: String, argumentsJSON: String) async -> String {
         let a = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8))) as? [String: Any] ?? [:]
         func out(_ text: String, _ error: Bool = false) -> String {

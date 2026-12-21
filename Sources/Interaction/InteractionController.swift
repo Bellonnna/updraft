@@ -139,6 +139,7 @@ public actor InteractionController {
         for l in loops { l.cancel() }
         loops.removeAll()
         if connected { await provider.close(); connected = false }
+        await quick?.release()
         mode = .off
         await hud?.setState(.off)
     }
@@ -201,6 +202,7 @@ public actor InteractionController {
         audio?.flushPlayback()
         await overlay?.clear()
         await hud?.setState(.standby)
+        await quick?.release()   // CUA lifecycle: nothing stays enabled in other apps while we stand by
     }
 
     private var streamLoops: [Task<Void, Never>] = []
