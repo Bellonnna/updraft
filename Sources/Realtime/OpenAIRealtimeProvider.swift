@@ -18,6 +18,9 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
 
     public let id = "openai-realtime"
     public let acceptsFasterThanRealtimeAudio = true
+    /// Realtime takes images as conversation items, not video: streaming every captured frame would bill
+    /// and bloat context several times a second. The model looks on demand via look_screen instead.
+    public let wantsLiveVideo = false
     public let events: AsyncStream<RealtimeEvent>
     private let cont: AsyncStream<RealtimeEvent>.Continuation
     private let options: Options
@@ -87,8 +90,7 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
         enqueue(["type": "input_audio_buffer.append", "audio": up.base64EncodedString()])
     }
 
-    /// Realtime sessions accept images as conversation items; we send one only when called
-    /// (live video is throttled by the caller).
+    /// Realtime sessions accept images as conversation items; sent only for explicit looks (wantsLiveVideo is false).
     public func sendFrame(_ frame: EncodedFrame) {
         enqueue(["type": "conversation.item.create", "item": ["type": "message", "role": "user", "content": [
             ["type": "input_image", "image_url": "data:image/jpeg;base64,\(frame.jpeg.base64EncodedString())"],
