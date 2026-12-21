@@ -22,6 +22,8 @@ private actor MockAX: AXBackend {
     private var secure = false
     private var secureInput = false
     private var frontmost = true
+    private var controls: [UIElementInfo] = []
+    func setControls(_ elements: [UIElementInfo]) { controls = elements }
     private(set) var focusChecks = [ElementRef]()
     private var notify: (@Sendable () -> Void)?
     private(set) var approvals: [ActionDescriptor] = []
@@ -75,6 +77,9 @@ private actor MockAX: AXBackend {
                                    value: String(text.prefix(8)),
                                    identifier: "body", frame: CGRect(x: 0, y: 100, width: 200, height: 200),
                                    focused: true, selectedText: selected, selectionRange: selection)
+        if !controls.isEmpty {
+            return AppState(app: app, windowTitle: "Draft", stateVersion: version, elements: controls)
+        }
         return AppState(app: app, windowTitle: "Draft", stateVersion: version,
                         elements: Array([editor, button].prefix(maxElements)), truncated: truncated || maxElements < 2,
                         windowID: 987654, windowNumber: 72)
@@ -126,6 +131,9 @@ private actor MockAX: AXBackend {
 
     func textEquals(_ ref: ElementRef, pid: pid_t, text: String, selected: Bool) -> Bool {
         checks.append(selected)
+        if let e = controls.first(where: { $0.index == ref.index }) {
+            return (selected ? e.selectedText : e.value) == text
+        }
         switch effect {
         case .notification where checks.count <= 2:
             // A change during the check must be retained until the next wait.
@@ -374,6 +382,44 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(report.timings.count, 2)
         let checks = await ax.checks
         XCTAssertEqual(checks, [false, true])
+    }
+
+    func testDescriptionLabelsWorkForEverySelectorExpectation() async {
+        let ax = MockAX()
+        await ax.setControls([
+            .init(index: 18, role: "AXCheckBox", value: "1", desc: "粗体"),
+            .init(index: 19, role: "AXTextArea", value: "abc", desc: "正文", focused: true, selectedText: "b")
+        ])
+        let bold = UISelector(role: "AXCheckBox", titleContains: "粗体", valueContains: "1")
+        let body = UISelector(role: "AXTextArea", titleContains: "正文")
+        let engine = ax.engine()
+        let conditions: [Expectation] = [.exists(bold), .focused(body), .valueEquals(body, "abc"),
+                                         .selectedTextEquals(body, "b"), .gone(bold)]
+        let report = await engine.act(conditions.map { ActStep(.pressKey("cmd+b"), expect: $0, timeoutMs: 0) }, in: app)
+        XCTAssertEqual(report.completed, 4)
+        XCTAssertEqual(report.failedIndex, 4)
+        XCTAssertTrue(report.reason?.contains("[18] \"粗体\"") == true)
+    }
+
+    func testTimeoutSuggestsClosestLabelMatchingOtherFieldsWithoutExtraRead() async {
+        for result: Bool? in [nil, false] {
+            let ax = MockAX(probeResult: result)
+            await ax.setControls([
+                .init(index: 11, role: "AXCheckBox", title: "下划线", value: "1"),
+                .init(index: 12, role: "AXCheckBox", title: "粗休", value: "0"),
+                .init(index: 13, role: "AXButton", title: "粗休", value: "1"),
+                .init(index: 18, role: "AXCheckBox", value: "1", desc: "粗体")
+            ])
+            let selector = UISelector(role: "AXCheckBox", titleContains: "粗休", valueContains: "1")
+            let step = ActStep(.pressKey("cmd+b"), expect: .exists(selector), timeoutMs: 0)
+            let report = await ax.engine().act([step], in: app)
+            XCTAssertEqual(report.failedIndex, 0)
+            XCTAssertTrue(report.reason?.contains("超时") == true)
+            XCTAssertTrue(report.reason?.contains("[18] \"粗体\"") == true)
+            XCTAssertEqual(report.timings.first?.fullReads, 1)
+            let reads = await ax.reads
+            XCTAssertEqual(reads, 2)
+        }
     }
 
     func testObserverIsReadyBeforeDispatchAndWakesRecheck() async {

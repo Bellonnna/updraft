@@ -24,6 +24,12 @@ enum Outline {
         return text
     }
 
+    // Live snapshots already put associated static text in title. Raw outlines
+    // can also supply it here, before falling back to AXDescription.
+    static func displayLabel(_ e: UIElementInfo, adjacent: String? = nil) -> String? {
+        nonblank(e.title) ?? adjacent ?? nonblank(e.desc)
+    }
+
     static func staticLabel(_ e: UIElementInfo) -> String? {
         guard e.role == "AXStaticText" else { return nil }
         return nonblank(e.title) ?? (e.isSecure ? nil : nonblank(e.value))
@@ -102,9 +108,9 @@ enum Outline {
         var line: String {
             let e = element
             var text = prefix
-            var fields = [title, e.desc, e.identifier, value]
+            var fields = [title, e.desc == title ? nil : e.desc, e.identifier, value]
             if let url {
-                let label = title ?? nonblank(e.desc) ?? url
+                let label = title ?? url
                 let caption = label.prefix(100).split(whereSeparator: \.isNewline).joined(separator: " ")
                 let target = url.split(whereSeparator: \.isNewline).joined(separator: "")
                 text += " [\(caption)](\(target))"
@@ -126,7 +132,7 @@ enum Outline {
         return tree.compactMap { node in
             let e = elements[node.offset]
             guard e.role != "AXStaticText" else { return nil }
-            let title = nonblank(e.title) ?? sources[node.offset].flatMap { staticLabel(elements[$0]) }
+            let title = displayLabel(e, adjacent: sources[node.offset].flatMap { staticLabel(elements[$0]) })
             let value = e.isSecure ? nil : e.value
             let url = e.role == "AXLink" ? nonblank(e.url) ?? nonblank(value) : nil
             return Row(element: e, depth: node.depth, title: title, value: value, url: url)
@@ -162,7 +168,7 @@ enum Outline {
         init(_ row: Row, exact: Bool) {
             role = row.element.role
             identifier = nonblank(row.element.identifier)
-            label = identifier == nil ? row.title ?? row.element.desc : nil
+            label = identifier == nil ? row.title : nil
             value = exact ? row.value : nil
             url = exact ? row.url : nil
         }

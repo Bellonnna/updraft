@@ -118,6 +118,7 @@ public actor CUAEngine {
         }
         var latest = first
         var dirty = false
+        var timedOut: Expectation?
         var hint: ElementRef?
         do {
             for step in steps {
@@ -202,7 +203,9 @@ public actor CUAEngine {
                         }
                         guard ContinuousClock.now < deadline else {
                             if checkFocus != nil { throw CUAError.failure("后台聚焦校验失败") }
-                            throw CUAError.failure(checkSelection == nil ? "等待后置条件超时" : "选区校验失败")
+                            if checkSelection != nil { throw CUAError.failure("选区校验失败") }
+                            timedOut = step.expect
+                            throw CUAError.failure("等待后置条件超时")
                         }
                         _ = await changes.next()
                     }
@@ -227,8 +230,60 @@ public actor CUAEngine {
                 dirty = false
             }
         }
-        if !dirty { report.diff = StateDiff.between(first, latest) }
+        if !dirty {
+            report.diff = StateDiff.between(first, latest)
+            if let timedOut, let hint = Self.closestLabel(for: timedOut, in: latest) {
+                report.reason?.append("，最接近的候选为 \(hint)")
+            }
+        }
         return report
+    }
+
+    // Use only the post-dispatch snapshot already read for verification or diff.
+    private static func closestLabel(for expectation: Expectation, in state: AppState) -> String? {
+        var selector: UISelector
+        switch expectation {
+        case .exists(let s), .gone(let s), .focused(let s),
+             .valueEquals(let s, _), .selectedTextEquals(let s, _): selector = s
+        case .windowTitleContains, .none: return nil
+        }
+        guard let title = selector.titleContains, !title.isEmpty else { return nil }
+        selector.titleContains = nil
+        let query = Array(title.prefix(100).lowercased())
+        var best: (distance: Int, hint: String)?
+        for element in state.elements where selector.matches(element) {
+            guard let label = Outline.displayLabel(element) else { continue }
+            switch expectation {
+            case .focused where !element.focused: continue
+            case .valueEquals(_, let text):
+                guard !element.isSecure, element.value == String(text.prefix(160)) else { continue }
+            case .selectedTextEquals(_, let text):
+                guard !element.isSecure, element.selectedText == String(text.prefix(60)) ||
+                        (text.isEmpty && element.selectionRange?.length == 0) else { continue }
+            default: break
+            }
+            let shown = String(label.prefix(100))
+            let distance = label.localizedCaseInsensitiveContains(title) ? 0 : editDistance(query, shown.lowercased())
+            if distance < (best?.distance ?? Int.max) {
+                best = (distance, "[\(element.index)] \(shown.debugDescription)")
+                if distance == 0 { break }
+            }
+        }
+        return best?.hint
+    }
+
+    private static func editDistance(_ query: [Character], _ label: String) -> Int {
+        var row = Array(0...query.count)
+        for character in label {
+            var diagonal = row[0]
+            row[0] += 1
+            for i in query.indices {
+                let previous = row[i + 1]
+                row[i + 1] = min(row[i] + 1, previous + 1, diagonal + (character == query[i] ? 0 : 1))
+                diagonal = previous
+            }
+        }
+        return row[query.count]
     }
 
     private func satisfied(_ expectation: Expectation, in s: AppState) async throws -> Bool {

@@ -31,6 +31,20 @@ final class OutlineTests: XCTestCase {
         """)
     }
 
+    func testSelectorUsesSameDescriptionFallbackAsOutline() {
+        let selector = UISelector(role: "AXCheckBox", titleContains: "粗体", valueContains: "1")
+        for title: String? in [nil, "", "  \n"] {
+            let control = UIElementInfo(index: 18, role: "AXCheckBox", title: title, value: "1", desc: "粗体")
+            XCTAssertTrue(selector.matches(control))
+            XCTAssertEqual(Outline.describe(state([control]), since: nil),
+                           "Editor pid=9 v=2 Doc\n[18] AXCheckBox \"粗体\" \"1\"")
+        }
+        let named = UIElementInfo(index: 19, role: "AXCheckBox", title: "Bold", value: "1", desc: "粗体")
+        XCTAssertFalse(selector.matches(named))
+        XCTAssertTrue(UISelector(titleContains: "bold", descriptionContains: "粗体").matches(named))
+        XCTAssertFalse(UISelector(descriptionContains: "Bold").matches(named))
+    }
+
     func testOnlyUntitledInertLayoutsAreFlattened() {
         let items: [UIElementInfo] = [
             .init(index: 0, role: "AXGroup", title: "Main"),

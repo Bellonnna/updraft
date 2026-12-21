@@ -36,7 +36,8 @@ public struct UISelector: Codable, Sendable {
             return source?.localizedCaseInsensitiveContains(part) == true
         }
         return (role == nil || role == e.role) && (identifier == nil || identifier == e.identifier)
-            && contains(e.title, titleContains) && contains(e.value, valueContains)
+            && (titleContains == nil || contains(Outline.displayLabel(e), titleContains))
+            && contains(e.value, valueContains)
             && contains(e.desc, descriptionContains)
             && (focused == nil || focused == e.focused)
     }
