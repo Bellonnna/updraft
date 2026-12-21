@@ -4,6 +4,7 @@ import ApplicationServices
 import AppKit
 import CUA
 import UpdraftCore
+import Triggers
 
 /// Minimal MCP (2025-06-18) stdio server exposing Updraft's CUA engine to any agent harness.
 final class MCPServer: @unchecked Sendable {
@@ -12,8 +13,12 @@ final class MCPServer: @unchecked Sendable {
     private let lock = NSLock()
     private var nextID = 1
     private var pending: [Int: CheckedContinuation<String, Never>] = [:]
+    private var running: [String: Task<Void, Never>] = [:]
+    private var stopping = false
     private var clientSupportsElicitation = false
     private let gate = SafetyGate()
+    // Keep an idle baseline across separate act calls (including hover → screenshot → drag).
+    private let monitor = PresenceMonitor(agentInput: CUAPointerInput.windows)
     /// Refuse to act if the user touched mouse/keyboard this recently (user always wins).
     var userGraceSeconds: Double = 1.5
     // Between drag segments: a real mouse/keyboard event in the last 250 ms means the user took over;
@@ -34,7 +39,16 @@ final class MCPServer: @unchecked Sendable {
     // MARK: Loop
 
     /// Release everything the engine holds (AX enablement in other apps, cached state).
-    func shutdown() async { await engine.close() }
+    func shutdown() async {
+        let requests = lock.withLock {
+            stopping = true
+            return Array(running.values)
+        }
+        for task in requests { task.cancel() }
+        // Allow canceled drags to release and borrowed screens to restore before exit.
+        for task in requests { await task.value }
+        await engine.close()
+    }
 
     /// Relay asks (UPDRAFT_CURSOR_EVENTS=1) for step events on stderr so it can draw the agent cursor.
     func startCursorEvents() {
@@ -50,12 +64,29 @@ final class MCPServer: @unchecked Sendable {
     }
 
     func run() async {
+        func requestKey(_ value: Any?) -> String? {
+            if let s = value as? String { return "s:" + s }
+            return (value as? NSNumber)?.stringValue
+        }
+        _ = engine // initialize before servicing requests concurrently
         startCursorEvents()
         for await line in Self.stdinLines() {
             guard let msg = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
-            if msg["method"] is String {
-                if msg["id"] == nil { continue } // notifications need no reply
-                Task { await self.handleLine(line) }
+            if let method = msg["method"] as? String {
+                if method == "notifications/cancelled",
+                   let key = requestKey((msg["params"] as? [String: Any])?["requestId"]) {
+                    let task = lock.withLock { running[key] }
+                    task?.cancel()
+                    continue
+                }
+                guard let key = requestKey(msg["id"]) else { continue }
+                lock.withLock {
+                    guard !stopping, running[key] == nil else { return }
+                    running[key] = Task {
+                        await self.handleLine(line)
+                        self.lock.withLock { self.running[key] = nil }
+                    }
+                }
             } else if let id = (msg["id"] as? NSNumber)?.intValue {
                 let c = lock.withLock { pending.removeValue(forKey: id) }
                 c?.resume(returning: line)
@@ -85,9 +116,19 @@ final class MCPServer: @unchecked Sendable {
 
     private func request(_ method: String, _ params: [String: Any]) async -> [String: Any] {
         let id: Int = lock.withLock { defer { nextID += 1 }; return nextID }
-        let line: String = await withCheckedContinuation { c in
-            lock.withLock { pending[id] = c }
-            write(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
+        let line: String = await withTaskCancellationHandler {
+            await withCheckedContinuation { c in
+                let registered = lock.withLock {
+                    guard !Task.isCancelled else { return false }
+                    pending[id] = c
+                    return true
+                }
+                guard registered else { c.resume(returning: ""); return }
+                write(["jsonrpc": "2.0", "id": id, "method": method, "params": params])
+            }
+        } onCancel: {
+            let continuation = self.lock.withLock { self.pending.removeValue(forKey: id) }
+            continuation?.resume(returning: "")
         }
         return (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] ?? [:]
     }
@@ -112,13 +153,10 @@ final class MCPServer: @unchecked Sendable {
         case "tools/call":
             let name = params["name"] as? String ?? ""
             let args = params["arguments"] as? [String: Any] ?? [:]
-            let (text, isError) = await call(name, args)
+            let (text, isError, shot) = await call(name, args)
             var content: [[String: Any]] = [["type": "text", "text": text]]
-            if !isError, let shot = await screenshotIfAsked(name, args) {
-                var label = "截图窗口：\(shot.windowTitle ?? "（无标题）")" + (shot.windowID.map { " #\($0)" } ?? "")
-                if shot.isThumbnail {
-                    label += "\n注意：这个窗口在台前调度侧栏里，系统只渲染了缩略图，画面看不清；请以上面的元素树为准（元素树是完整的），不要根据图片推断坐标。"
-                }
+            if let shot {
+                let label = "截图窗口：\(shot.windowTitle ?? "（无标题）")" + (shot.windowID.map { " #\($0)" } ?? "")
                 content.append(["type": "text", "text": label])
                 content.append(["type": "image", "mimeType": "image/jpeg", "data": shot.jpeg.base64EncodedString()])
             }
@@ -128,57 +166,74 @@ final class MCPServer: @unchecked Sendable {
         }
     }
 
-    func call(_ name: String, _ a: [String: Any]) async -> (String, Bool) {
+    func call(_ name: String, _ a: [String: Any]) async -> (String, Bool, WindowSnapshot?) {
         guard AXIsProcessTrusted() else {
-            return ("updraft-cua-mcp 没有辅助功能权限：请在 系统设置 → 隐私与安全性 → 辅助功能 中允许启动它的程序。", true)
+            return ("updraft-cua-mcp 没有辅助功能权限：请在 系统设置 → 隐私与安全性 → 辅助功能 中允许启动它的程序。", true, nil)
         }
-        if name != "list_apps", SessionState.screenLocked { return (SessionState.lockedMessage, true) }
+        if name != "list_apps", SessionState.screenLocked { return (SessionState.lockedMessage, true, nil) }
         do {
             switch name {
             case "list_apps":
                 let apps = engine.listApps().map { "\($0.pid)\t\($0.bundleID ?? "-")\t\($0.name)" }
-                return (apps.joined(separator: "\n"), false)
+                return (apps.joined(separator: "\n"), false, nil)
             case "get_app_state":
-                guard let app = a["app"] as? String else { return ("缺少 app", true) }
-                if let why = deniedReason(CUAToolSchema.app(app)) { return (why, true) }
+                guard let app = a["app"] as? String else { return ("缺少 app", true, nil) }
+                if let why = deniedReason(CUAToolSchema.app(app)) { return (why, true, nil) }
                 let max = (a["max_elements"] as? NSNumber)?.intValue ?? 300
                 let s = try await engine.state(of: CUAToolSchema.app(app), maxElements: max)
-                if let b = s.bundleID, gate.deniedApps.contains(b) { return ("\(b) 在敏感应用名单中", true) }
-                return ("version=\(s.stateVersion) readMs=\(Int(s.readMs))\n" + engine.describe(s), false)
+                if let b = s.bundleID, gate.deniedApps.contains(b) { return ("\(b) 在敏感应用名单中", true, nil) }
+                let text = "version=\(s.stateVersion) readMs=\(Int(s.readMs))\n" + engine.describe(s)
+                guard a["screenshot"] as? Bool == true else { return (text, false, nil) }
+                do {
+                    // Pin to the AX read even if another request has since selected a different window.
+                    let shot = try await engine.windowSnapshotWithMetadata(pid: s.pid, windowID: s.windowNumber)
+                    return (text, false, shot)
+                } catch {
+                    return (text + "\n截图失败：\(error)", true, nil)
+                }
             case "act":
-                guard let app = a["app"] as? String else { return ("缺少 app", true) }
-                if let why = deniedReason(CUAToolSchema.app(app)) { return (why, true) }
+                guard let app = a["app"] as? String else { return ("缺少 app", true, nil) }
+                if let why = deniedReason(CUAToolSchema.app(app)) { return (why, true, nil) }
                 let steps = try CUAToolSchema.steps(a["steps"])
-                let r = await engine.act(steps, in: CUAToolSchema.app(app))
+                let r = await engine.act(steps, in: CUAToolSchema.app(app), gate: screenBorrow())
                 var text = CUAToolSchema.reportText(r, total: steps.count)
-                if CUAToolSchema.returnState(a),
+                let decision = r.timings.last?.decision
+                if decision != "waitForUser", decision != "pause",
+                   !Task.isCancelled, !SessionState.screenLocked, CUAToolSchema.returnState(a),
                    let s = try? await engine.state(of: CUAToolSchema.app(app), maxElements: 200) {
                     text += "\n\n当前状态 version=\(s.stateVersion)\n" + engine.describe(s)
                 }
-                return (text, r.failedIndex != nil)
+                return (text, r.failedIndex != nil, nil)
             default:
-                return ("未知工具 \(name)", true)
+                return ("未知工具 \(name)", true, nil)
             }
         } catch {
-            return ("\(error)", true)
+            return ("\(error)", true, nil)
         }
     }
 
-    /// Per-window capture for `get_app_state(screenshot:true)`: works under Stage Manager and for background windows.
-    func screenshotIfAsked(_ name: String, _ a: [String: Any]) async -> WindowSnapshot? {
-        guard name == "get_app_state", (a["screenshot"] as? Bool) == true, let app = a["app"] as? String,
-              let pid = engine.listApps().first(where: { summary in
-                  switch CUAToolSchema.app(app) {
-                  case .pid(let p): summary.pid == p
-                  case .bundleID(let b): summary.bundleID == b
-                  case .name(let n): summary.name.caseInsensitiveCompare(n) == .orderedSame
-                  }
-              })?.pid else { return nil }
-        // Same window the AX state above was read from (the engine remembers its window number).
-        return try? await engine.windowSnapshotWithMetadata(pid: pid)
-    }
-
     // MARK: Safety
+
+    private func screenBorrow() -> ScreenBorrow {
+        ScreenBorrow(presence: { [monitor] in
+            var signals = monitor.sample()
+            // The presence sampler ignores whole agent windows. A real user
+            // action during one still wins, including between two act steps.
+            signals.idleSeconds = min(signals.idleSeconds, Self.secondsSinceUserInput())
+            return Presence.classify(signals, conversationActive: false, lastConversation: nil)
+        }, frontmost: { Self.focusedPID() }, cursor: {
+            CGEvent(source: nil)?.location
+        }, activate: { pid in
+            NSRunningApplication(processIdentifier: pid)?.activate(options: []) == true
+        }, warp: { point in
+            if CGWarpMouseCursorPosition(point) == .success { CUAPointerInput.didWarp(to: point) }
+        }, announce: { start, end in
+            CUAPointerInput.windows.add(start...end)
+            AgentInput.announce(start: start, end: end)
+        }, userTookOver: { start in
+            Self.secondsSinceUserInput() < Date().timeIntervalSince(start)
+        })
+    }
 
     func deniedReason(_ target: AppTarget) -> String? {
         let apps = engine.listApps()
@@ -195,7 +250,7 @@ final class MCPServer: @unchecked Sendable {
     /// After a human approves via a click, wait until they stop touching the mouse/keyboard before acting.
     func waitForUserIdle(idle: Double = 0.8, timeout: Double = 3) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
+        while !Task.isCancelled, Date() < deadline {
             if Self.secondsSinceUserInput() >= idle { return true }
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
@@ -204,24 +259,30 @@ final class MCPServer: @unchecked Sendable {
 
     static func secondsSinceUserInput() -> Double {
         let types: [CGEventType] = [.mouseMoved, .leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel, .leftMouseDragged]
-        return types.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min() ?? .infinity
+        let location = CGEvent(source: nil)?.location
+        return types.compactMap { type -> Double? in
+            let idle = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: type)
+            let point = type == .mouseMoved || type == .leftMouseDragged ? location : nil
+            if CUAPointerInput.owns(type, at: Date().addingTimeInterval(-idle), location: point) { return nil }
+            return idle
+        }.min() ?? .infinity
     }
 
-    /// Bundle id of the app that currently has keyboard focus (asked via AX, which stays fresh without a run loop).
-    static func focusedBundleID() -> String? {
+    /// AX stays fresh without a run loop.
+    static func focusedPID() -> pid_t? {
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute as CFString,
                                             &value) == .success, let v = value,
               CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
         var pid: pid_t = 0
         guard AXUIElementGetPid(v as! AXUIElement, &pid) == .success else { return nil }
-        return NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+        return pid
     }
 
     func preflight(_ d: ActionDescriptor) async -> Bool {
-        // Events go to the target pid (postToPid / AX), never to whatever is frontmost, and never move the
-        // real cursor. So user activity only conflicts when the target app is the one the user is in.
-        let targetIsFront = d.appBundleID == nil || d.appBundleID == Self.focusedBundleID()
+        // PID-routed background actions do not compete for the user's cursor.
+        let focusedBundle = Self.focusedPID().flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+        let targetIsFront = d.appBundleID == nil || d.appBundleID == focusedBundle
         if targetIsFront, Self.secondsSinceUserInput() < userGraceSeconds {
             log("refused \(d.kind): user is using the computer")
             return false

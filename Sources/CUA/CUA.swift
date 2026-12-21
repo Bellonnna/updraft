@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import UpdraftCore
 
 public enum AppTarget: Codable, Sendable {
     case bundleID(String), pid(pid_t), name(String)
@@ -131,6 +132,11 @@ public struct AppState: Codable, Sendable {
     public let readMs: Double
     public let truncated: Bool
     public internal(set) var webContentUnavailable: String?
+    // Live observations for this read only, not durable window properties.
+    var isWindowThumbnail = false
+    var isBackgroundWebProcess = false
+    var isWebProcess = false
+    var isWebWindowHidden = false
 
     private enum CodingKeys: String, CodingKey {
         case pid, bundleID, name, windowTitle, windowNumber, windowFrame, windowVisible, displayFrames
@@ -171,6 +177,8 @@ public enum CUAAction: Codable, Sendable {
     case typeText(String), pressKey(String), scroll(dx: Int32, dy: Int32)
     case typeTextAt(ElementTarget, String), pressKeyAt(ElementTarget, String)
     case drag(from: CGPoint, to: CGPoint), axAction(ElementRef, name: String)
+    case hover(CGPoint, dwellMs: Int = 400), hoverAt(ElementTarget, dwellMs: Int = 400)
+    case dragFrom(ElementTarget, to: CGPoint)
 
     var keyboardTarget: ElementTarget? {
         switch self {
@@ -204,6 +212,8 @@ public struct ActStep: Codable, Sendable {
 }
 
 public struct StepTiming: Codable, Sendable {
+    public internal(set) var need: StepNeed?
+    public internal(set) var decision: String?
     public internal(set) var selectedText: String?
     public internal(set) var note: String?
     public var dispatchMs: Double = 0
@@ -213,6 +223,12 @@ public struct StepTiming: Codable, Sendable {
     public var fullReads = 0
     /// Time spent checking postconditions, excluding sleeps and report generation.
     public var verifyMs: Double = 0
+}
+
+/// One gate per batch. The engine always finishes a gate it entered.
+public protocol CUAStepGate: Sendable {
+    func enter(_ need: StepNeed, pid: pid_t) async throws -> ActDecision
+    func finish() async
 }
 
 public struct StateDiff: Codable, Sendable {

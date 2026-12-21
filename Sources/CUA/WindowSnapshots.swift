@@ -93,6 +93,23 @@ struct WindowChoice {
         return scSize.width < axSize.width / 2 || scSize.height < axSize.height / 2
     }
 
+    static func mostlyOffscreen(_ frame: CGRect, displays: [CGRect]) -> Bool {
+        guard !frame.isEmpty, !displays.isEmpty else { return false }
+        // Count portions on either side of a display seam, ignoring mirrored duplicates.
+        let visible = Set(displays).reduce(CGFloat.zero) { sum, display in
+            let part = frame.intersection(display)
+            return sum + part.width * part.height
+        }
+        return visible < frame.width * frame.height / 2
+    }
+
+    static func isStrip(_ frame: CGRect, axSize: CGSize?, displays: [CGRect]) -> Bool {
+        if isThumbnail(scSize: frame.size, axSize: axSize) { return true }
+        // A small palette and a full window on another Space are both valid.
+        guard axSize == nil, frame.width < 320, frame.height < 240 else { return false }
+        return mostlyOffscreen(frame, displays: displays)
+    }
+
     static func select<T>(_ windows: [T], preferred: [CGWindowID], displays: [CGRect],
                           describe: (T) -> WindowChoice) -> T? {
         // Stage Manager may report tiny frames even for real document windows.
@@ -122,10 +139,14 @@ actor ProgressFilterCache<Value: AnyObject & Sendable> {
         let id: CGWindowID
     }
     private var entries: [(Key, Value)] = []
-    private let ownerPID: @Sendable (CGWindowID) -> pid_t?
+    private let current: @Sendable (pid_t, CGWindowID, Value) -> Bool
 
     init(ownerPID: @escaping @Sendable (CGWindowID) -> pid_t? = WindowSnapshots.ownerPID) {
-        self.ownerPID = ownerPID
+        self.current = { pid, id, _ in ownerPID(id) == pid }
+    }
+
+    init(current: @escaping @Sendable (pid_t, CGWindowID, Value) -> Bool) {
+        self.current = current
     }
 
     func get(pid: pid_t, id: CGWindowID) -> Value? {
@@ -133,7 +154,7 @@ actor ProgressFilterCache<Value: AnyObject & Sendable> {
         guard let i = entries.firstIndex(where: { $0.0 == key }) else { return nil }
         let item = entries.remove(at: i)
         // A cached SCWindow can outlive the window, even in the same app launch.
-        guard ownerPID(id) == pid else { return nil }
+        guard current(pid, id, item.1) else { return nil }
         entries.append(item)
         return item.1
     }
@@ -150,6 +171,38 @@ actor ProgressFilterCache<Value: AnyObject & Sendable> {
 
 // The MCP executable links CUA without the recorder or its capture pipeline.
 enum WindowSnapshots {
+    struct ThumbnailError: Error, CustomStringConvertible {
+        let windowID: CGWindowID
+        var description: String {
+            "窗口可能在台前调度侧栏，只有缩略图，无法可靠识别。请让用户把窗口切到前台后重试。"
+        }
+    }
+
+    /// SCK's output dimensions are configurable. Compare the source in points
+    /// before resizing to a JPEG or a 32×32 progress sample.
+    struct CaptureGeometry: Sendable {
+        let frame: CGRect
+        let contentSize: CGSize
+        let axSize: CGSize?
+        let displays: [CGRect]
+
+        func validate(windowID: CGWindowID, live: WebWindow?) throws {
+            if WindowChoice.isStrip(frame, axSize: axSize, displays: displays) ||
+                WindowChoice.isThumbnail(scSize: contentSize, axSize: axSize ?? frame.size) {
+                throw ThumbnailError(windowID: windowID)
+            }
+            guard let bounds = live?.bounds, !bounds.isEmpty else {
+                throw CUAError.failure("无法核验截图窗口的归属或尺寸")
+            }
+            if WindowChoice.isStrip(bounds, axSize: axSize, displays: displays) {
+                throw ThumbnailError(windowID: windowID)
+            }
+            guard abs(bounds.width - frame.width) <= 2, abs(bounds.height - frame.height) <= 2 else {
+                throw CUAError.failure("截图期间窗口尺寸已变化，请重新读取窗口")
+            }
+        }
+    }
+
     static func ownerPID(_ id: CGWindowID) -> pid_t? {
         guard id != kCGNullWindowID,
               let windows = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [NSDictionary],
@@ -163,21 +216,36 @@ enum WindowSnapshots {
         let window: SCWindow
         let filter: SCContentFilter
         let launchDate: Date?
+        let geometry: CaptureGeometry
 
-        init(_ window: SCWindow, launchDate: Date?) {
+        init(_ window: SCWindow, pid: pid_t, launchDate: Date?, displays: [CGRect]) throws {
             self.window = window
             filter = SCContentFilter(desktopIndependentWindow: window)
             self.launchDate = launchDate
+            let contentSize = filter.contentRect.isEmpty ? window.frame.size : filter.contentRect.size
+            geometry = CaptureGeometry(frame: window.frame, contentSize: contentSize,
+                                       axSize: WindowChoice.axSize(pid: pid, windowID: window.windowID),
+                                       displays: displays)
+            try validate(pid: pid)
+        }
+
+        func validate(pid: pid_t) throws {
+            try geometry.validate(windowID: window.windowID, live: WebWindow.live(pid: pid, number: window.windowID))
         }
     }
 
-    private static let targets = ProgressFilterCache<ProgressTarget>()
+    // A window can enter the strip while retaining its PID and WindowServer ID.
+    // Recheck both owner and dimensions in one WindowServer query, never AX on a hit.
+    private static let targets = ProgressFilterCache<ProgressTarget>(current: { pid, _, entry in
+        (try? entry.validate(pid: pid)) != nil
+    })
     private static func size(_ width: CGFloat, _ height: CGFloat) -> (Int, Int) {
         let ratio = min(1, 1280 / max(width, height))
         return (max(1, Int((width * ratio).rounded())), max(1, Int((height * ratio).rounded())))
     }
 
-    private static func targetWindow(pid: pid_t, windowID: CGWindowID?, pinned: Bool) async throws -> SCWindow {
+    private static func targetWindow(pid: pid_t, windowID: CGWindowID?, pinned: Bool,
+                                     launchDate: Date?) async throws -> ProgressTarget {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         let candidates = content.windows.filter {
             $0.owningApplication?.processID == pid && $0.windowLayer == 0 && !$0.frame.isEmpty && !$0.frame.isInfinite
@@ -193,7 +261,7 @@ enum WindowSnapshots {
             guard let target = candidates.first(where: { $0.windowID == windowID }),
                   target.owningApplication?.bundleIdentifier == owner.bundleIdentifier
             else { throw CUAError.failure("原窗口已关闭") }
-            return target
+            return try ProgressTarget(target, pid: pid, launchDate: launchDate, displays: content.displays.map(\.frame))
         }
         let preferred = windowID.flatMap { id in candidates.contains { $0.windowID == id } ? [id] : nil }
             ?? WindowChoice.preferredIDs(pid: pid)
@@ -202,7 +270,7 @@ enum WindowSnapshots {
               target.owningApplication?.bundleIdentifier == owner.bundleIdentifier
         else { throw CUAError.failure("找不到目标应用的主窗口") }
 
-        return target
+        return try ProgressTarget(target, pid: pid, launchDate: launchDate, displays: content.displays.map(\.frame))
     }
 
     static func progressImage(pid: pid_t, windowID: CGWindowID) async throws -> CGImage? {
@@ -212,19 +280,22 @@ enum WindowSnapshots {
         let size = (WindowSignature.side, WindowSignature.side)
         if let cached = await targets.get(pid: pid, id: windowID) {
             if cached.launchDate == launch, cached.window.owningApplication?.bundleIdentifier == app.bundleIdentifier {
-                do { return try await image(cached.filter, size: size) }
+                do { return try await image(cached, pid: pid, size: size) }
                 catch is CancellationError { throw CancellationError() }
+                catch let error as ThumbnailError {
+                    await targets.invalidate(cached)
+                    throw error
+                }
                 catch { /* A closed or invalidated window must be resolved again. */ }
             }
             await targets.invalidate(cached)
         }
         try Task.checkCancellation()
-        let window = try await targetWindow(pid: pid, windowID: windowID, pinned: true)
-        guard !app.isTerminated, window.owningApplication?.bundleIdentifier == app.bundleIdentifier else { return nil }
-        let target = ProgressTarget(window, launchDate: launch)
+        let target = try await targetWindow(pid: pid, windowID: windowID, pinned: true, launchDate: launch)
+        guard !app.isTerminated, target.window.owningApplication?.bundleIdentifier == app.bundleIdentifier else { return nil }
         // Even a cold lookup that outlasts this act can warm the next one.
         await targets.insert(target, pid: pid, id: windowID)
-        do { return try await image(target.filter, size: size) }
+        do { return try await image(target, pid: pid, size: size) }
         catch is CancellationError { throw CancellationError() }
         catch {
             await targets.invalidate(target)
@@ -234,27 +305,24 @@ enum WindowSnapshots {
 
     static func capture(pid: pid_t, windowID: CGWindowID?) async throws -> WindowSnapshot {
         let app = NSRunningApplication(processIdentifier: pid)
-        let target = try await targetWindow(pid: pid, windowID: windowID, pinned: false)
-        let axSize = WindowChoice.axSize(pid: pid, windowID: target.windowID)
-        // AX is diagnostic only. Never request more pixels than SCK exposes.
-        let entry = ProgressTarget(target, launchDate: app?.launchDate)
-        let filter = entry.filter
-        let scale = CGFloat(filter.pointPixelScale)
-        let contentSize = filter.contentRect.isEmpty ? target.frame.size : filter.contentRect.size
+        let entry = try await targetWindow(pid: pid, windowID: windowID, pinned: false, launchDate: app?.launchDate)
+        let target = entry.window
+        let scale = CGFloat(entry.filter.pointPixelScale)
+        let contentSize = entry.geometry.contentSize
         let width = contentSize.width * scale, height = contentSize.height * scale
         guard width.isFinite, height.isFinite, width > 0, height > 0 else {
             throw CUAError.failure("目标窗口尺寸无效")
         }
-        let image = try await image(filter, size: size(width, height))
+        let image = try await image(entry, pid: pid, size: size(width, height))
         // A screenshot requested alongside state also warms the next act's baseline.
         if let app, !app.isTerminated, app.bundleIdentifier == target.owningApplication?.bundleIdentifier {
             await targets.insert(entry, pid: pid, id: target.windowID)
         }
         return try WindowSnapshot(jpeg: jpeg(image), windowID: target.windowID, windowTitle: target.title,
-                                  axSize: axSize, scSize: target.frame.size, isOnScreen: target.isOnScreen)
+                                  axSize: entry.geometry.axSize, scSize: target.frame.size, isOnScreen: target.isOnScreen)
     }
 
-    private static func image(_ filter: SCContentFilter, size: (Int, Int)) async throws -> CGImage {
+    private static func image(_ target: ProgressTarget, pid: pid_t, size: (Int, Int)) async throws -> CGImage {
         let config = SCStreamConfiguration()
         (config.width, config.height) = size
         config.preservesAspectRatio = false
@@ -262,8 +330,10 @@ enum WindowSnapshots {
         config.ignoreShadowsSingleWindow = true
         config.ignoreGlobalClipSingleWindow = true
         try Task.checkCancellation()
-        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        let image = try await SCScreenshotManager.captureImage(contentFilter: target.filter, configuration: config)
         try Task.checkCancellation()
+        // A transition to the strip can race the asynchronous SCK call.
+        try target.validate(pid: pid)
         return image
     }
 

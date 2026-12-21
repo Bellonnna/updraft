@@ -11,6 +11,33 @@ private func tile() -> CGImage? {
 }
 
 final class WindowSamplingTests: XCTestCase {
+    func testStripTransitionEvictsCachedFilterAndProducesNoProgressPair() async {
+        final class Filter: Sendable {
+            let geometry: WindowSnapshots.CaptureGeometry
+            init(_ frame: CGRect) {
+                geometry = .init(frame: frame, contentSize: frame.size, axSize: frame.size, displays: [])
+            }
+        }
+        let full = CGRect(x: 30, y: 40, width: 960, height: 700)
+        let strip = CGRect(x: -80, y: 490, width: 137, height: 159)
+        let bounds = Mutex(full)
+        let store = ProgressFilterCache<Filter>(current: { _, id, filter in
+            let live = WebWindow(onScreen: true, bounds: bounds.withLock { $0 })
+            return (try? filter.geometry.validate(windowID: id, live: live)) != nil
+        })
+        await store.insert(Filter(full), pid: 42, id: 72)
+        let sampler = WindowSampler(settleDelay: .zero) { pid, id in
+            guard await store.get(pid: pid, id: id) != nil else { return nil }
+            bounds.withLock { $0 = strip }
+            return tile()
+        }
+        let pair = await sampler.finish(sampler.start(pid: 42, window: 72), pid: 42, window: 72, settle: AXSettle())
+        XCTAssertNil(pair)
+        bounds.withLock { $0 = full }
+        let stale = await store.get(pid: 42, id: 72)
+        XCTAssertNil(stale)
+    }
+
     func testWindowOwnerLatency() throws {
         let env = ProcessInfo.processInfo.environment
         guard env["UPDRAFT_R27_OWNER_BENCH"] == "1" else { throw XCTSkip("Opt-in CGWindow timing") }

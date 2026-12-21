@@ -1,3 +1,4 @@
+import CoreGraphics
 import Testing
 @testable import CUA
 
@@ -51,6 +52,50 @@ import Testing
         #expect(throws: CUAToolSchema.BadArgs.self) { try CUAToolSchema.steps([["value": "x"]]) }
     }
 
+    @Test func hoverSupportsCoordinatesAndSelectors() throws {
+        let point = try CUAToolSchema.action(["type": "hover", "x": -25.5, "y": 90])
+        guard case .hover(let position, 400) = point else { Issue.record("\(point)"); return }
+        #expect(position == CGPoint(x: -25.5, y: 90))
+        for ms in [0, 10000] {
+            let action = try CUAToolSchema.action(["type": "hover", "selector": ["role": "AXButton"], "dwell_ms": ms])
+            guard case .hoverAt(.selector(let target), let dwell) = action else { Issue.record("\(action)"); return }
+            #expect(target.role == "AXButton")
+            #expect(dwell == ms)
+        }
+        let invalid: [Any] = [-1, 10001, 1.5, true, "400"]
+        for value in invalid {
+            #expect(throws: CUAToolSchema.BadArgs.self) {
+                try CUAToolSchema.action(["type": "hover", "x": 1, "y": 2, "dwell_ms": value])
+            }
+        }
+        #expect(throws: CUAToolSchema.BadArgs.self) {
+            try CUAToolSchema.action(["type": "hover", "x": 1, "y": 2, "selector": ["role": "AXButton"]])
+        }
+    }
+
+    @Test func dragAcceptsCoordinateAndSelectorOrigins() throws {
+        let base: [String: Any] = ["type": "drag", "to_x": 45, "to_y": -30]
+        let selector = ["role": "AXSlider", "identifier": "volume"]
+        let origins: [[String: Any]] = [["from": selector], ["from": ["selector": selector]], ["selector": selector]]
+        for origin in origins {
+            let action = try CUAToolSchema.action(base.merging(origin) { _, new in new })
+            guard case .dragFrom(.selector(let target), let end) = action else { Issue.record("\(action)"); return }
+            #expect(target.role == "AXSlider")
+            #expect(target.identifier == "volume")
+            #expect(end == CGPoint(x: 45, y: -30))
+        }
+        let coordinates: [[String: Any]] = [["x": 1, "y": 2], ["from": ["x": 1, "y": 2]]]
+        for origin in coordinates {
+            let action = try CUAToolSchema.action(base.merging(origin) { _, new in new })
+            guard case .drag(let start, let end) = action else { Issue.record("\(action)"); return }
+            #expect(start == CGPoint(x: 1, y: 2))
+            #expect(end == CGPoint(x: 45, y: -30))
+        }
+        #expect(throws: CUAToolSchema.BadArgs.self) {
+            try CUAToolSchema.action(["type": "drag", "from": selector, "x": 1, "y": 2, "to_x": 3, "to_y": 4])
+        }
+    }
+
     @Test func schemaAdvertisesFlatSteps() {
         let act = CUAToolSchema.tools.first { $0["name"] as? String == "act" }!
         let items = ((act["inputSchema"] as! [String: Any])["properties"] as! [String: Any])["steps"] as! [String: Any]
@@ -59,7 +104,14 @@ import Testing
         #expect((item["properties"] as! [String: Any])["action"] == nil)
         let fields = item["properties"] as! [String: Any]
         let types = fields["type"] as! [String: Any]
-        #expect((types["enum"] as! [String]).contains("select_text"))
+        for name in ["select_text", "hover", "drag"] { #expect((types["enum"] as! [String]).contains(name)) }
+        let dwell = fields["dwell_ms"] as! [String: Any]
+        #expect(dwell["type"] as? String == "integer")
+        #expect(dwell["default"] as? Int == 400)
+        #expect(dwell["minimum"] as? Int == 0)
+        #expect(dwell["maximum"] as? Int == 10000)
+        let from = fields["from"] as! [String: Any]
+        #expect((from["properties"] as? [String: Any])?["role"] != nil)
         for key in ["occurrence", "before", "after", "prefix", "suffix"] { #expect(fields[key] != nil) }
     }
 

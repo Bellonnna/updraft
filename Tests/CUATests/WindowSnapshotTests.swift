@@ -4,6 +4,38 @@ import ImageIO
 
 @MainActor
 final class WindowSnapshotTests: XCTestCase {
+    func testCaptureRejectsStripAtSelectionOrDuringCaptureBeforeResizing() {
+        let full = CGRect(x: 20, y: 40, width: 900, height: 720)
+        let strip = CGRect(x: -80, y: 490, width: 137, height: 159)
+        let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let cases: [(CGRect, CGSize, CGRect, CGSize?)] = [
+            (strip, strip.size, strip, full.size), // SCWindow and filter both shrunk
+            (full, strip.size, full, full.size),   // only filter shrunk
+            (full, full.size, strip, full.size),   // CG changed during capture
+            (strip, strip.size, strip, nil)        // AX unavailable
+        ]
+        for (frame, content, live, ax) in cases {
+            let source = WindowSnapshots.CaptureGeometry(frame: frame, contentSize: content, axSize: ax,
+                                                          displays: [display])
+            XCTAssertThrowsError(try source.validate(windowID: 72, live: .init(onScreen: true, bounds: live))) {
+                XCTAssertEqual(($0 as? WindowSnapshots.ThumbnailError)?.windowID, 72)
+                XCTAssertTrue(String(describing: $0).contains("缩略图"))
+            }
+        }
+    }
+
+    func testCaptureAcceptsSmallWindowsAcrossSpacesAndScreens() {
+        let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let second = display.offsetBy(dx: -1440, dy: 0)
+        for frame in [CGRect(x: -80, y: 490, width: 137, height: 159),
+                      CGRect(x: 30, y: 50, width: 120, height: 75), display] {
+            let source = WindowSnapshots.CaptureGeometry(frame: frame, contentSize: frame.size, axSize: nil,
+                                                          displays: [display, second])
+            XCTAssertNoThrow(try source.validate(windowID: 72, live: .init(onScreen: false, bounds: frame)))
+            XCTAssertThrowsError(try source.validate(windowID: 72, live: nil))
+        }
+    }
+
     func testThumbnailUsesEitherDimensionAndRequiresKnownAXSize() {
         let ax = CGSize(width: 627, height: 877)
         func snapshot(_ sc: CGSize, _ actual: CGSize?) -> WindowSnapshot {

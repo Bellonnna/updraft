@@ -4,7 +4,7 @@ import CoreGraphics
 /// Presentation only. Never carries typed text, keys, titles or selector contents.
 public struct CUAStepEvent: Codable, Sendable, Equatable {
     public enum Kind: String, Codable, Sendable {
-        case press, setValue, focus, click, typeText, pressKey, selectText, scroll, drag, axAction
+        case press, setValue, focus, click, typeText, pressKey, selectText, scroll, hover, drag, axAction
     }
     public enum Phase: Codable, Sendable, Equatable {
         case willDispatch
@@ -39,6 +39,9 @@ public struct CUAStepEvent: Codable, Sendable, Equatable {
             kind = .scroll
             frame = state.elements.first(where: \.focused)?.frame ?? state.windowFrame
         case .drag(let start, let end): kind = .drag; position = end; origin = start
+        case .dragFrom(_, let end): kind = .drag; position = end
+        case .hover(let point, _): kind = .hover; position = point
+        case .hoverAt: kind = .hover
         case .axAction: kind = .axAction
         }
         point = position

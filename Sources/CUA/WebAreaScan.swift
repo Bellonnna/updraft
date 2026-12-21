@@ -17,22 +17,19 @@ struct WebWindow: Sendable {
                          bounds: rect.flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) })
     }
 
+    func isThumbnail(of state: AppState) -> Bool {
+        guard let bounds else { return false }
+        return WindowChoice.isStrip(bounds, axSize: state.windowFrame?.size, displays: state.displayFrames ?? [])
+    }
+
     static func isBackground(_ state: AppState, active: Bool?, window: WebWindow?) -> Bool {
-        if (window?.onScreen ?? state.windowVisible) == false { return true }
-        guard let frame = window?.bounds ?? state.windowFrame else { return false }
-        if frame.isEmpty { return true }
-        // Do not mistake a small foreground popup for a strip thumbnail.
-        if active != true {
-            if frame.width < 320, frame.height < 240 { return true }
-            if WindowChoice.isThumbnail(scSize: window?.bounds?.size, axSize: state.windowFrame?.size) { return true }
-        }
+        guard active == false, let number = state.windowNumber, number != 0 else { return false }
+        if state.windowVisible == false || window?.isThumbnail(of: state) == true { return true }
+        // A normal window on another Space also has onScreen=false. Neither
+        // that flag nor a small popup alone proves a Stage Manager thumbnail.
+        guard let frame = window?.bounds ?? state.windowFrame, !frame.isEmpty else { return false }
         guard let displays = state.displayFrames, !displays.isEmpty else { return false }
-        // Count portions on both sides of a display seam, ignoring mirrored duplicates.
-        let visible = Set(displays).reduce(CGFloat.zero) { area, display in
-            let portion = frame.intersection(display)
-            return area + portion.width * portion.height
-        }
-        return visible < frame.width * frame.height / 2
+        return WindowChoice.mostlyOffscreen(frame, displays: displays)
     }
 }
 

@@ -23,7 +23,7 @@ public enum CUAToolSchema {
                 "app": ["type": "string", "description": "bundle id（推荐）、应用名或 pid"],
                 "max_elements": ["type": "integer", "default": 300],
                 "screenshot": ["type": "boolean", "default": false,
-                               "description": "附带该应用窗口的截图（按窗口截取，台前调度/被遮挡/在后台也不会截成缩略图，不会把应用调到前台）"],
+                               "description": "尝试附带该窗口的截图，不激活应用。台前调度侧栏可能仅提供缩略图，此时不附图。"],
              ]]],
             ["name": "act",
              "description": """
@@ -31,6 +31,8 @@ public enum CUAToolSchema {
              尽量一次提交多步并写上 expect，这比逐步调用快得多。优先用 press/set_value（辅助功能直达，不动鼠标）。\
              定位元素：index+version（来自 get_app_state），或 selector；click 可以给元素，也可以给坐标 x/y。\
              type_text 中的 \\n、\\r 或 \\r\\n 会按 Return（可能提交），\\t 会按 Tab。\
+             hover 悬停和 drag 拖动会移动真实鼠标，只有用户在和你一起操作、或用户离开时才可用，用户在忙别的时会被拒绝。\
+             hover 用 x/y 或 selector，drag 用 x/y 或 from 指定起点，终点用 to_x/to_y。滑块 set_value 会读回，未移动时尝试真实拖动。\
              select_text 默认在聚焦文本框内选中 value 并自动校验，可直接接 press_key cmd+b。\
              可用紧邻的 prefix/suffix 限定上下文，仍有多处匹配时须指定 occurrence，否则返回候选片段。\
              value_equals 和 selected_text_equals 省略 selector 时检查聚焦元素。\
@@ -43,7 +45,7 @@ public enum CUAToolSchema {
                 "return_state": ["type": "boolean", "default": true, "description": "结果末尾附带最新界面状态"],
                 "steps": ["type": "array", "items": ["type": "object", "properties": [
                     "type": ["type": "string", "enum": ["press", "set_value", "focus", "click", "type_text",
-                                                       "select_text", "press_key", "scroll", "drag", "ax_action",
+                                                       "select_text", "press_key", "scroll", "hover", "drag", "ax_action",
                                                        "check"] + checkTypes,
                              "description": "check（或直接写 expect 类型名）= 只校验不动作，并入上一步的 expect"],
                     "index": ["type": "integer", "description": "元素 index（需同时给 version）"],
@@ -57,6 +59,8 @@ public enum CUAToolSchema {
                     "after": ["type": "boolean", "description": "将光标置于匹配后，与 before 互斥"],
                     "x": ["type": "number"], "y": ["type": "number"],
                     "to_x": ["type": "number"], "to_y": ["type": "number"],
+                    "from": selectorSchema,
+                    "dwell_ms": ["type": "integer", "minimum": 0, "maximum": 10000, "default": 400],
                     "button": ["type": "string", "enum": ["left", "right", "middle"]],
                     "count": ["type": "integer"], "dx": ["type": "integer"], "dy": ["type": "integer"],
                     "name": ["type": "string", "description": "ax_action 的动作名，如 AXShowMenu"],
@@ -163,8 +167,26 @@ public enum CUAToolSchema {
             return .pressKey(value)
         case "scroll":
             return .scroll(dx: Int32((a["dx"] as? NSNumber)?.intValue ?? 0), dy: Int32((a["dy"] as? NSNumber)?.intValue ?? 0))
+        case "hover":
+            let ms = (a["dwell_ms"] ?? 400) as? NSNumber
+            guard let ms, CFGetTypeID(ms) != CFBooleanGetTypeID(), let dwell = Int(exactly: ms),
+                  (0...10000).contains(dwell) else { throw BadArgs(description: "dwell_ms 必须为 0 到 10000 的整数") }
+            if let target = try optionalTarget() {
+                guard a["x"] == nil, a["y"] == nil else { throw BadArgs(description: "hover 坐标和元素只能选一个") }
+                return .hoverAt(target, dwellMs: dwell)
+            }
+            return .hover(try point(a), dwellMs: dwell)
         case "drag":
-            return .drag(from: try point(a), to: try point(a, "to_x", "to_y"))
+            let end = try point(a, "to_x", "to_y")
+            if let raw = a["from"] {
+                guard let from = raw as? [String: Any], a["x"] == nil, a["y"] == nil else {
+                    throw BadArgs(description: "drag 起点请使用 from 或 x/y")
+                }
+                if from["x"] != nil || from["y"] != nil { return .drag(from: try point(from), to: end) }
+                return .dragFrom(try target(from), to: end)
+            }
+            if let t = try optionalTarget(), a["x"] == nil, a["y"] == nil { return .dragFrom(t, to: end) }
+            return .drag(from: try point(a), to: end)
         case "ax_action":
             guard case .ref(let r) = try target(a), let name = a["name"] as? String else {
                 throw BadArgs(description: "ax_action 需要 index+version 和 name")
@@ -234,11 +256,15 @@ public enum CUAToolSchema {
     public static func returnState(_ a: [String: Any]) -> Bool { (a["return_state"] as? Bool) ?? true }
 
     public static func reportText(_ r: ActReport, total: Int) -> String {
-        var lines = ["完成 \(r.completed)/\(total) 步"]
+        let verb = r.timings.contains { $0.note != nil } ? "已派发" : "完成"
+        var lines = ["\(verb) \(r.completed)/\(total) 步"]
         if let i = r.failedIndex { lines.append("第 \(i + 1) 步失败：\(r.reason ?? "未知原因")") }
         for (i, t) in r.timings.enumerated() {
             lines.append(String(format: "  步骤%d dispatch=%.2fms effect=%.2fms verifyMs=%.2f probeCount=%d fullReads=%d",
                                 i + 1, t.dispatchMs, t.effectMs, t.verifyMs, t.probeCount, t.fullReads))
+            if let need = t.need, let decision = t.decision {
+                lines[lines.count - 1] += " need=\(need.rawValue) decision=\(decision)"
+            }
             if let text = t.selectedText, !text.isEmpty {
                 lines.append("  实际选中 \(String(text.prefix(160)).debugDescription)" + (text.count > 160 ? "…" : ""))
             }

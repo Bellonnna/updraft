@@ -16,10 +16,12 @@ public actor LiveAXBackend: AXBackend {
     private var snapshot: Snapshot?
     private var history = ElementHistory<AXUIElement>()
     private var lastSelection: (ref: ElementRef, range: NSRange)?
+    private var verifyingText = Set<pid_t>()
     private var windowID = UInt64.random(in: 1 ... (1 << 52))
     private let writer: any AXAttributeWriter
     private let idleTimeout: Duration
     private let warmupTimeout: Duration
+    private let foregroundReadTimeout: Duration
     private let injectedTree: (@Sendable (AppSummary, Int) throws -> AppState)?
     private let webWindow: @Sendable (pid_t, CGWindowID) -> WebWindow?
     private let isActive: @Sendable (pid_t) -> Bool?
@@ -30,6 +32,7 @@ public actor LiveAXBackend: AXBackend {
         writer = attributeWriter ?? SystemAXAttributeWriter()
         idleTimeout = .seconds(60)
         warmupTimeout = .milliseconds(600)
+        foregroundReadTimeout = .milliseconds(2500)
         injectedTree = nil
         webWindow = WebWindow.live
         isActive = { NSRunningApplication(processIdentifier: $0)?.isActive }
@@ -39,12 +42,14 @@ public actor LiveAXBackend: AXBackend {
 
     init(attributeWriter: any AXAttributeWriter, idleTimeout: Duration = .seconds(60),
          warmupTimeout: Duration = .milliseconds(600),
+         foregroundReadTimeout: Duration = .milliseconds(2500),
          webWindow: @escaping @Sendable (pid_t, CGWindowID) -> WebWindow? = { _, _ in nil },
          isActive: @escaping @Sendable (pid_t) -> Bool? = { _ in nil },
          readTree: @escaping @Sendable (AppSummary, Int) throws -> AppState) {
         writer = attributeWriter
         self.idleTimeout = idleTimeout
         self.warmupTimeout = warmupTimeout
+        self.foregroundReadTimeout = foregroundReadTimeout
         injectedTree = readTree
         self.webWindow = webWindow
         self.isActive = isActive
@@ -286,9 +291,12 @@ public actor LiveAXBackend: AXBackend {
         // Use the actual outline walk as the first probe. A populated page
         // costs neither a second traversal nor any enablement attribute I/O.
         var result = try walk()
-        while webProcess {
+        while true {
             try Task.checkCancellation()
-            if let until = assertions[pid]?.warmupDeadline, result.populated == false, ContinuousClock.now < until {
+            let hidden = result.state.windowVisible == false
+            let foregroundWait = assertions[pid]?.waitingForForegroundPage == true
+            if !hidden, let until = assertions[pid]?.warmupDeadline, result.populated == false,
+               ContinuousClock.now < until, !foregroundWait || isActive(pid) == true {
                 // While Chrome initializes, poll just role + children off the
                 // actor. Refresh the snapshot after suspension (other reads can
                 // replace its handles) and before escalating to either flag.
@@ -298,24 +306,36 @@ public actor LiveAXBackend: AXBackend {
                     try await Task.sleep(until: next, clock: .continuous)
                     guard !closed, writer.identity(pid: pid) == identity else { throw CUAError.stale }
                     guard injectedTree == nil, assertions[pid]?.warmupDeadline == until,
-                          ContinuousClock.now < until else { break }
+                          ContinuousClock.now < until, !foregroundWait || isActive(pid) == true else { break }
                     let ready = await WebAreaScan.focusedWindow(pid: pid, until: until)
                     try Task.checkCancellation()
                     guard !closed, writer.identity(pid: pid) == identity else { throw CUAError.stale }
                     if ready == true || assertions[pid]?.warmupDeadline != until { break }
                 } while ContinuousClock.now < until
             } else {
-                // Recheck on later reads too, even if a previous foreground
-                // read completed warmup. Keep a pending escalation deferred
-                // until the window can actually render its web content.
-                if result.populated == false,
-                   WebWindow.isBackground(result.state, active: app.isActive,
-                                          window: result.state.windowNumber.flatMap { webWindow(pid, $0) }) {
+                // Sample after any warmup suspension. AppSummary can predate a
+                // foreground change, and even a populated tree can be a thumbnail.
+                let window = result.state.windowNumber.flatMap { webWindow(pid, $0) }
+                result.state.isWindowThumbnail = window?.isThumbnail(of: result.state) == true
+                result.state.isWebProcess = webProcess
+                guard webProcess else { break }
+                let active = isActive(pid)
+                result.state.isBackgroundWebProcess = active == false
+                let background = WebWindow.isBackground(result.state, active: active, window: window)
+                // A window on another Space also needs foreground access for
+                // web interactions, even when AX exposes a complete page.
+                result.state.isWebWindowHidden = hidden || window?.onScreen == false
+                    || result.state.isWindowThumbnail || background
+                if result.populated == false, background {
                     result.state.webContentUnavailable = "background_window"
                     break
                 }
-                guard assertions[pid]?.warmupDeadline != nil else { break }
-                assertions[pid]?.finishWarmup(webAreaMissing: result.populated == false)
+                // AX can have no root during launch or minimization even when
+                // CG still lists the window. Preserve the pending warmup.
+                guard !hidden, assertions[pid]?.warmupDeadline != nil else { break }
+                let foreground = active == true && !result.state.isWebWindowHidden
+                assertions[pid]?.finishWarmup(webAreaMissing: result.populated == false,
+                                              foregroundDeadline: foreground ? start + foregroundReadTimeout : nil)
                 guard assertions[pid]?.warmupDeadline != nil else { break }
             }
             result = try walk()
@@ -592,12 +612,44 @@ public actor LiveAXBackend: AXBackend {
         }
     }
 
+    /// Global secure input can remain off in a background app. Read only
+    /// role and subrole, never the new field's text, after Tab or Return.
+    static func checkNavigatedFocus(_ fields: [AnyObject]?) throws {
+        let unknown = CUAError.failure("无法确认切换后的键盘焦点是否安全")
+        guard let fields, fields.count == 2, let role = fields[0] as? String,
+              !role.isEmpty, role != "AXUnknown" else { throw unknown }
+        let subrole = fields[1] as? String
+        try InputEvents.checkKeyboardFocus(.init(index: -1, role: role, subrole: subrole), target: nil)
+        if subrole == nil {
+            // Many ordinary text fields legitimately have no subrole. A
+            // timeout, malformed reply or stale handle is not such evidence.
+            var status = AXError.success
+            guard CFGetTypeID(fields[1]) == AXValueGetTypeID(),
+                  AXValueGetValue(fields[1] as! AXValue, .axError, &status),
+                  status == .noValue || status == .attributeUnsupported else { throw unknown }
+        }
+    }
+
+    private func requireIdleInput(_ pid: pid_t) throws {
+        guard !verifyingText.contains(pid) else { throw CUAError.failure("正在核实上一次文本写入，请稍后再操作") }
+    }
+
+    func verifyInsertion(pid: pid_t, before: LiteralTyping.State,
+                         read: () -> LiteralTyping.State) async throws -> String? {
+        // Polling yields the actor. Another dispatch must not supply our evidence.
+        try requireIdleInput(pid)
+        verifyingText.insert(pid)
+        defer { verifyingText.remove(pid) }
+        return try await LiteralTyping.verify(before, read: read).note
+    }
+
     public func dispatch(_ action: CUAAction, pid: pid_t) async throws {
         _ = try await dispatchWithNote(action, pid: pid)
     }
 
     public func dispatchWithNote(_ action: CUAAction, pid: pid_t) async throws -> String? {
         try Task.checkCancellation()
+        try requireIdleInput(pid)
         guard let snapshot, snapshot.state.pid == pid, writer.identity(pid: pid) == snapshot.process
         else { throw CUAError.stale("process") }
         // Direct callers of this public backend can supply their own AppSummary to read().
@@ -643,7 +695,13 @@ public actor LiveAXBackend: AXBackend {
                 guard let current = try window(pid) else { return false }
                 if check == .ownedWindow {
                     var owner: pid_t = 0
-                    return AXUIElementGetPid(current, &owner) == .success && owner == pid
+                    guard AXUIElementGetPid(current, &owner) == .success, owner == pid else { return false }
+                    guard let next = try focused(kAXFocusedUIElementAttribute, pid: pid),
+                          AXUIElementGetPid(next, &owner) == .success, owner == pid else {
+                        throw CUAError.failure("无法确认切换后的键盘焦点是否安全")
+                    }
+                    try Self.checkNavigatedFocus(attributes(next, [kAXRoleAttribute, kAXSubroleAttribute]))
+                    return true
                 }
                 guard Self.sameFocus(current, snapshot.window) else { throw focusChanged }
                 if let (node, prior) = control {
@@ -671,7 +729,7 @@ public actor LiveAXBackend: AXBackend {
                         AXUIElementSetAttributeValue(control.node, kAXSelectedTextAttribute as CFString, value as CFString)
                     })
                 if let baseline {
-                    return try await LiteralTyping.verify(baseline, read: readState).note
+                    return try await verifyInsertion(pid: pid, before: baseline, read: readState)
                 }
             }
             try InputEvents.postKeyboard(action, pid: pid, windowReady: windowReady)
@@ -688,8 +746,13 @@ public actor LiveAXBackend: AXBackend {
         case .axAction(let ref, let name):
             try check(AXUIElementPerformAction(try validated(ref), name as CFString), name)
         case .setValue(.ref(let ref), let value):
-            try check(AXUIElementSetAttributeValue(try validated(ref), kAXValueAttribute as CFString,
-                                                   value as CFString), "AXSetValue")
+            let node = try validated(ref)
+            let input: CFTypeRef
+            if try lookup(ref, pid: pid).1.role == "AXSlider" {
+                guard let number = Double(value), number.isFinite else { throw CUAError.failure("滑块需要数值") }
+                input = NSNumber(value: number)
+            } else { input = value as CFString }
+            try check(AXUIElementSetAttributeValue(node, kAXValueAttribute as CFString, input), "AXSetValue")
         case .selectText(.ref(let ref), let text, let occurrence, let before, let after, let prefix, let suffix):
             let (node, prior) = try lookup(ref, pid: pid)
             guard !prior.isSecure else { throw CUAError.failure("安全文本框禁止选取文本") }
@@ -717,6 +780,27 @@ public actor LiveAXBackend: AXBackend {
         default: try await InputEvents.postPointer(action, pid: pid)
         }
         return nil
+    }
+}
+
+extension LiveAXBackend: SliderBackend {
+    func slider(_ ref: ElementRef, pid: pid_t) throws -> SliderState {
+        guard let snapshot, writer.identity(pid: pid) == snapshot.process,
+              try window(pid) == snapshot.window else { throw CUAError.stale }
+        let (node, prior) = try lookup(ref, pid: pid)
+        let keys = Self.fields + [kAXMinValueAttribute, kAXMaxValueAttribute]
+        let fields = try attributes(node, keys)
+        let current = try currentInfo(Array(fields.prefix(Self.fields.count)), prior: prior)
+        try RowIdentity(prior).validate(current)
+        guard current.role == "AXSlider", current.enabled, !current.isSecure,
+              let value = current.value.flatMap(Double.init), value.isFinite else {
+            throw CUAError.failure("无法读取滑块值")
+        }
+        func number(_ field: AnyObject) -> Double? {
+            (field as? NSNumber)?.doubleValue ?? (field as? String).flatMap(Double.init)
+        }
+        return SliderState(value: value, minimum: number(fields[Self.fields.count]),
+                           maximum: number(fields[Self.fields.count + 1]), frame: current.frame)
     }
 }
 
@@ -757,6 +841,7 @@ extension LiveAXBackend: BackgroundClickBackend {
     }
 
     func dispatchBackgroundClick(_ action: CUAAction, target: BackgroundClick) throws {
+        try requireIdleInput(target.pid)
         guard let state = snapshot?.state, state.pid == target.pid else { throw CUAError.stale }
         try WindowPointerPoster.live.click(action, target: target) {
             guard try prepareBackgroundClick(at: target.point, in: state) == target else {

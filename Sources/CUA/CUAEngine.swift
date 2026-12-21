@@ -68,17 +68,27 @@ public actor CUAEngine {
         guard pid > 0 else { throw CUAError.failure("无效的目标 pid") }
         try Task.checkCancellation()
         let preferred = windowID ?? (lastRead?.pid == pid ? lastRead?.windowNumber : nil)
-        let snapshot = try await snapshotSource(pid, preferred)
+        let snapshot: WindowSnapshot
+        do {
+            snapshot = try await snapshotSource(pid, preferred)
+            if snapshot.isThumbnail {
+                throw WindowSnapshots.ThumbnailError(windowID: snapshot.windowID ?? preferred ?? 0)
+            }
+        } catch let error as WindowSnapshots.ThumbnailError {
+            stage = (pid, error.windowID, false, .now + .seconds(3))
+            throw error
+        }
         try Task.checkCancellation()
         // Reuse only visibility, never retain the image or request a screenshot for the cursor.
         stage = nil
-        if let window = snapshot.windowID, snapshot.isThumbnail || snapshot.isOnScreen != nil {
-            stage = (pid, window, snapshot.isOnScreen == true && !snapshot.isThumbnail, .now + .seconds(3))
+        if let window = snapshot.windowID, let visible = snapshot.isOnScreen {
+            stage = (pid, window, visible, .now + .seconds(3))
         }
         return snapshot
     }
 
     private func onStage(_ state: AppState, app: AppSummary) -> Bool {
+        if state.isWindowThumbnail { return false }
         if let stage, stage.pid == state.pid, stage.window == state.windowNumber, stage.expires > .now {
             return stage.visible
         }
@@ -129,9 +139,42 @@ public actor CUAEngine {
         await act([ActStep(action)], in: target)
     }
 
+    /// Classify the requested operation before resolving a selector that
+    /// might only appear once a hidden browser window is brought forward.
+    public nonisolated static func need(for action: CUAAction, target: AppState) -> StepNeed {
+        switch action {
+        case .drag, .dragFrom, .hover, .hoverAt: .pointer
+        case .click, .scroll: .foreground
+        default:
+            target.webContentUnavailable == "background_window" ||
+            (target.isWebProcess && (target.isWebWindowHidden || target.isWindowThumbnail || target.windowVisible == false))
+                ? .foreground : .background
+        }
+    }
+
+    private func enter(_ gate: (any CUAStepGate)?, need: StepNeed, pid: pid_t,
+                       timing: inout StepTiming) async throws {
+        timing.need = need
+        timing.decision = "error"
+        try Task.checkCancellation()
+        let decision = try await gate?.enter(need, pid: pid) ?? .go
+        switch decision {
+        case .go: timing.decision = "go"
+        case .goThenRestore: timing.decision = "goThenRestore"
+        case .waitForUser(let reason):
+            timing.decision = "waitForUser"
+            throw CUAError.failure(reason)
+        case .pause(let reason):
+            timing.decision = "pause"
+            throw CUAError.failure(reason)
+        }
+        try Task.checkCancellation()
+    }
+
     /// Successful probe-only batches skip the final tree walk unless explicitly requested.
     /// Failures still return a best-effort diff, without redispatching any action.
-    public func act(_ steps: [ActStep], in target: AppTarget, includeDiff: Bool = false) async -> ActReport {
+    public func act(_ steps: [ActStep], in target: AppTarget, includeDiff: Bool = false,
+                    gate: (any CUAStepGate)? = nil) async -> ActReport {
         var report = ActReport()
         guard !steps.isEmpty else { return report }
         guard !acting else {
@@ -161,7 +204,7 @@ public actor CUAEngine {
         var finalObserver: (@Sendable () async -> Void)?
         var finalSettle: AXSettle?
         var countForProgress = false
-        pendingWindow = first.windowNumber
+        pendingWindow = first.isWindowThumbnail ? nil : first.windowNumber
         var latest = first
         var dirty = false
         var timedOut: Expectation?
@@ -182,7 +225,7 @@ public actor CUAEngine {
                 guard step.timeoutMs >= 0 else { throw CUAError.failure("无效的超时") }
                 if dirty {
                     var reusable = false
-                    if let ref = step.action.explicitRef, let hint, ref.stateVersion == latest.stateVersion {
+                    if gate == nil, let ref = step.action.explicitRef, let hint, ref.stateVersion == latest.stateVersion {
                         reusable = try await backend.canReuse(ref, after: hint, pid: app.pid)
                     }
                     if !reusable {
@@ -193,7 +236,26 @@ public actor CUAEngine {
                         dirty = false
                     }
                 }
-                let plan = try await prepare(step.action, state: latest)
+                var timing = StepTiming()
+                let need = Self.need(for: step.action, target: latest)
+                let plan: Plan
+                do {
+                    try await enter(gate, need: need, pid: app.pid, timing: &timing)
+                    if gate != nil, need != .background {
+                        // Activation can replace a strip thumbnail, reveal web
+                        // controls and change geometry. Resolve only afterwards.
+                        let prior = latest.windowNumber
+                        latest = try await readForAction(step.action, app: app, limit: limit)
+                        timing.fullReads += 1
+                        if let prior, let current = latest.windowNumber, prior != current {
+                            throw CUAError.failure("激活后目标窗口已变化，请重新读取状态")
+                        }
+                    }
+                    plan = try await prepare(step.action, state: latest)
+                } catch {
+                    report.timings.append(timing)
+                    throw error
+                }
                 let settle = AXSettle()
                 let (signals, sink) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
                 let stop = await backend.observe(pid: app.pid, ref: plan.ref) {
@@ -201,17 +263,16 @@ public actor CUAEngine {
                     evidence.notify()
                     sink.yield(())
                 }
-                var timing = StepTiming()
                 do {
                     let start = ContinuousClock.now
                     var checkFocus: ElementRef?
                     do {
-                        checkFocus = try await send(plan, app: app, note: &timing.note) { dispatched in
+                        checkFocus = try await send(plan, app: app, gate: gate, timing: &timing) { dispatched in
                             if dispatched.countsForProgress { countForProgress = true }
                             guard event == nil else { return } // AXPress fallback is still one step.
                             settle.arm()
                             evidence.arm()
-                            let pending = CUAStepEvent(id: stepID, action: step.action, state: latest,
+                            let pending = CUAStepEvent(id: stepID, action: step.action.resolvedPointer(plan.action), state: latest,
                                                        element: plan.element, onStage: onStage(latest, app: app))
                             event = pending
                             stepPipe.continuation.yield(pending)
@@ -221,6 +282,13 @@ public actor CUAEngine {
                         throw error
                     }
                     let sent = ContinuousClock.now
+                    if latest.isBackgroundWebProcess, case .none = step.expect {
+                        switch step.action {
+                        case .press, .click, .axAction(_, "AXPress"):
+                            timing.note = "后台网页操作已派发，效果未核实。请读取状态或设置 expect 确认。"
+                        default: break
+                        }
+                    }
                     // Count two frames from the end of dispatch (including multi-chunk typing).
                     settle.arm()
                     timing.dispatchMs = start.duration(to: sent).millisecondsDouble
@@ -336,6 +404,7 @@ public actor CUAEngine {
                             count: countForProgress, report: &report)
         }
         await finalObserver?()
+        await gate?.finish()
         return report
     }
 
@@ -432,7 +501,7 @@ public actor CUAEngine {
         switch action {
         case .typeText, .pressKey, .typeTextAt, .pressKeyAt:
             try InputEvents.checkKeyboardSafety(action, secure: await backend.secureInputEnabled())
-        case .drag, .scroll:
+        case .drag, .scroll, .hover:
             try InputEvents.checkPointerSafety(frontmost: await backend.isFrontmost(pid: s.pid))
         default: break
         }
@@ -476,6 +545,11 @@ public actor CUAEngine {
                 try InputEvents.checkKeyboardFocus(focused, target: action.keyboardTarget)
             }
             return focused
+        }
+        func center(_ target: ElementTarget) throws -> CGPoint {
+            let frame = try resolveElement(target).frame
+            guard !frame.isEmpty, !frame.isInfinite else { throw CUAError.failure("无法确定元素中心") }
+            return CGPoint(x: frame.midX, y: frame.midY)
         }
         func plan(_ kind: String, _ resolved: CUAAction, _ e: UIElementInfo? = nil,
                   text: String? = nil, label: String? = nil) -> Plan {
@@ -540,6 +614,13 @@ public actor CUAEngine {
             let resolved = remapped.map { CUAAction.typeTextAt(.ref(s.ref($0)), value) } ?? action
             return try plan("type", resolved, keyboardFocus(), text: value)
         case .scroll: return plan("scroll", action)
+        case .hoverAt(let target, let dwell):
+            return try await prepare(.hover(center(target), dwellMs: dwell), state: s)
+        case .dragFrom(let target, let to):
+            return try await prepare(.drag(from: center(target), to: to), state: s)
+        case .hover(let point, let dwell):
+            guard (0...10000).contains(dwell) else { throw CUAError.failure("无效的悬停时长") }
+            return plan("hover", action, try await backend.hitTest(point, pid: s.pid))
         case .drag(let from, let to):
             let start = try await backend.hitTest(from, pid: s.pid)
             let end = try await backend.hitTest(to, pid: s.pid)
@@ -550,9 +631,11 @@ public actor CUAEngine {
     }
 
     /// Return the exact element to verify if a background press became AXFocus.
-    private func send(_ plan: Plan, app: AppSummary, note: inout String?,
+    private func send(_ plan: Plan, app: AppSummary, gate: (any CUAStepGate)?, timing: inout StepTiming,
                       willDispatch: (CUAAction) -> Void) async throws -> ElementRef? {
-        func authorizedDispatch(_ action: CUAAction, _ descriptor: ActionDescriptor) async throws {
+        func authorizedDispatch(_ action: CUAAction, _ descriptor: ActionDescriptor,
+                                verifying alternate: Plan? = nil) async throws {
+            let checked = alternate ?? plan
             try Task.checkCancellation()
             guard await preflight(descriptor) else { throw CUAError.failure("preflight 拒绝派发 \(descriptor.kind)") }
             // An embedded Return can send a message. Approve all such keys
@@ -584,22 +667,25 @@ public actor CUAEngine {
                     return
                 }
                 guard try await backend.hitTest(point, pid: app.pid) == plan.element else { throw CUAError.stale }
+            case .hover(let point, _):
+                guard try await backend.hitTest(point, pid: app.pid) == plan.element else { throw CUAError.stale }
             case .drag(let from, let to):
-                guard try await backend.hitTest(from, pid: app.pid) == plan.element,
-                      try await backend.hitTest(to, pid: app.pid) == plan.destination else { throw CUAError.stale }
+                guard try await backend.hitTest(from, pid: app.pid) == checked.element,
+                      try await backend.hitTest(to, pid: app.pid) == checked.destination else { throw CUAError.stale }
             default: break
             }
             switch action {
-            case .drag, .click, .scroll: try await InputEvents.checkLease(options.pointerLeaseValid)
+            case .drag, .hover, .click, .scroll: try await InputEvents.checkLease(options.pointerLeaseValid)
             default: try Task.checkCancellation()
             }
             willDispatch(action)
-            if case .drag = action {
+            switch action {
+            case .drag, .hover:
                 try await InputEvents.$dragLeaseValid.withValue(options.pointerLeaseValid) {
                     try await backend.dispatch(action, pid: app.pid)
                 }
-            } else {
-                note = try await backend.dispatchWithNote(action, pid: app.pid)
+            default:
+                timing.note = try await backend.dispatchWithNote(action, pid: app.pid)
             }
         }
         func focus(_ ref: ElementRef) async throws -> ElementRef {
@@ -607,6 +693,37 @@ public actor CUAEngine {
             descriptor.kind = "focus"
             try await authorizedDispatch(.focus(.ref(ref)), descriptor)
             return ref
+        }
+        if case .setValue(.ref(let ref), let value) = plan.action, plan.element?.role == "AXSlider" {
+            guard let slider = backend as? any SliderBackend, let wanted = Double(value) else {
+                throw CUAError.failure("滑块需要可读回的数值")
+            }
+            let initial = try await slider.slider(ref, pid: app.pid)
+            try initial.check(wanted)
+            try await authorizedDispatch(plan.action, plan.descriptor)
+            if try await slider.readBack(ref, pid: app.pid, before: initial, wanted: wanted, afterDrag: false) {
+                return nil
+            }
+            // AX accepted the value but did nothing. Never inherit background
+            // permission for a physical drag, or repeat a partial edit.
+            try await enter(gate, need: .pointer, pid: app.pid, timing: &timing)
+            let live = try await slider.slider(ref, pid: app.pid)
+            if live.matches(wanted, afterDrag: false) { return nil }
+            guard live == initial else { throw CUAError.stale("slider") }
+            let drag = try live.drag(to: wanted)
+            guard case .drag(let from, let to) = drag else { throw CUAError.stale }
+            try InputEvents.checkPointerSafety(frontmost: await backend.isFrontmost(pid: app.pid))
+            let start = try await backend.hitTest(from, pid: app.pid)
+            let end = try await backend.hitTest(to, pid: app.pid)
+            guard start?.index == ref.index, end?.index == ref.index else {
+                throw CUAError.failure("滑块轨道被遮挡或位置已变化")
+            }
+            var descriptor = plan.descriptor
+            descriptor.kind = "drag"
+            let fallback = Plan(action: drag, descriptor: descriptor, element: start, ref: ref, destination: end)
+            try await authorizedDispatch(drag, descriptor, verifying: fallback)
+            _ = try await slider.readBack(ref, pid: app.pid, before: live, wanted: wanted, afterDrag: true)
+            return nil
         }
         if case .press(.ref(let ref)) = plan.action, !plan.requiresFrontmost,
            plan.element?.actions.contains("AXPress") == false, !(await backend.isFrontmost(pid: app.pid)) {
@@ -624,6 +741,9 @@ public actor CUAEngine {
                 return try await focus(ref)
             }
             guard !e.frame.isEmpty else { throw CUAError.unsupportedPress }
+            if timing.need == .background {
+                try await enter(gate, need: .foreground, pid: app.pid, timing: &timing)
+            }
             let point = CGPoint(x: e.frame.midX, y: e.frame.midY)
             var descriptor = plan.descriptor
             descriptor.kind = "click"
@@ -634,11 +754,18 @@ public actor CUAEngine {
 }
 
 private extension CUAAction {
+    func resolvedPointer(_ resolved: CUAAction) -> CUAAction {
+        switch self {
+        case .hoverAt, .dragFrom: resolved
+        default: self
+        }
+    }
+
     var explicitRef: ElementRef? {
         switch self {
         case .press(.ref(let ref)), .focus(.ref(let ref)), .setValue(.ref(let ref), _), .axAction(let ref, _),
              .typeTextAt(.ref(let ref), _), .pressKeyAt(.ref(let ref), _),
-             .selectText(.ref(let ref), _, _, _, _, _, _):
+             .selectText(.ref(let ref), _, _, _, _, _, _), .hoverAt(.ref(let ref), _), .dragFrom(.ref(let ref), _):
             return ref
         default: return nil
         }

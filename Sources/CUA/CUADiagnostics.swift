@@ -31,7 +31,12 @@ public enum CUADiagnostics {
         var misses = 0
         for i in 0...iterations {
             let t = ContinuousClock.now
-            let image = try? await WindowSnapshots.progressImage(pid: pid, windowID: window.windowID)
+            let image: CGImage?
+            do { image = try await WindowSnapshots.progressImage(pid: pid, windowID: window.windowID) }
+            catch let error as WindowSnapshots.ThumbnailError {
+                return (out + [error.description]).joined(separator: "\n")
+            }
+            catch { image = nil }
             let ms = t.duration(to: .now).millisecondsDouble
             if image == nil { misses += 1 }
             if i == 0 { cold.append(ms) } else { warm.append(ms) }

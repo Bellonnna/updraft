@@ -48,11 +48,12 @@ struct SystemAXAttributeWriter: AXAttributeWriter {
 
 /// Owned exclusively by LiveAXBackend. A failing setter can still mutate Chrome.
 final class AXEnablementAssertion {
-    private static let browsers: Set<String> = [
+    private static let knownWebApps: Set<String> = [
         "com.google.Chrome", "com.google.Chrome.beta", "com.google.Chrome.dev", "com.google.Chrome.canary",
         "com.microsoft.edgemac", "com.microsoft.edgemac.Beta", "com.microsoft.edgemac.Dev",
         "com.microsoft.edgemac.Canary", "com.brave.Browser", "com.brave.Browser.beta",
-        "com.brave.Browser.nightly", "company.thebrowser.Browser", "org.chromium.Chromium"
+        "com.brave.Browser.nightly", "company.thebrowser.Browser", "org.chromium.Chromium",
+        "com.todesktop.230313mzl4w4u92" // Cursor, even if the framework directory is inaccessible.
     ]
 
     let identity: AXProcessIdentity
@@ -70,6 +71,7 @@ final class AXEnablementAssertion {
     let webProcess: Bool
     private let flagWarmup: Duration
     private(set) var warmupDeadline: ContinuousClock.Instant?
+    private(set) var waitingForForegroundPage = false
     var lastUse = ContinuousClock.now
     var timer: Task<Void, Never>?
 
@@ -80,9 +82,8 @@ final class AXEnablementAssertion {
         self.writer = writer
         flagWarmup = min(warmup, .milliseconds(250))
         let framework = identity.bundleURL?.appendingPathComponent("Contents/Frameworks/Electron Framework.framework")
-        let isBrowser = Self.browsers.contains(identity.bundleID ?? "")
         let isElectron = framework.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
-        webProcess = isBrowser || isElectron
+        webProcess = isElectron || Self.knownWebApps.contains(identity.bundleID ?? "")
         if webProcess { warmupDeadline = .now + min(warmup, .milliseconds(600)) }
     }
 
@@ -98,8 +99,9 @@ final class AXEnablementAssertion {
         }
     }
 
-    func finishWarmup(webAreaMissing: Bool) {
+    func finishWarmup(webAreaMissing: Bool, foregroundDeadline: ContinuousClock.Instant? = nil) {
         warmupDeadline = nil
+        waitingForForegroundPage = false
         guard webProcess, webAreaMissing, writer.identity(pid: pid) == identity else { return }
         switch stage {
         case .plain:
@@ -117,6 +119,13 @@ final class AXEnablementAssertion {
             stage = .enhanced
             if (try? writer.read(Self.enhanced, pid: pid)) != true {
                 enable(Self.enhanced)
+            }
+            // Chromium can publish the web tree well after the flags take
+            // effect. Share a single first-read deadline across concurrent readers.
+            if let foregroundDeadline {
+                waitingForForegroundPage = true
+                warmupDeadline = foregroundDeadline
+                return
             }
         case .enhanced:
             return

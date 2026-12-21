@@ -1,5 +1,6 @@
 import XCTest
 import CoreGraphics
+import Synchronization
 import UpdraftCore
 @testable import CUA
 
@@ -156,6 +157,75 @@ final class InputEventsTests: XCTestCase {
         }
     }
 
+    private func pointer(hit: @escaping (CGPoint) throws -> Void = { _ in },
+                         checkActive: @escaping () throws -> Void = {},
+                         warp: @escaping (CGPoint) throws -> Void = { _ in },
+                         secure: Bool = false,
+                         announce: @escaping (Date, Date) -> Void = { _, _ in },
+                         sleep: @escaping @Sendable (Duration) async throws -> Void = { _ in },
+                         post: @escaping (CGEvent) -> Void) -> InputEvents.Pointer {
+        .init(hit: hit, checkActive: checkActive, warp: warp, hid: post, secure: { secure },
+              escape: post, announce: announce, sleep: sleep)
+    }
+
+    func testLeaseRecognitionDoesNotCoverInterveningUserInput() {
+        var history = CUAPointerInput.History()
+        let now = Date()
+        let next = CGPoint(x: 50, y: 30)
+        history.record(.mouseMoved, at: now, point: .zero)
+        history.record(.leftMouseDragged, at: now.addingTimeInterval(0.012), point: next)
+        XCTAssertTrue(history.owns(.mouseMoved, at: now, location: next))
+        XCTAssertTrue(history.owns(.leftMouseDragged, at: now.addingTimeInterval(0.013), location: next))
+        XCTAssertFalse(history.owns(.keyDown, at: now, location: nil))
+        XCTAssertFalse(history.owns(.mouseMoved, at: now.addingTimeInterval(0.02), location: next))
+        XCTAssertFalse(history.owns(.mouseMoved, at: now, location: .zero))
+    }
+
+    func testHoverWarpsThenPostsRealMoveAndDwellsWithoutClicking() async throws {
+        let target = CGPoint(x: -110, y: 42)
+        let waits = Mutex<[Duration]>([])
+        var actions: [String] = []
+        let input = pointer(hit: { XCTAssertEqual($0, target); actions.append("hit") },
+                            checkActive: { actions.append("active") },
+                            warp: { XCTAssertEqual($0, target); actions.append("warp") },
+                            announce: { XCTAssertLessThanOrEqual($0, $1); actions.append("announce") },
+                            sleep: { duration in waits.withLock { $0.append(duration) } }) {
+            XCTAssertEqual($0.type, .mouseMoved)
+            XCTAssertEqual($0.location, target)
+            actions.append("move")
+        }
+        try await input.hover(target, dwellMs: 75)
+        XCTAssertEqual(actions, ["hit", "active", "warp", "move", "announce", "active", "active"])
+        XCTAssertEqual(waits.withLock { $0 }, [.milliseconds(50), .milliseconds(25)])
+    }
+
+    func testPointerRejectsWrongTargetBeforeAnyWarpOrHID() async {
+        let target = CGPoint(x: 40, y: 3)
+        let input = pointer(hit: { if $0 == target { throw CUAError.stale } },
+                            warp: { _ in XCTFail("Unexpected warp") }) { _ in XCTFail("Unexpected HID") }
+        do {
+            try await input.hover(target, dwellMs: 10)
+            XCTFail("Hover ignored hit test")
+        } catch { XCTAssertTrue(error is CUAError) }
+        do {
+            try await input.drag(from: .zero, to: target)
+            XCTFail("Drag ignored hit test")
+        } catch { XCTAssertTrue(error is CUAError) }
+    }
+
+    func testHoverRechecksLeaseWhileDwelling() async {
+        let available = Mutex(true)
+        var posted = 0
+        let input = pointer(sleep: { _ in available.withLock { $0 = false } }) { _ in posted += 1 }
+        do {
+            try await InputEvents.$dragLeaseValid.withValue({ available.withLock { $0 } }) {
+                try await input.hover(.zero, dwellMs: 400)
+            }
+            XCTFail("Hover ignored lease loss")
+        } catch { XCTAssertTrue(String(describing: error).contains("输入租约已失效")) }
+        XCTAssertEqual(posted, 1)
+    }
+
     private func assertRollback(_ events: [CGEvent], moves: Int) {
         let expected: [CGEventType] = [.leftMouseDown] + Array(repeating: .leftMouseDragged, count: moves)
             + [.keyDown, .keyUp, .leftMouseDragged, .leftMouseUp]
@@ -171,9 +241,10 @@ final class InputEventsTests: XCTestCase {
         enum MoveError: Error { case failed }
         var events: [CGEvent] = []
         do {
-            try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), pid: 42, checkActive: {
+            let input = pointer(checkActive: {
                 if !events.isEmpty { throw MoveError.failed }
-            }, secure: { false }, post: { event, _ in events.append(event) })
+            }) { events.append($0) }
+            try await input.drag(from: .zero, to: CGPoint(x: 24, y: 0))
             XCTFail("Drag ignored move failure")
         } catch {
             XCTAssertTrue(error is MoveError)
@@ -182,12 +253,28 @@ final class InputEventsTests: XCTestCase {
         XCTAssertEqual(events.map(\.location), [.zero, .zero])
     }
 
+    func testWarpFailureBelowDragThresholdStillReleasesWithoutEscape() async {
+        var warps: [CGPoint] = []
+        var events: [CGEvent] = []
+        let input = pointer(warp: { point in
+            warps.append(point)
+            // Both the second segment and the rollback warp fail.
+            if warps.count >= 3 { throw CUAError.failure("warp") }
+        }) { events.append($0) }
+        do {
+            try await input.drag(from: .zero, to: CGPoint(x: 20, y: 0))
+            XCTFail("Drag ignored warp failure")
+        } catch { XCTAssertEqual(String(describing: error), "warp") }
+        XCTAssertEqual(warps.map(\.x), [0, 2, 4, 0])
+        XCTAssertEqual(events.map(\.type), [.leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp])
+        XCTAssertEqual(events.map(\.location).map(\.x), [0, 2, 0, 0])
+    }
+
     func testDragRevokedBeforeDownPostsNothing() async {
         do {
             try await InputEvents.$dragLeaseValid.withValue({ false }) {
-                try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), pid: 42,
-                                           checkActive: {}, secure: { false },
-                                           post: { _, _ in XCTFail("Lease revoked before down") })
+                let input = pointer(warp: { _ in XCTFail("Unexpected warp") }) { _ in XCTFail("Unexpected HID") }
+                try await input.drag(from: .zero, to: CGPoint(x: 24, y: 0))
             }
             XCTFail("Drag ignored lease revocation")
         } catch {
@@ -200,18 +287,16 @@ final class InputEventsTests: XCTestCase {
         for distance: CGFloat in [2, 3, 24] {
             let to = CGPoint(x: distance, y: 0)
             var events: [CGEvent] = []
-            let task = Task { @MainActor in
-                try await InputEvents.drag(from: .zero, to: to, pid: 42,
-                                           checkActive: {}, secure: { false }, post: { event, _ in
-                    events.append(event)
-                    if event.type == .leftMouseDragged, event.location == to {
-                        withUnsafeCurrentTask { $0?.cancel() }
-                    }
-                })
+            let input = pointer { event in
+                events.append(event)
+                if event.type == .leftMouseDragged, event.location == to {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
             }
+            let task = Task { @MainActor in try await input.drag(from: .zero, to: to) }
             try await task.value
             XCTAssertTrue(task.isCancelled)
-            let moves = Array(repeating: CGEventType.leftMouseDragged, count: distance == 24 ? 3 : 1)
+            let moves = Array(repeating: CGEventType.leftMouseDragged, count: 10)
             XCTAssertEqual(events.map(\.type), [.leftMouseDown] + moves + [.leftMouseUp])
             XCTAssertEqual(events.suffix(2).map(\.location), [to, to])
         }
@@ -220,13 +305,12 @@ final class InputEventsTests: XCTestCase {
     @MainActor
     func testDragCancellationBetweenMovesRollsBack() async {
         var events: [CGEvent] = []
-        let task = Task { @MainActor in
-            try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), pid: 42,
-                                       checkActive: {}, secure: { false }, post: { event, _ in
-                events.append(event)
-                if events.count == 2 { withUnsafeCurrentTask { $0?.cancel() } }
-            })
+        var announcements = 0
+        let input = pointer(announce: { _, _ in announcements += 1 }) { event in
+            events.append(event)
+            if events.count == 2 { withUnsafeCurrentTask { $0?.cancel() } }
         }
+        let task = Task { @MainActor in try await input.drag(from: .zero, to: CGPoint(x: 30, y: 0)) }
         do {
             try await task.value
             XCTFail("Drag ignored cancellation")
@@ -234,6 +318,7 @@ final class InputEventsTests: XCTestCase {
             XCTAssertTrue(error is CancellationError)
         }
         assertRollback(events, moves: 1)
+        XCTAssertEqual(announcements, 1)
     }
 
     func testDragReleasesButtonWhenLeaseRevokedBetweenMoves() async {
@@ -248,11 +333,8 @@ final class InputEventsTests: XCTestCase {
         var events: [CGEvent] = []
         do {
             try await InputEvents.$dragLeaseValid.withValue({ await lease.valid() }) {
-                try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), pid: 42,
-                                           checkActive: {}, secure: { false }, post: { event, pid in
-                    XCTAssertEqual(pid, 42)
-                    events.append(event)
-                })
+                let input = pointer { events.append($0) }
+                try await input.drag(from: .zero, to: CGPoint(x: 80, y: 0))
             }
             XCTFail("Drag ignored lease revocation")
         } catch {
@@ -264,21 +346,29 @@ final class InputEventsTests: XCTestCase {
     }
 
     func testCompletedDragReleasesOnlyAtDestination() async throws {
-        let from = CGPoint(x: 5, y: 6), to = CGPoint(x: 21, y: 6)
+        let from = CGPoint(x: 5, y: 6), to = CGPoint(x: 105, y: 6)
         var events: [CGEvent] = []
-        try await InputEvents.drag(from: from, to: to, pid: 42, checkActive: {}, secure: { false },
-                                   post: { event, _ in events.append(event) })
-        XCTAssertEqual(events.map(\.type), [.leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp])
-        XCTAssertEqual(events.map(\.location), [from, CGPoint(x: 13, y: 6), to, to])
+        var hits: [CGPoint] = [], warps: [CGPoint] = []
+        let waits = Mutex<[Duration]>([])
+        let input = pointer(hit: { hits.append($0) }, warp: { warps.append($0) },
+                            sleep: { duration in waits.withLock { $0.append(duration) } }) { events.append($0) }
+        try await input.drag(from: from, to: to)
+        let moves = Array(repeating: CGEventType.leftMouseDragged, count: 10)
+        XCTAssertEqual(events.map(\.type), [.leftMouseDown] + moves + [.leftMouseUp])
+        XCTAssertEqual(events.map(\.location), warps + [to])
+        XCTAssertEqual(hits, [from, to])
+        XCTAssertEqual(warps, (0...10).map { CGPoint(x: 5 + 10 * $0, y: 6) })
+        XCTAssertEqual(waits.withLock { $0 }, Array(repeating: .milliseconds(12), count: 10))
     }
 
     func testDragRollbackDuringSecureInputReturnsWithoutKeyboardInjection() async {
         let from = CGPoint(x: 5, y: 6)
         var events: [CGEvent] = []
         do {
-            try await InputEvents.drag(from: from, to: CGPoint(x: 21, y: 6), pid: 42, checkActive: {
+            let input = pointer(checkActive: {
                 if events.count == 2 { throw CUAError.stale }
-            }, secure: { true }, post: { event, _ in events.append(event) })
+            }, secure: true) { events.append($0) }
+            try await input.drag(from: from, to: CGPoint(x: 85, y: 6))
             XCTFail("Drag ignored focus loss")
         } catch {
             guard case CUAError.stale = error else { return XCTFail("Unexpected error: \(error)") }

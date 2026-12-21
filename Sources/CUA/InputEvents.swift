@@ -1,6 +1,56 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import Synchronization
+import UpdraftCore
+
+/// Presence uses intervals. Lease checks must distinguish individual postings
+/// so an intervening physical keystroke or mouse movement still wins.
+public enum CUAPointerInput {
+    public static let windows = AgentInputWindows()
+
+    struct History: Sendable {
+        var last: [UInt32: Date] = [:]
+        var position: CGPoint?
+
+        mutating func record(_ type: CGEventType, at time: Date, point: CGPoint) {
+            last[type.rawValue] = time
+            position = point
+        }
+
+        func owns(_ type: CGEventType, at time: Date, location: CGPoint?) -> Bool {
+            guard let sent = last[type.rawValue], abs(time.timeIntervalSince(sent)) <= 0.005 else { return false }
+            // Later drag events may have moved the cursor since the last mouseMoved.
+            if type == .mouseMoved || type == .leftMouseDragged, let location, let position {
+                return hypot(location.x - position.x, location.y - position.y) <= 2
+            }
+            return true
+        }
+    }
+
+    private static let history = Mutex(History())
+
+    public static func owns(_ type: CGEventType, at time: Date, location: CGPoint?) -> Bool {
+        history.withLock { $0.owns(type, at: time, location: location) }
+    }
+
+    public static func didWarp(to point: CGPoint) {
+        history.withLock { $0.position = point }
+    }
+
+    static func post(_ event: CGEvent) {
+        // Rollback and mouse-up events are allocated before pressing down.
+        event.timestamp = DispatchTime.now().uptimeNanoseconds
+        let type = event.type, point = event.location
+        history.withLock { $0.record(type, at: Date(), point: point) }
+        event.post(tap: .cghidEventTap)
+    }
+
+    static func announce(start: Date, end: Date) {
+        windows.add(start...max(start, end))
+        AgentInput.announce(start: start, end: end)
+    }
+}
 
 /// Keyboard events are PID-directed. Ordinary pointers still require the foreground.
 enum InputEvents {
@@ -152,6 +202,8 @@ enum InputEvents {
             case .middle: (.center, .otherMouseDown, .otherMouseUp)
             }
             try hitTest(point, pid: pid)
+            let started = Date()
+            defer { CUAPointerInput.announce(start: started, end: Date()) }
             for i in 1...count {
                 let down = try mouse(types.1, point, types.0, i)
                 let up = try mouse(types.2, point, types.0, i)
@@ -166,66 +218,112 @@ enum InputEvents {
             try hitTest(point, pid: pid)
             event.location = point
             try Task.checkCancellation()
+            let started = Date()
             event.postToPid(pid)
+            CUAPointerInput.announce(start: started, end: Date())
+        case .hover(let point, let dwellMs):
+            try await Pointer.live(pid: pid).hover(point, dwellMs: dwellMs)
         case .drag(let from, let to):
-            try hitTest(from, pid: pid)
-            try hitTest(to, pid: pid)
-            try await drag(from: from, to: to, pid: pid, checkActive: { try requireActive(pid) },
-                           secure: { IsSecureEventInputEnabled() }, post: { $0.postToPid($1) })
+            try await Pointer.live(pid: pid).drag(from: from, to: to)
         default:
             throw Failure.invalidInput
         }
     }
 
-    static func drag(from: CGPoint, to: CGPoint, pid: pid_t, checkActive: () throws -> Void,
-                     secure: () -> Bool, post: (CGEvent, pid_t) -> Void,
-                     isolation: isolated (any Actor)? = #isolation) async throws {
-        let dx = to.x - from.x, dy = to.y - from.y
-        let segments = Int(max(1, min(120, ceil(hypot(dx, dy) / 8))))
-        // Prepare the full rollback before pressing down. Cleanup must work even
-        // after cancellation, lease revocation, loss of focus or event allocation failure.
-        let down = try mouse(.leftMouseDown, from)
-        let back = try mouse(.leftMouseDragged, from)
-        let up = try mouse(.leftMouseUp, from)
-        let escape = CGKeyCode(kVK_Escape)
-        guard let escDown = CGEvent(keyboardEventSource: nil, virtualKey: escape, keyDown: true),
-              let escUp = CGEvent(keyboardEventSource: nil, virtualKey: escape, keyDown: false)
-        else { throw Failure.creationFailed }
-        escDown.flags = []
-        escUp.flags = []
-        // Hit tests and event creation can outlive the lease. Recheck before
-        // down: if revoked just after it, a down/up at the source can still click.
-        if let valid = dragLeaseValid { try await checkLease(valid) }
-        try checkActive()
-        try Task.checkCancellation()
-        post(down, pid)
-        var lastMove: CGPoint?
-        var completed = false
-        defer {
-            if completed {
-                up.location = to
-            } else if let lastMove {
-                // Until a drag starts, Esc could dismiss the containing sheet.
-                if hypot(lastMove.x - from.x, lastMove.y - from.y) >= 3, !secure() {
-                    post(escDown, pid)
-                    post(escUp, pid)
-                }
-                post(back, pid)
-            }
-            post(up, pid)
+    struct Pointer {
+        let hit: (CGPoint) throws -> Void
+        let checkActive: () throws -> Void
+        let warp: (CGPoint) throws -> Void
+        let hid: (CGEvent) -> Void
+        let secure: () -> Bool
+        let escape: (CGEvent) -> Void
+        let announce: (Date, Date) -> Void
+        let sleep: @Sendable (Duration) async throws -> Void
+
+        static func live(pid: pid_t) -> Pointer {
+            Pointer(hit: { _ = try hitTest($0, pid: pid) }, checkActive: { try requireActive(pid) },
+                    warp: { point in
+                        guard CGWarpMouseCursorPosition(point) == .success else {
+                            throw CUAError.failure("无法移动系统指针")
+                        }
+                    }, hid: CUAPointerInput.post, secure: { IsSecureEventInputEnabled() },
+                    escape: { $0.postToPid(pid) }, announce: CUAPointerInput.announce,
+                    sleep: { try await Task.sleep(for: $0) })
         }
-        for i in 1...segments {
-            if let valid = dragLeaseValid { try await checkLease(valid) }
-            else { try Task.checkCancellation() }
-            let t = CGFloat(i) / CGFloat(segments)
+
+        private func ready(isolation: isolated (any Actor)? = #isolation) async throws {
+            try await checkLease(dragLeaseValid)
             try checkActive()
-            let point = CGPoint(x: from.x + t * dx, y: from.y + t * dy)
-            post(try mouse(.leftMouseDragged, point), pid)
-            lastMove = point
+            try Task.checkCancellation()
         }
-        // The final move commits the drag. Even a concurrent cancellation
-        // must now release at the destination without sending Esc or moving back.
-        completed = true
+
+        func hover(_ point: CGPoint, dwellMs: Int,
+                   isolation: isolated (any Actor)? = #isolation) async throws {
+            guard (0...10_000).contains(dwellMs) else { throw Failure.invalidInput }
+            try hit(point)
+            let move = try mouse(.mouseMoved, point, .left, 0)
+            try await ready()
+            let start = Date()
+            try warp(point)
+            hid(move)
+            // A long dwell must not mask real user input as our own.
+            announce(start, Date())
+            for elapsed in stride(from: 0, to: dwellMs, by: 50) {
+                try await sleep(.milliseconds(min(50, dwellMs - elapsed)))
+                try await ready()
+            }
+        }
+
+        func drag(from: CGPoint, to: CGPoint, isolation: isolated (any Actor)? = #isolation) async throws {
+            try hit(from)
+            try hit(to)
+            // Prepare the full rollback before pressing down. Cleanup must work even
+            // after cancellation, lease revocation, loss of focus or event allocation failure.
+            let down = try mouse(.leftMouseDown, from)
+            let back = try mouse(.leftMouseDragged, from)
+            let up = try mouse(.leftMouseUp, from)
+            let code = CGKeyCode(kVK_Escape)
+            guard let escDown = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
+                  let escUp = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
+            else { throw Failure.creationFailed }
+            escDown.flags = []
+            escUp.flags = []
+            // Hit tests and event creation can outlive the lease. Recheck before
+            // down: if revoked just after it, a down/up at the source can still click.
+            try await ready()
+            let start = Date()
+            try warp(from)
+            defer { announce(start, Date()) }
+            hid(down)
+            var lastMove: CGPoint?
+            var completed = false
+            defer {
+                if completed {
+                    up.location = to
+                } else if let lastMove {
+                    // Esc stays PID-directed even if another app took focus.
+                    if hypot(lastMove.x - from.x, lastMove.y - from.y) >= 3, !secure() {
+                        escape(escDown)
+                        escape(escUp)
+                    }
+                    try? warp(from)
+                    hid(back)
+                }
+                hid(up)
+            }
+            for i in 1...10 {
+                try await sleep(.milliseconds(12))
+                let t = CGFloat(i) / 10
+                let point = i == 10 ? to : CGPoint(x: from.x + t * (to.x - from.x), y: from.y + t * (to.y - from.y))
+                let move = try mouse(.leftMouseDragged, point)
+                try await ready()
+                try warp(point)
+                hid(move)
+                lastMove = point
+            }
+            // A concurrent cancellation after the final move must release at the destination.
+            completed = true
+        }
     }
 
     static func mouse(_ type: CGEventType, _ point: CGPoint,

@@ -2,7 +2,7 @@ import XCTest
 @testable import CUA
 import UpdraftCore
 
-private actor MockAX: AXBackend {
+private actor MockAX: AXBackend, SliderBackend {
     enum Effect { case immediate, notification, silent, never, unsupportedPress, staleAfterTyping, staleDuringKey, unverifiable }
 
     private let effect: Effect
@@ -23,7 +23,23 @@ private actor MockAX: AXBackend {
     private var secure = false
     private var secureInput = false
     private var frontmost = true
+    private var thumbnail = false
+    private var webApp = false
+    func setThumbnail(web: Bool) { thumbnail = true; webApp = web; frontmost = false }
     private var controls: [UIElementInfo] = []
+    private var sliderValue = 0.0
+    private var ignoreSliderWrite = true
+    private var scrubResult = 15.99
+    func configureSlider(ignoreWrite: Bool, result: Double) {
+        ignoreSliderWrite = ignoreWrite
+        scrubResult = result
+        controls = [.init(index: 0, role: "AXSlider", value: "0",
+                          frame: CGRect(x: 20, y: 10, width: 324, height: 16))]
+    }
+    func slider(_ ref: ElementRef, pid: pid_t) throws -> SliderState {
+        guard let row = controls.first, row.role == "AXSlider" else { throw CUAError.stale }
+        return .init(value: sliderValue, minimum: 0, maximum: 60, frame: row.frame)
+    }
     func setControls(_ elements: [UIElementInfo]) { controls = elements }
     private(set) var focusChecks = [ElementRef]()
     private var notify: (@Sendable () -> Void)?
@@ -85,9 +101,12 @@ private actor MockAX: AXBackend {
         if !controls.isEmpty {
             return AppState(app: app, windowTitle: "Draft", stateVersion: version, elements: controls)
         }
-        return AppState(app: app, windowTitle: "Draft", stateVersion: version,
+        var state = AppState(app: app, windowTitle: "Draft", stateVersion: version,
                         elements: Array([editor, button].prefix(maxElements)), truncated: truncated || maxElements < 2,
                         windowID: 987654, windowNumber: 72, windowVisible: frontmost)
+        state.isWindowThumbnail = thumbnail
+        state.isBackgroundWebProcess = webApp
+        return state
     }
 
     func probe(_ e: Expectation, pid: pid_t, hint: ElementRef?) async throws -> Bool? {
@@ -113,7 +132,8 @@ private actor MockAX: AXBackend {
     private func removeObserver() { notify = nil }
 
     func hitTest(_ point: CGPoint, pid: pid_t) -> UIElementInfo? {
-        !moved && button.frame.contains(point) ? button : nil
+        if let row = controls.first(where: { $0.frame.contains(point) }) { return row }
+        return !moved && button.frame.contains(point) ? button : nil
     }
 
     func dispatchWithNote(_ action: CUAAction, pid: pid_t) async throws -> String? {
@@ -128,6 +148,10 @@ private actor MockAX: AXBackend {
         case .press(.ref) where effect == .unsupportedPress: throw CUAError.unsupportedPress
         case .setValue(.ref(let ref), let value):
             guard ref == ElementRef(index: 0, stateVersion: version) else { throw CUAError.stale }
+            if controls.first?.role == "AXSlider" {
+                if !ignoreSliderWrite { sliderValue = Double(value) ?? 0 }
+                return
+            }
             load(value)
             if invalidateAfterWrite { version += 1 }
         case .selectText(.ref(let ref), let needle, let occurrence, let before, let after, let prefix, let suffix):
@@ -142,7 +166,8 @@ private actor MockAX: AXBackend {
             }
         case .pressKey, .pressKeyAt:
             if effect == .staleDuringKey { throw CUAError.stale }
-        case .click, .press(.ref), .focus(.ref), .drag, .scroll: break
+        case .drag: sliderValue = scrubResult
+        case .click, .press(.ref), .focus(.ref), .hover, .scroll: break
         default: throw CUAError.failure("Unexpected or unresolved mock action")
         }
     }
@@ -170,8 +195,100 @@ private actor MockAX: AXBackend {
     }
 }
 
+private actor TestStepGate: CUAStepGate {
+    let presence: Presence
+    private(set) var needs: [StepNeed] = []
+    private(set) var finished = false
+    init(_ presence: Presence) { self.presence = presence }
+    func enter(_ need: StepNeed, pid: pid_t) -> ActDecision {
+        needs.append(need)
+        return ActPolicy.decide(need, presence)
+    }
+    func finish() { finished = true }
+}
+
 @MainActor
 final class EngineTests: XCTestCase {
+    func testStepNeedUsesLiveWindowAndAction() {
+        var state = AppState(app: .init(pid: 42, bundleID: nil, name: "Test"), windowTitle: nil,
+                             stateVersion: 1, elements: [], windowVisible: true)
+        let ref = ElementRef(index: 0, stateVersion: 1)
+        let target = ElementTarget.ref(ref)
+        let ax: [CUAAction] = [.press(target), .setValue(target, "x"), .selectText(target, "x"),
+                               .focus(target), .typeText("x"), .pressKey("tab"), .axAction(ref, name: "AXPress")]
+        for (web, hidden, expected) in [(false, true, StepNeed.background), (true, false, .background),
+                                         (true, true, .foreground)] {
+            state.isWebProcess = web
+            state.isWebWindowHidden = hidden && web
+            state.isWindowThumbnail = hidden
+            for action in ax { XCTAssertEqual(CUAEngine.need(for: action, target: state), expected) }
+            for action in [CUAAction.click(.zero), .scroll(dx: 1, dy: 1)] {
+                XCTAssertEqual(CUAEngine.need(for: action, target: state), .foreground)
+            }
+            for action in [CUAAction.hover(.zero), .hoverAt(target), .drag(from: .zero, to: .zero),
+                           .dragFrom(target, to: .zero)] {
+                XCTAssertEqual(CUAEngine.need(for: action, target: state), .pointer)
+            }
+        }
+    }
+
+    func testPointerSelectorsResolveAfterGateAndDeniedStepNeverDispatches() async {
+        let button = ElementTarget.selector(.init(role: "AXButton"))
+        let end = CGPoint(x: 200, y: 100)
+        let steps = [ActStep(.hoverAt(button)), ActStep(.dragFrom(button, to: end))]
+        let ax = MockAX(), gate = TestStepGate(.away)
+        let report = await ax.engine().act(steps, in: app, gate: gate)
+        XCTAssertEqual(report.completed, 2, report.reason ?? "")
+        let actions = await ax.writes
+        guard actions.count == 2, case .hover(let point, 400) = actions[0],
+              case .drag(let from, let to) = actions[1] else { return XCTFail("Missing pointer actions") }
+        XCTAssertEqual(point, CGPoint(x: 70, y: 20))
+        XCTAssertEqual(from, point)
+        XCTAssertEqual(to, end)
+        XCTAssertTrue(CUAToolSchema.reportText(report, total: 2).contains("need=pointer decision=goThenRestore"))
+        let busy = TestStepGate(.busy(fullscreen: false))
+        let blocked = await ax.engine().act(steps, in: app, gate: busy)
+        XCTAssertEqual(blocked.failedIndex, 0)
+        XCTAssertTrue(blocked.reason?.contains("鼠标") == true)
+        XCTAssertEqual(blocked.timings.first?.decision, "waitForUser")
+        let finished = await busy.finished, writes = await ax.writes
+        XCTAssertTrue(finished)
+        XCTAssertEqual(writes.count, 2)
+    }
+
+    func testUnsupportedAXPressCannotBypassBusyGateViaCoordinateFallback() async {
+        let ax = MockAX(.unsupportedPress), gate = TestStepGate(.busy(fullscreen: false))
+        let report = await ax.engine().act([ActStep(send)], in: app, gate: gate)
+        let needs = await gate.needs, writes = await ax.writes
+        XCTAssertEqual(needs, [.background, .foreground])
+        XCTAssertEqual(writes.count, 1)
+        XCTAssertEqual(report.failedIndex, 0)
+        XCTAssertEqual(report.timings.first?.decision, "waitForUser")
+    }
+
+    func testSliderSilentWriteEscalatesOnlyWhenNeededAndVerifiesDrag() async {
+        let step = ActStep(.setValue(.selector(.init(role: "AXSlider")), "15"))
+        for (ignored, presence, result, success) in [
+            (false, Presence.busy(fullscreen: false), 0.0, true),
+            (true, .busy(fullscreen: false), 0, false),
+            (true, .away, 15.99, true), (true, .away, 0, false), (true, .away, 40, false)
+        ] {
+            let ax = MockAX(), gate = TestStepGate(presence)
+            await ax.configureSlider(ignoreWrite: ignored, result: result)
+            let report = await ax.engine().act([step], in: app, gate: gate)
+            XCTAssertEqual(report.completed, success ? 1 : 0, report.reason ?? "")
+            let needs = await gate.needs, writes = await ax.writes, finished = await gate.finished
+            XCTAssertTrue(finished)
+            XCTAssertEqual(needs, ignored ? [.background, .pointer] : [.background])
+            if ignored && presence == .away {
+                guard writes.count == 2, case .drag(let from, let to) = writes[1] else {
+                    XCTFail("No drag"); continue
+                }
+                XCTAssertEqual(from, CGPoint(x: 21, y: 18))
+                XCTAssertEqual(to, CGPoint(x: 101, y: 18))
+            } else { XCTAssertEqual(writes.count, 1) }
+        }
+    }
     func testUnverifiableWriteSucceedsWithVisibleNote() async {
         let ax = MockAX(.unverifiable)
         let report = await ax.engine().act([ActStep(.typeText("text"))], in: .pid(42))
@@ -258,6 +375,30 @@ final class EngineTests: XCTestCase {
         XCTAssertFalse(CUAStepEvent(id: 2, action: .click(point), state: state, element: nil).isVisible)
     }
 
+    func testBackgroundWebPressWithoutExpectationReportsUnverifiedAndSkipsProgress() async throws {
+        for web in [true, false] {
+            let ax = MockAX(probeResult: true)
+            await ax.setThumbnail(web: web)
+            let engine = CUAEngine(backend: ax, progressSource: { _, _ in
+                XCTFail("Thumbnail must not become a progress frame")
+                return nil
+            }) { _ in true }
+            let state = try await engine.state(of: app)
+            XCTAssertTrue(engine.describe(state).contains("缩略图"))
+            let report = await engine.act([ActStep(send)], in: app)
+            XCTAssertEqual(report.completed, 1)
+            XCTAssertNil(report.screenChanged)
+            let message = CUAToolSchema.reportText(report, total: 1)
+            XCTAssertEqual(message.hasPrefix("已派发"), web)
+            XCTAssertEqual(message.contains("效果未核实"), web)
+            let verified = await engine.act([ActStep(send, expect: .exists(editor))], in: app)
+            XCTAssertEqual(verified.completed, 1)
+            XCTAssertNil(verified.timings.first?.note)
+            let writes = await ax.writes
+            XCTAssertEqual(writes.count, 2)
+        }
+    }
+
     func testKnownThumbnailSuppressesCursorOnlyForMatchingWindow() async throws {
         let ax = MockAX()
         let engine = CUAEngine(backend: ax, snapshotSource: { _, id in
@@ -266,7 +407,13 @@ final class EngineTests: XCTestCase {
                            isOnScreen: true)
         }) { _ in true }
         for id: CGWindowID in [72, 99] {
-            _ = try await engine.windowSnapshot(pid: 42, windowID: id)
+            do {
+                _ = try await engine.windowSnapshot(pid: 42, windowID: id)
+                XCTFail("Thumbnail returned for grounding")
+            } catch let error as WindowSnapshots.ThumbnailError {
+                XCTAssertEqual(error.windowID, id)
+                XCTAssertTrue(error.description.contains("缩略图"))
+            }
             _ = await engine.act([ActStep(send)], in: app)
         }
         await engine.close()

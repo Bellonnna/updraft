@@ -32,7 +32,7 @@ let package = Package(
                           // Embed usage descriptions so TCC (mic, speech) works for a bare SwiftPM binary.
                           linkerSettings: [.unsafeFlags(["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
                                                          "-Xlinker", "__info_plist", "-Xlinker", "Sources/UpdraftApp/Info.plist"])]),
-        .executableTarget(name: "UpdraftCUAMCP", dependencies: ["CUA", "UpdraftCore"]),
+        .executableTarget(name: "UpdraftCUAMCP", dependencies: ["CUA", "UpdraftCore", "Triggers"]),
         .executableTarget(name: "UpdraftDemo",
                           dependencies: ["UpdraftCore", "RingBuffer", "Capture", "CUA", "Overlay", "Executors", "Realtime", "Triggers"]),
         // Tests

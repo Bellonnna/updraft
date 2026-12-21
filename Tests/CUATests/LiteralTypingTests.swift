@@ -9,6 +9,30 @@ final class LiteralTypingTests: XCTestCase {
     private let payload = #"teh  "hello" 'world'  don't "#
     private let empty = LiteralTyping.State(count: 0, selection: nil)
 
+    func testTabRechecksSecureRoleEvenWhenGlobalSecureInputIsOff() throws {
+        var timeout = AXError.cannotComplete
+        let unreadable = try XCTUnwrap(AXValueCreate(.axError, &timeout))
+        let cases: [[AnyObject]?] = [
+            ["AXSecureTextField" as NSString, NSNull()],
+            ["AXTextField" as NSString, "AXSecureTextField" as NSString],
+            ["AXTextField" as NSString, unreadable], [NSNull(), NSNull()], nil
+        ]
+        for fields in cases {
+            var events = 0
+            XCTAssertThrowsError(try InputEvents.postKeyboard(.typeText("first\tsecond"), pid: 42,
+                windowReady: { check in
+                    if check == .ownedWindow { try LiveAXBackend.checkNavigatedFocus(fields) }
+                    return true
+                }, secure: { false }, post: { _, _ in events += 1 })) { error in
+                XCTAssertTrue(String(describing: error).contains("文本可能已部分写入"))
+            }
+            XCTAssertEqual(events, 4)
+        }
+        var absent = AXError.noValue
+        let noSubrole = try XCTUnwrap(AXValueCreate(.axError, &absent))
+        XCTAssertNoThrow(try LiveAXBackend.checkNavigatedFocus(["AXTextField" as NSString, noSubrole]))
+    }
+
     func testLiteralReplacementAndKeyboardFallback() throws {
         for action in [CUAAction.typeText(payload), .typeTextAt(.selector(.init(role: "AXTextArea")), payload)] {
             var received: [String] = []
