@@ -64,6 +64,13 @@ public enum ACPCatalog {
               account: "小米 MiMo 账号", install: "见 MiMo 文档"),
     ]
 
+    /// Claude Code through the official ACP adapter. Preferred over the stream-json executor when installed:
+    /// headless `claude -p` can't ask before stepping outside what the user already allowed, while the adapter
+    /// turns those prompts into `session/request_permission`, which reach the user's approval card.
+    public static let claudeCode = ACPAgent(
+        id: "claude-code", name: "Claude Code", binaries: ["claude-agent-acp"], args: [],
+        account: "Claude 订阅或 Anthropic API Key", install: "npm i -g @agentclientprotocol/claude-agent-acp")
+
     /// A user-supplied ACP command line ("npx some-acp-adapter --flag"), for agents not in the list.
     public static func custom(commandLine: String) -> ACPAgent? {
         let parts = commandLine.split(whereSeparator: \.isWhitespace).map(String.init)

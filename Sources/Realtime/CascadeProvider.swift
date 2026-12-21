@@ -226,12 +226,20 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
                 // An explicit look (or wake keyframe) wins; otherwise attach the screen if it changed.
                 var text = text, image = frame
                 if image == nil, let tf = await frames.take() {
+                    guard !Task.isCancelled else { self?.abandonTurn(g); return }   // barged in during the fetch
                     image = tf.frame.jpeg
                     text = "\(tf.note)\n\(text)"
+                    tf.delivered()
                 }
+                guard !Task.isCancelled else { self?.abandonTurn(g); return }
                 await self?.runTurn(text: text, image: image, generation: g)
             }
         }
+    }
+
+    /// A turn cancelled before it reached the model: nothing was sent, so only the bookkeeping is undone.
+    private func abandonTurn(_ generation: Int) {
+        lock.withLock { if turnGeneration == generation { turnActive = false } }
     }
 
     private func runTurn(text: String, image: Data?, generation: Int) async {

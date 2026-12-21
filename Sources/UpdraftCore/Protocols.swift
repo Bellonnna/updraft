@@ -65,7 +65,12 @@ public struct TurnFrame: Sendable {
     public let frame: EncodedFrame
     /// One line for the model: what the frame covers and its shot_id for overlay coordinates.
     public let note: String
-    public init(frame: EncodedFrame, note: String) { self.frame = frame; self.note = note }
+    /// The provider calls this once the frame is actually on its way to the model. Frames that are fetched but
+    /// dropped (deadline, barge-in) must not count as seen, or the next turn would skip a frame the model never got.
+    public let delivered: @Sendable () -> Void
+    public init(frame: EncodedFrame, note: String, delivered: @escaping @Sendable () -> Void = {}) {
+        self.frame = frame; self.note = note; self.delivered = delivered
+    }
 }
 
 /// Returns nil when the screen hasn't changed since the last attached frame (the model already has it),

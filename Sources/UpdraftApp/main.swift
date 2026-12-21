@@ -133,7 +133,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let workspace = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Updraft/workspace")
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         await hub.register(CodexAppServerExecutor(config: .init(cwd: workspace)))
-        await hub.register(ClaudeCodeExecutor(config: .init(cwd: workspace)))
         // Every ACP agent (dsh, Gemini CLI, OpenCode, Qwen Code, Cursor…) through one adapter, with Updraft's
         // computer-use MCP attached so they can operate apps too.
         let cua = Bundle.main.executableURL!.deletingLastPathComponent().appendingPathComponent("updraft-cua-mcp")
@@ -142,6 +141,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var acp = ACPCatalog.all
         if let line = UserDefaults.standard.string(forKey: "customACPCommand"), let custom = ACPCatalog.custom(commandLine: line) {
             acp.append(custom)
+        }
+        // Claude Code: the ACP adapter relays permission prompts to our approval card; plain `claude -p` can't ask.
+        if AgentEnvironment.which(ACPCatalog.claudeCode.binaries) != nil {
+            await hub.register(ACPExecutor(agent: ACPCatalog.claudeCode, config: .init(cwd: workspace, mcpServers: mcp)))
+        } else {
+            await hub.register(ClaudeCodeExecutor(config: .init(cwd: workspace)))
         }
         for agent in acp { await hub.register(ACPExecutor(agent: agent, config: .init(cwd: workspace, mcpServers: mcp))) }
         if let preferred = UserDefaults.standard.string(forKey: "defaultExecutor") { await hub.prefer(preferred) }

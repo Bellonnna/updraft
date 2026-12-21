@@ -13,6 +13,8 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
         public var voice: String = "marin"
         /// semantic_vad lets the model judge when the user is done (closer to "it knows when you're talking to it").
         public var turnDetection: String = "semantic_vad"
+        /// How long a committed turn waits for its screen frame before answering without it.
+        public var turnFrameDeadline: Duration = .milliseconds(300)
         public init(apiKey: String) { self.apiKey = apiKey }
     }
 
@@ -32,14 +34,24 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
     private var sending = false
     private var seenCallIDs = Set<String>()
     private var resampler = Upsampler16to24()
-    private let turnFrames = TurnFramePrefetch()
+    private let turnFrames: TurnFramePrefetch
     /// Ids of auto-attached turn images still in the conversation; older ones are deleted to bound context.
     private var turnImageIDs: [String] = []
     private var turnImageSeq = 0
     static let turnImageBudget = 2
+    /// Bumped when the user starts talking or we interrupt: a committed turn still fetching its frame is then stale.
+    private var turnGeneration = 0
+    /// One response at a time (the server rejects a second response.create). The user's turn goes first and
+    /// cancels a notice in progress; notices and tool follow-ups wait for response.done.
+    private var responseActive = false
+    private var queuedResponses: [[String: Any]] = []
+    /// event_ids of our response.create requests, so an error naming one frees the gate (no response.done follows).
+    private var createEventIDs: Set<String> = []
+    private var createSeq = 0
 
     public init(options: Options, connectionFactory: (@Sendable (URLRequest) -> WSConnection)? = nil) {
         self.options = options
+        self.turnFrames = TurnFramePrefetch(deadline: options.turnFrameDeadline)
         self.connectionFactory = connectionFactory ?? { URLSessionWSConnection(request: $0) }
         (events, cont) = AsyncStream.makeStream(of: RealtimeEvent.self)
     }
@@ -50,7 +62,11 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
         var req = URLRequest(url: comps.url!)
         req.setValue("Bearer \(options.apiKey)", forHTTPHeaderField: "Authorization")
         let ws = connectionFactory(req)
-        lock.withLock { self.ws = ws }
+        lock.withLock {
+            self.ws = ws
+            // A reconnect is a new server conversation: old item ids and response state mean nothing there.
+            turnImageIDs.removeAll(); responseActive = false; queuedResponses.removeAll(); createEventIDs.removeAll()
+        }
         let session: [String: Any] = [
             "type": "realtime",
             "instructions": config.instructions,
@@ -119,24 +135,63 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
         enqueue(["type": "conversation.item.create", "item": ["type": "message", "role": "system",
                                                                 "content": [["type": "input_text", "text": "[后台任务] \(text)"]]]])
         if priority >= .normal {
-            if priority == .urgent { enqueue(["type": "response.cancel"]) }
-            enqueue(["type": "response.create", "response": ["instructions": "用一两句话简短告诉用户刚才这条后台任务进展。"]])
+            requestResponse(["type": "response.create", "response": ["instructions": "用一两句话简短告诉用户刚才这条后台任务进展。"]],
+                            preempt: priority == .urgent)
         }
     }
 
     public func sendToolResult(callID: String, outputJSON: String) async {
         enqueue(["type": "conversation.item.create", "item": ["type": "function_call_output", "call_id": callID, "output": outputJSON]])
-        enqueue(["type": "response.create"])
+        requestResponse(["type": "response.create"])
     }
 
-    public func interrupt() { enqueue(["type": "response.cancel"]) }
+    public func interrupt() {
+        lock.withLock { turnGeneration += 1; queuedResponses.removeAll() }
+        enqueue(["type": "response.cancel"])
+    }
+
+    /// Send response.create now, or queue it behind the response in progress. `preempt` cancels that response
+    /// (the user's own turn, an urgent notice) and puts this one first.
+    private func requestResponse(_ create: [String: Any], preempt: Bool = false, userTurn: Bool = false) {
+        let (sendNow, cancel): ([String: Any]?, Bool) = lock.withLock {
+            if !responseActive { responseActive = true; return (tagged(create), false) }
+            if userTurn || preempt { queuedResponses.insert(create, at: 0); return (nil, true) }
+            queuedResponses.append(create)
+            return (nil, false)
+        }
+        if cancel { enqueue(["type": "response.cancel"]) }
+        if let sendNow { enqueue(sendNow) }
+    }
+
+    /// The response in progress ended (done, cancelled or rejected): start the next queued one.
+    private func responseFinished() {
+        let next: [String: Any]? = lock.withLock {
+            guard !queuedResponses.isEmpty else { responseActive = false; return nil }
+            return tagged(queuedResponses.removeFirst())
+        }
+        if let next { enqueue(next) }
+    }
+
+    /// Give a response.create its own event_id (call with the lock held).
+    private func tagged(_ create: [String: Any]) -> [String: Any] {
+        createSeq += 1
+        let id = "upd_resp_\(createSeq)"
+        createEventIDs.insert(id)
+        var c = create; c["event_id"] = id
+        return c
+    }
 
     public func setTurnFrameSource(_ source: TurnFrameSource?) { turnFrames.setSource(source) }
 
     /// The user's audio turn is committed: attach the screen if it changed, then ask for the reply.
     /// Order on the socket is image item → response.create, so the reply already sees the frame.
     private func respondToCommittedTurn() async {
-        if let tf = await turnFrames.take() {
+        let generation = lock.withLock { turnGeneration }
+        let tf = await turnFrames.take()
+        // The user started talking again (or we interrupted) while the frame was fetched: that utterance's own
+        // commit will respond; answering this one now would talk over it.
+        guard lock.withLock({ turnGeneration == generation }) else { return }
+        if let tf {
             let id: String = lock.withLock { turnImageSeq += 1; return "upd_turn_\(turnImageSeq)" }
             enqueue(["type": "conversation.item.create", "item": ["id": id, "type": "message", "role": "user", "content": [
                 ["type": "input_text", "text": tf.note],
@@ -149,8 +204,9 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
                 return Array(turnImageIDs.prefix(drop))
             }
             for old in stale { enqueue(["type": "conversation.item.delete", "item_id": old]) }
+            tf.delivered()
         }
-        enqueue(["type": "response.create"])
+        requestResponse(["type": "response.create"], userTurn: true)
     }
 
     public func close() async {
@@ -176,6 +232,9 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
         guard let e = JSONText.decode(s), let type = e["type"] as? String else { return }
         switch type {
         case "input_audio_buffer.speech_started":
+            // The server cancels the response in progress itself (interrupt_response); queued notices and
+            // follow-ups would talk over the user, so drop them. Their items stay in the conversation.
+            lock.withLock { turnGeneration += 1; queuedResponses.removeAll() }
             cont.yield(.userStartedSpeaking)
             cont.yield(.stopPlayback)   // barge-in: flush local playback immediately
         case "input_audio_buffer.speech_stopped":
@@ -196,10 +255,18 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
         case "response.function_call_arguments.done":
             guard let callID = e["call_id"] as? String, lock.withLock({ seenCallIDs.insert(callID).inserted }) else { return }
             cont.yield(.toolCall(callID: callID, name: e["name"] as? String ?? "", argumentsJSON: e["arguments"] as? String ?? "{}"))
+        case "response.created":
+            lock.withLock { responseActive = true }
         case "response.done":
+            responseFinished()
             cont.yield(.assistantTurnDone)
         case "error":
             let err = e["error"] as? [String: Any] ?? [:]
+            // A rejected response.create never produces response.done; free the gate for exactly that request.
+            if let eid = err["event_id"] as? String, lock.withLock({ createEventIDs.remove(eid) != nil }),
+               (err["code"] as? String) != "conversation_already_has_active_response" {
+                responseFinished()
+            }
             cont.yield(.error("\(err["code"] ?? err["type"] ?? "error"): \(err["message"] ?? "")"))
         default:
             break

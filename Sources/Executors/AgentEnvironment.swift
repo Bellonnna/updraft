@@ -40,10 +40,26 @@ public enum AgentEnvironment {
 
     /// The app's environment with the login-shell PATH, for spawning agents.
     public static func environment(extra: [String: String] = [:]) -> [String: String] {
-        var env = ProcessInfo.processInfo.environment
+        var env = withoutHostAgentSession(ProcessInfo.processInfo.environment)
         env["PATH"] = path
         for (k, v) in extra { env[k] = v }
         return env
+    }
+
+    /// When Updraft itself was started from inside a Claude Code session (a terminal tab in the desktop app, a dev run),
+    /// that session's variables leak into every child. They point a nested Claude Code at the host's private
+    /// endpoint and auth, which fails ("Authentication required"). Drop them; the user's own keys stay.
+    static func withoutHostAgentSession(_ env: [String: String]) -> [String: String] {
+        guard env["CLAUDECODE"] != nil || env["CLAUDE_CODE_ENTRYPOINT"] != nil else { return env }
+        // The host names the variable that carries its own auth token; that one goes too, or the nested agent
+        // would send the host's token to the default endpoint instead of using the user's login.
+        let hostAuth = env["CLAUDE_CODE_HOST_AUTH_ENV_VAR"]
+        return env.filter { k, _ in
+            !(k == "CLAUDECODE" || k.hasPrefix("CLAUDE_CODE_") || k.hasPrefix("CLAUDE_AGENT_SDK_")
+              || k == "CLAUDE_PID" || k == "CLAUDE_EFFORT" || k == "ANTHROPIC_BASE_URL" || k == hostAuth
+              || (k.hasPrefix("ANTHROPIC_DEFAULT_") && k.hasSuffix("_MODEL"))
+              || (k.hasPrefix("USE_") && k.hasSuffix("_OAUTH")))
+        }
     }
 
     private final class Cache: @unchecked Sendable {

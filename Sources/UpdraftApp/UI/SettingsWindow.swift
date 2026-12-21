@@ -160,13 +160,23 @@ final class SettingsModel {
         let id: String, name: String, account: String, installed: Bool, install: String
     }
 
-    /// Codex and Claude Code have dedicated adapters; everything else speaks ACP.
+    /// Claude Code runs through its ACP adapter when installed (approvals reach our card); otherwise through
+    /// `claude -p`, which can't ask, so the row says how to get approvals.
+    nonisolated static func claudeCodeChoice() -> ExecutorChoice {
+        let viaACP = AgentEnvironment.which(ACPCatalog.claudeCode.binaries) != nil
+        let cli = ClaudeCodeExecutor.resolvePath() != nil
+        let account = viaACP || !cli ? "Claude 订阅或 Anthropic API Key"
+            : "Claude 订阅；装 claude-agent-acp 后才能弹出确认"
+        return .init(id: "claude-code", name: "Claude Code", account: account, installed: viaACP || cli,
+                     install: viaACP || cli ? ACPCatalog.claudeCode.install : "npm i -g @anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp")
+    }
+
+    /// Codex has a dedicated adapter; Claude Code prefers its ACP adapter; everything else speaks ACP.
     nonisolated static func detectExecutors() -> [ExecutorChoice] {
         var out: [ExecutorChoice] = [
             .init(id: "codex", name: "Codex", account: "ChatGPT 订阅；能操作界面",
                   installed: CodexAppServerExecutor.resolvePath() != nil, install: "安装 ChatGPT 桌面版，或 npm i -g @openai/codex"),
-            .init(id: "claude-code", name: "Claude Code", account: "Claude 订阅或 Anthropic API Key",
-                  installed: ClaudeCodeExecutor.resolvePath() != nil, install: "npm i -g @anthropic-ai/claude-code"),
+            claudeCodeChoice(),
         ]
         out += ACPCatalog.all.map {
             .init(id: $0.id, name: $0.name, account: $0.account, installed: AgentEnvironment.which($0.binaries) != nil, install: $0.install)
@@ -399,7 +409,7 @@ private struct ExecutorPane: View {
                 FooterNote("任何支持 Agent Client Protocol（ACP）的工具都能接入：填它启动 ACP 服务的命令")
             }
             Section {
-                Text("执行器沿用你在它自己那里的设置，比如你已经允许 Codex 访问的文件夹。超出范围的操作会弹出确认卡片，只有你点了才会执行。Claude Code 在后台没法弹出确认，超出它已允许范围的操作会被跳过")
+                Text("执行器沿用你在它自己那里的设置，比如你已经允许 Codex 访问的文件夹。超出范围的操作会弹出确认卡片，只有你点了才会执行。Claude Code 需要另装 claude-agent-acp（npm i -g @agentclientprotocol/claude-agent-acp）才能弹出确认，没装时超出它已允许范围的操作会被跳过")
                     .font(.dsCallout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } header: {
                 Text("权限")

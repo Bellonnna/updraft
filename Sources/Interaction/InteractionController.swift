@@ -465,11 +465,14 @@ public actor InteractionController {
         let sig = await vision.screenSignature()
         if let sig, let seen = seenSignature, !Self.visiblyChanged(seen, sig) { return nil }
         guard let shot = try? await vision.look(.focus) else { return nil }
-        seenSignature = sig
-        lastLookAt = Date()
+        // No side effects here: the frame may still be dropped. lastLookAt stays untouched so a deixis crop or
+        // the model's own look_screen right after isn't rate-limited by a frame it may not have.
         return TurnFrame(frame: shot.frame,
-                         note: "（用户说完话时的屏幕，系统自动附上：\(shot.note)，shot_id=\(shot.id)。画面已在对话里，不用再 look_screen）")
+                         note: "（用户说完话时的屏幕，系统自动附上：\(shot.note)，shot_id=\(shot.id)。画面已在对话里，不用再 look_screen）",
+                         delivered: { [weak self] in Task { await self?.markSeen(sig) } })
     }
+
+    private func markSeen(_ sig: [UInt8]?) { if let sig { seenSignature = sig } }
 
     /// True when enough of the 32×32 luminance grid moved to matter (a scrolled page, a new window, a changed panel).
     /// Cursor blinks and clock ticks stay under the bar.

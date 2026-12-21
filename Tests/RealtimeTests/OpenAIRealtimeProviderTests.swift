@@ -59,8 +59,11 @@ final class OpenAIRealtimeProviderTests: XCTestCase {
 
     // MARK: Turn frames
 
-    private func connected(_ ws: FakeWS, source: TurnFrameSource?) async throws -> OpenAIRealtimeProvider {
-        let p = OpenAIRealtimeProvider(options: .init(apiKey: "sk"), connectionFactory: { _ in ws })
+    /// A generous frame deadline keeps these tests independent of machine load; only the slow-frame test uses
+    /// the real 300 ms.
+    private func connected(_ ws: FakeWS, source: TurnFrameSource?, deadline: Duration = .seconds(5)) async throws -> OpenAIRealtimeProvider {
+        var o = OpenAIRealtimeProvider.Options(apiKey: "sk"); o.turnFrameDeadline = deadline
+        let p = OpenAIRealtimeProvider(options: o, connectionFactory: { _ in ws })
         p.setTurnFrameSource(source)
         try await p.connect(RealtimeSessionConfig(instructions: "hi", tools: []))
         return p
@@ -71,7 +74,7 @@ final class OpenAIRealtimeProviderTests: XCTestCase {
                                          note: "（自动附上）")
 
     private func waitForSent(_ ws: FakeWS, type: String, count: Int = 1) async {
-        for _ in 0..<100 where ws.sentJSON.filter({ $0["type"] as? String == type }).count < count {
+        for _ in 0..<500 where ws.sentJSON.filter({ $0["type"] as? String == type }).count < count {
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
     }
@@ -114,11 +117,14 @@ final class OpenAIRealtimeProviderTests: XCTestCase {
 
     func testSlowFrameIsDroppedNotWaitedFor() async throws {
         let ws = FakeWS()
-        _ = try await connected(ws, source: { try? await Task.sleep(nanoseconds: 3_000_000_000); return Self.frame })
+        _ = try await connected(ws, source: { try? await Task.sleep(nanoseconds: 10_000_000_000); return Self.frame },
+                                deadline: .milliseconds(300))
         let t0 = Date()
         ws.pushJSON(["type": "input_audio_buffer.committed"])
-        await waitForSent(ws, type: "response.create")
-        XCTAssertLessThan(Date().timeIntervalSince(t0), 1.0)
+        for _ in 0..<500 where !ws.sentJSON.contains(where: { $0["type"] as? String == "response.create" }) {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 4.0, "answered after the deadline, not after the 10 s capture")
         XCTAssertFalse(ws.sentJSON.contains { $0["type"] as? String == "conversation.item.create" })
     }
 
@@ -128,8 +134,80 @@ final class OpenAIRealtimeProviderTests: XCTestCase {
         for i in 1...3 {
             ws.pushJSON(["type": "input_audio_buffer.committed"])
             await waitForSent(ws, type: "response.create", count: i)
+            ws.pushJSON(["type": "response.done"])
         }
         let deletes = ws.sentJSON.filter { $0["type"] as? String == "conversation.item.delete" }
         XCTAssertEqual(deletes.compactMap { $0["item_id"] as? String }, ["upd_turn_1"])
     }
+
+    // MARK: Response gate
+
+    private func creates(_ ws: FakeWS) -> [[String: Any]] { ws.sentJSON.filter { $0["type"] as? String == "response.create" } }
+
+    func testNoticeDuringActiveResponseWaitsForDone() async throws {
+        let ws = FakeWS()
+        let p = try await connected(ws, source: nil)
+        ws.pushJSON(["type": "input_audio_buffer.committed"])
+        await waitForSent(ws, type: "response.create")
+        await p.injectNotice("任务完成", priority: .normal)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(creates(ws).count, 1, "second response.create must wait")
+        ws.pushJSON(["type": "response.done"])
+        await waitForSent(ws, type: "response.create", count: 2)
+        XCTAssertEqual(creates(ws).count, 2)
+    }
+
+    func testUserTurnPreemptsNoticeInProgress() async throws {
+        let ws = FakeWS()
+        let p = try await connected(ws, source: nil)
+        await p.injectNotice("任务完成", priority: .normal)
+        await waitForSent(ws, type: "response.create")
+        ws.pushJSON(["type": "input_audio_buffer.committed"])
+        await waitForSent(ws, type: "response.cancel")
+        XCTAssertEqual(creates(ws).count, 1)
+        ws.pushJSON(["type": "response.done"])          // the cancelled notice ends
+        await waitForSent(ws, type: "response.create", count: 2)
+        XCTAssertNil((creates(ws).last?["response"] as? [String: Any])?["instructions"], "the user's turn, not the notice")
+    }
+
+    func testBargeInDuringFrameFetchDropsStaleTurn() async throws {
+        let ws = FakeWS()
+        _ = try await connected(ws, source: { try? await Task.sleep(nanoseconds: 150_000_000); return Self.frame })
+        ws.pushJSON(["type": "input_audio_buffer.committed"])
+        try await Task.sleep(nanoseconds: 30_000_000)
+        ws.pushJSON(["type": "input_audio_buffer.speech_started"])   // user talks again mid-fetch
+        try await Task.sleep(nanoseconds: 400_000_000)
+        XCTAssertTrue(creates(ws).isEmpty)
+        XCTAssertFalse(ws.sentJSON.contains { $0["type"] as? String == "conversation.item.create" })
+    }
+
+    func testRejectedCreateFreesTheGate() async throws {
+        let ws = FakeWS()
+        let p = try await connected(ws, source: nil)
+        ws.pushJSON(["type": "input_audio_buffer.committed"])
+        await waitForSent(ws, type: "response.create")
+        let eid = creates(ws).first?["event_id"] as? String
+        XCTAssertNotNil(eid)
+        ws.pushJSON(["type": "error", "error": ["type": "invalid_request_error", "code": "x", "message": "bad", "event_id": eid!]])
+        try await Task.sleep(nanoseconds: 50_000_000)
+        await p.injectNotice("任务完成", priority: .normal)
+        await waitForSent(ws, type: "response.create", count: 2)
+        XCTAssertEqual(creates(ws).count, 2)
+    }
+
+    func testFrameCountsAsSeenOnlyWhenSent() async throws {
+        let ws = FakeWS()
+        let flag = SeenFlag()
+        let shot = TurnFrame(frame: Self.frame.frame, note: "n", delivered: { flag.set() })
+        _ = try await connected(ws, source: { shot })
+        ws.pushJSON(["type": "input_audio_buffer.committed"])
+        await waitForSent(ws, type: "response.create")
+        XCTAssertTrue(flag.value)
+    }
+}
+
+private final class SeenFlag: @unchecked Sendable {
+    private let lock = NSLock(); private var v = false
+    func set() { lock.withLock { v = true } }
+    var value: Bool { lock.withLock { v } }
 }

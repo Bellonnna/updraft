@@ -97,4 +97,21 @@ final class ACPExecutorTests: XCTestCase {
         XCTAssertEqual(Set(ACPCatalog.all.map(\.id)).count, ACPCatalog.all.count)
         XCTAssertEqual(ACPCatalog.custom(commandLine: "npx foo-acp --x")?.args, ["foo-acp", "--x"])
     }
+
+    func testHostClaudeSessionVariablesAreDropped() {
+        let inherited = ["CLAUDECODE": "1", "CLAUDE_CODE_ENTRYPOINT": "desktop", "ANTHROPIC_BASE_URL": "http://host",
+                         "ANTHROPIC_DEFAULT_OPUS_MODEL": "x", "ANTHROPIC_API_KEY": "user-key", "HOME": "/Users/me",
+                         "CLAUDE_CODE_HOST_AUTH_ENV_VAR": "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN": "host-token",
+                         "USE_STAGING_OAUTH": "1"]
+        let env = AgentEnvironment.withoutHostAgentSession(inherited)
+        XCTAssertEqual(Set(env.keys), ["ANTHROPIC_API_KEY", "HOME"])
+        // Outside a host session nothing is touched (a user's own ANTHROPIC_BASE_URL stays).
+        XCTAssertEqual(AgentEnvironment.withoutHostAgentSession(["ANTHROPIC_BASE_URL": "u"]), ["ANTHROPIC_BASE_URL": "u"])
+    }
+
+    func testClaudeCodeACPAgent() {
+        XCTAssertEqual(ACPCatalog.claudeCode.id, "claude-code")
+        XCTAssertEqual(ACPCatalog.claudeCode.binaries, ["claude-agent-acp"])
+        XCTAssertFalse(ACPCatalog.all.contains { $0.id == "claude-code" })   // not listed twice in settings
+    }
 }
