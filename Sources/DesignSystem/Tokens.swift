@@ -18,9 +18,10 @@ public enum DS {
 
     // MARK: Radius (always continuous curvature)
     public enum Radius {
-        public static let control: CGFloat = 6
-        public static let card: CGFloat = 12
-        public static let window: CGFloat = 16
+        public static let control: CGFloat = 8
+        public static let card: CGFloat = 16
+        public static let toast: CGFloat = 14
+        public static let window: CGFloat = 18
     }
 
     // MARK: Type
@@ -39,35 +40,55 @@ public enum DS {
         public static var clear: NSColor { .clear }
         public static var white: NSColor { .white }
         public static var surface: NSColor { .windowBackgroundColor }
+        /// System accent. v2: not used for primary actions (those use `ink`); only for system controls.
         public static var accent: NSColor { .controlAccentColor }
-        /// Neutral button fill on HUD/card materials (secondary actions such as 拒绝).
+        /// Primary action fill: near-black in light, near-white in dark. Replaces system blue on primary buttons.
+        public static var ink: NSColor { dynamic(light: 0x1D1D1F, dark: 0xF2F2F4) }
+        /// Text/glyph on `ink`.
+        public static var onInk: NSColor { dynamic(light: 0xFFFFFF, dark: 0x1D1D1F) }
+        /// Neutral button fill on glass (secondary actions such as 拒绝, the HUD stop button).
         public static var secondaryFill: NSColor { NSColor.labelColor.withAlphaComponent(0.09) }
-        public static var stopBackground: NSColor { danger.withAlphaComponent(0.15) }
+        /// Hovered `secondaryFill`.
+        public static var secondaryFillHover: NSColor { NSColor.labelColor.withAlphaComponent(0.13) }
+        public static func hovered(_ color: NSColor) -> NSColor {
+            color.blended(withFraction: 0.04, of: .black) ?? color
+        }
+        public static var stopBackground: NSColor { secondaryFill }
+        /// 0.5 pt inner stroke that keeps glass from dissolving on white.
+        public static var glassStroke: NSColor { dynamicAlpha(light: (0x000000, 0.06), dark: (0xFFFFFF, 0.14)) }
+        /// 1 pt top highlight on glass.
+        public static var glassHighlight: NSColor { dynamicAlpha(light: (0xFFFFFF, 0.50), dark: (0xFFFFFF, 0.10)) }
         public static var highlight: NSColor { brand.withAlphaComponent(0.14) }
         public static var cursorTail: NSColor { brand.withAlphaComponent(0.70) }
         public static var gallery: NSColor { dynamic(light: 0xECECEC, dark: 0x1E1E1E) }
-        /// Updraft teal: only for "Updraft is acting" signals (agent cursor, screen glow, listening).
-        public static var brand: NSColor { dynamic(light: 0x0FA3A0, dark: 0x3BE0D2) }
-        public static var brandInk: NSColor { NSColor(hex: 0x062A30) }
+        /// Updraft teal, muted (v2): only for "Updraft is acting" signals (agent cursor, screen glow, level meter).
+        public static var brand: NSColor { dynamic(light: 0x2E8C87, dark: 0x7FCFC7) }
+        public static var brandInk: NSColor { NSColor(hex: 0x0E2A2C) }
         public static var textPrimary: NSColor { NSColor.labelColor }
         public static var textSecondary: NSColor { NSColor.secondaryLabelColor }
         public static var separator: NSColor { NSColor.separatorColor }
-        public static var danger: NSColor { NSColor.systemRed }
-        public static var warning: NSColor { NSColor.systemOrange }
-        public static var success: NSColor { NSColor.systemGreen }
+        /// Outcome colors, muted (v2). Icons only; never as a large fill except the high-risk 允许 button.
+        public static var danger: NSColor { dynamic(light: 0xC4463D, dark: 0xE5776E) }
+        public static var warning: NSColor { dynamic(light: 0xB0761C, dark: 0xE3AC57) }
+        public static var success: NSColor { dynamic(light: 0x3E8A58, dark: 0x7DC495) }
 
+        /// v2: monochrome except "doing something" (brand).
         public enum Status {
-            public static var standby: NSColor { NSColor.systemGray }
+            public static var standby: NSColor { textSecondary }
             public static var listening: NSColor { brand }
-            public static var thinking: NSColor { NSColor.systemIndigo }
+            public static var thinking: NSColor { textSecondary }
             public static var speaking: NSColor { brand }
-            public static var acting: NSColor { NSColor.systemBlue }
+            public static var acting: NSColor { brand }
         }
 
         static func dynamic(light: UInt32, dark: UInt32) -> NSColor {
+            dynamicAlpha(light: (light, 1), dark: (dark, 1))
+        }
+
+        static func dynamicAlpha(light: (UInt32, CGFloat), dark: (UInt32, CGFloat)) -> NSColor {
             NSColor(name: nil) { appearance in
                 appearance.bestMatch(from: [.darkAqua, .vibrantDark, .accessibilityHighContrastDarkAqua]) != nil
-                    ? NSColor(hex: dark) : NSColor(hex: light)
+                    ? NSColor(hex: dark.0, alpha: dark.1) : NSColor(hex: light.0, alpha: light.1)
             }
         }
     }
@@ -82,8 +103,9 @@ public enum DS {
     // MARK: Shadow (only for panels floating above other apps)
     public struct Shadow: Sendable {
         public let opacity: Float, radius: CGFloat, offsetY: CGFloat
-        public static let float = Shadow(opacity: 0.18, radius: 16, offsetY: -4)
-        public static let lift = Shadow(opacity: 0.28, radius: 28, offsetY: -10)
+        /// Large and faint: hovering above the desktop, not a dark rim.
+        public static let float = Shadow(opacity: 0.12, radius: 24, offsetY: -6)
+        public static let lift = Shadow(opacity: 0.18, radius: 40, offsetY: -14)
         public func apply(to layer: CALayer) {
             layer.shadowColor = NSColor.black.cgColor
             layer.shadowOpacity = opacity
@@ -104,8 +126,28 @@ public enum DS {
         /// Spring for cursor flight and HUD resizing.
         public static let springResponse: Double = 0.30
         public static let springDamping: Double = 0.86
-        /// Appear: opacity 0→1 with scale 0.96→1. Disappear: opacity only.
-        public static let appearScale: CGFloat = 0.96
+        /// Disappear is quicker than appear (easeIn).
+        public static let exit: TimeInterval = 0.16
+        /// HUD width morph, button release.
+        public static let snappy = (response: 0.28, damping: 0.90)
+        /// Toast / approval card entrance.
+        public static let gentle = (response: 0.42, damping: 0.88)
+        /// Delay between elements inside a card as it appears.
+        public static let stagger: TimeInterval = 0.03
+        /// Appear: opacity 0→1, scale 0.97→1, drop 6 pt, blur 6→0 (gentle). Disappear: opacity, scale 1→0.98 (exit).
+        public static let appearScale: CGFloat = 0.97
+        public static let exitScale: CGFloat = 0.98
+        public static let appearDrop: CGFloat = 6
+        public static let appearBlur: CGFloat = 6
+        /// HUD label cross-fade travel.
+        public static let labelTravel: CGFloat = 4
+        /// Level meter: rise fast, fall slow.
+        public static let meterAttack: TimeInterval = 0.05
+        public static let meterRelease: TimeInterval = 0.25
+        /// Thinking dot: opacity breathing 1 ↔ 0.4.
+        public static let thinkingPeriod: TimeInterval = 1.6
+        public static let thinkingOpacity: Float = 0.4
+        public static let hover: TimeInterval = 0.12
         @MainActor public static var reduced: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
         @MainActor public static var reduceTransparency: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency }
 
@@ -115,6 +157,15 @@ public enum DS {
             a.mass = 1
             a.stiffness = pow(2 * .pi / springResponse, 2)
             a.damping = 4 * .pi * springDamping / springResponse
+            a.duration = a.settlingDuration
+            return a
+        }
+
+        public static func spring(keyPath: String, response: Double, damping: Double) -> CASpringAnimation {
+            let a = CASpringAnimation(keyPath: keyPath)
+            a.mass = 1
+            a.stiffness = pow(2 * .pi / response, 2)
+            a.damping = 4 * .pi * damping / response
             a.duration = a.settlingDuration
             return a
         }

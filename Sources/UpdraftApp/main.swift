@@ -67,6 +67,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
+        // Design review: glass surfaces on a real screen over a system wallpaper, captured to PNG, then exit.
+        if let i = CommandLine.arguments.firstIndex(of: "--glass-preview") {
+            let dir = CommandLine.arguments.dropFirst(i + 1).first.map { URL(fileURLWithPath: $0) }
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Updraft/glass")
+            Task { @MainActor in
+                let files = await GlassPreview.run(dir: dir)
+                AppLog(name: "glass-preview", truncate: false).write("\(files.count) 张：\(dir.path)")
+                NSApp.terminate(nil)
+            }
+            return
+        }
         if let i = CommandLine.arguments.firstIndex(of: "--exec") {
             runBundledTool(Array(CommandLine.arguments[(i + 1)...]))
             return

@@ -4,6 +4,55 @@ import XCTest
 @testable import Overlay
 
 final class GalleryTests: XCTestCase {
+    @MainActor
+    func testCardTransitionsRespectMotionPreference() async throws {
+        _ = NSApplication.shared
+        let card = ApprovalCard(.init(title: "请求打开", detail: "查看文档", source: "Codex", targets: ["文档"]))
+        card.frame = CGRect(origin: .zero, size: card.cardSize)
+        card.layoutSubtreeIfNeeded()
+        card.appear()
+        let layer = try XCTUnwrap(card.layer)
+        XCTAssertNotNil(layer.animation(forKey: "appear"))
+        for key in ["scale", "drop", "blur"] {
+            XCTAssertEqual(layer.animation(forKey: key) == nil, DS.Motion.reduced)
+        }
+        let times = card.entranceRows.compactMap { $0.layer?.animation(forKey: "stagger")?.beginTime }
+        XCTAssertEqual(times.count, DS.Motion.reduced ? 0 : 4)
+        for (a, b) in zip(times, times.dropFirst()) { XCTAssertGreaterThan(b, a) }
+        card.disappear()
+        let exit = try XCTUnwrap(layer.animation(forKey: "dismiss") as? CAAnimationGroup)
+        XCTAssertEqual(exit.duration, DS.Motion.exit)
+        XCTAssertEqual(exit.animations?.count, DS.Motion.reduced ? 1 : 2)
+    }
+
+    func testPreviewFitsSmallSecondaryScreenWithoutOverlap() {
+        let area = CGRect(x: -800, y: -100, width: 800, height: 400)
+        let columns = [(5, 180, 36), (4, 420, 72), (2, 380, 180), (3, 48, 48)]
+            .map { Array(repeating: CGSize(width: $0.1, height: $0.2), count: $0.0) }
+        let frames = OverlayGallery.previewFrames(columns, in: area)
+        XCTAssertEqual(frames.count, 14)
+        for (index, frame) in frames.enumerated() {
+            XCTAssertTrue(area.contains(frame))
+            XCTAssertFalse(frames.prefix(index).contains { $0.intersects(frame) })
+        }
+        let grid = frames.reduce(CGRect.null) { $0.union($1) }
+        XCTAssertEqual(grid.midX, area.midX, accuracy: 1)
+        XCTAssertEqual(grid.midY, area.midY, accuracy: 1)
+    }
+
+    @MainActor
+    func testToastIconIsCenteredOnFirstLine() async throws {
+        _ = NSApplication.shared
+        let card = ToastCard("第一行\n第二行\n第三行", kind: .warning)
+        card.frame = CGRect(origin: .zero, size: card.cardSize)
+        card.layoutSubtreeIfNeeded()
+        let icon = try XCTUnwrap(card.icon)
+        let label = card.label.frame
+        XCTAssertGreaterThan(label.height, DS.Space.l * 2)
+        let firstCenter = card.content.isFlipped ? label.minY + label.height / 6 : label.maxY - label.height / 6
+        XCTAssertEqual(icon.frame.midY, firstCenter, accuracy: 1)
+    }
+
     func testReducedMotionLandsImmediately() {
         var cursor = AgentCursor()
         let screen = CGRect(x: 0, y: 0, width: 200, height: 200)

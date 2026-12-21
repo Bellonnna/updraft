@@ -65,6 +65,7 @@ private final class Windows {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         for canvas in canvases { canvas.orderOut(nil) }
+        hud?.stopMotion()
         hud?.orderOut(nil)
     }
 }
@@ -144,7 +145,7 @@ public final class OverlayController: NSObject {
         let primary = layout.quartzToAppKit(layout.primary.frame)
         let visible = NSScreen.screens.first { $0.frame == primary }?.visibleFrame ?? primary
         hud.place(in: visible)
-        hud.orderFrontRegardless()
+        hud.showHUD()
     }
 
     public func show(_ a: OverlayAnnotation, duration: TimeInterval = DS.Motion.annotation) {

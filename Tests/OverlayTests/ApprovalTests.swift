@@ -5,6 +5,28 @@ import XCTest
 
 @MainActor
 final class ApprovalTests: XCTestCase {
+    func testApprovalColorsInBothAppearances() async throws {
+        _ = NSApplication.shared
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            let appearance = try XCTUnwrap(NSAppearance(named: name))
+            appearance.performAsCurrentDrawingAppearance {
+                let allow = ApprovalButton(allow: true, high: false)
+                let high = ApprovalButton(allow: true, high: true)
+                let deny = ApprovalButton(allow: false, high: false)
+                for button in [allow, high, deny] { button.appearance = appearance }
+                XCTAssertEqual(allow.layer?.backgroundColor, DS.Color.ink.cgColor)
+                let titleColor = allow.attributedTitle.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+                XCTAssertEqual(titleColor?.cgColor, DS.Color.onInk.cgColor)
+                XCTAssertEqual(high.layer?.backgroundColor, DS.Color.danger.cgColor)
+                XCTAssertEqual(deny.layer?.backgroundColor, DS.Color.secondaryFill.cgColor)
+                deny.updateHover(true)
+                XCTAssertEqual(deny.layer?.backgroundColor, DS.Color.secondaryFillHover.cgColor)
+                allow.updateHover(true)
+                XCTAssertEqual(allow.layer?.backgroundColor, DS.Color.hovered(DS.Color.ink).cgColor)
+            }
+        }
+    }
+
     func testOnlyPhysicalMouseCanPress() {
         let own = Int64(getpid())
         for input in [ApprovalGate.Input.accessibility, .keyboard, .mouse(pid: nil),

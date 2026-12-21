@@ -1,8 +1,39 @@
+import AppKit
 import DesignSystem
 import XCTest
 @testable import Overlay
 
 final class HUDTests: XCTestCase {
+    @MainActor
+    func testStopOnlyUsesDangerWhileHovered() async {
+        _ = NSApplication.shared
+        let hud = HUDView()
+        hud.update(.listening, count: 0)
+        let stop = hud.button
+        XCTAssertEqual(stop.contentTintColor?.cgColor, DS.Color.textSecondary.cgColor)
+        XCTAssertNotEqual(stop.contentTintColor?.cgColor, DS.Color.danger.cgColor)
+        stop.updateHover(true)
+        XCTAssertEqual(stop.contentTintColor?.cgColor, DS.Color.danger.cgColor)
+        stop.updateHover(false)
+        XCTAssertEqual(stop.contentTintColor?.cgColor, DS.Color.textSecondary.cgColor)
+    }
+
+    func testMeterRateIndependentReleaseAndBreathing() {
+        var meter = MeterEnvelope()
+        meter.advance(to: 1, elapsed: DS.Motion.meterAttack)
+        XCTAssertGreaterThan(meter.value, 0.9)
+        var subdivided = MeterEnvelope()
+        for _ in 0..<4 { subdivided.advance(to: 1, elapsed: DS.Motion.meterAttack / 4) }
+        XCTAssertEqual(meter.value, subdivided.value, accuracy: 0.0001)
+        meter.advance(to: 0, elapsed: DS.Motion.meterAttack)
+        XCTAssertGreaterThan(meter.value, 0.5)
+        let quiet = MeterEnvelope()
+        XCTAssertEqual(quiet.height(index: 0, phase: .pi / 2, reduced: true), DS.Space.xs)
+        XCTAssertGreaterThan(quiet.height(index: 0, phase: .pi / 2, reduced: false), DS.Space.xs)
+        XCTAssertNotEqual(quiet.height(index: 0, phase: 0, reduced: false),
+                          quiet.height(index: 1, phase: 0, reduced: false))
+    }
+
     func testStandbyHoverAndActiveTransitions() {
         var state = HUDState()
         XCTAssertTrue(state.collapsed)

@@ -235,10 +235,14 @@ struct StatusBadge: View {
     let text: String
     let ok: Bool
     var body: some View {
-        Label(text, systemImage: ok ? "checkmark.circle.fill" : "exclamationmark.circle")
-            .font(.dsCaption)
-            .labelStyle(.titleAndIcon)
-            .foregroundStyle(ok ? Color.green : Color.secondary)
+        // Spec 2.4: color only on the glyph; the text stays secondary.
+        HStack(spacing: DS.Space.xs) {
+            Image(systemName: ok ? "checkmark.circle" : "exclamationmark.circle")
+                .foregroundStyle(ok ? Color.dsSuccess : Color.secondary)
+            Text(text).foregroundStyle(.secondary)
+        }
+        .font(.dsCaption)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -251,7 +255,7 @@ private struct GeneralPane: View {
         Form {
             Section {
                 Toggle("登录时打开 Updraft", isOn: $model.launchAtLogin)
-                if let e = model.loginError { Text(e).font(.dsCaption).foregroundStyle(.red) }
+                if let e = model.loginError { Text(e).font(.dsCaption).foregroundStyle(Color.dsDanger) }
                 LabeledContent("唤醒") {
                     HStack(spacing: DS.Space.xs) {
                         KeyCap("⌃"); KeyCap("⌥"); KeyCap("Space")
@@ -358,7 +362,7 @@ struct ProviderRow: View {
             HStack(alignment: .center, spacing: DS.Space.m) {
                 Image(systemName: choice.symbol)
                     .font(.system(size: 20, weight: .regular))
-                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(selected ? Color.primary : Color.secondary)
                     .frame(width: DS.Space.xxl + DS.Space.xs)
                 VStack(alignment: .leading, spacing: DS.Space.xxs) {
                     Text(choice.title).font(.dsHeadline)
@@ -368,7 +372,8 @@ struct ProviderRow: View {
                 StatusBadge(text: choice.status, ok: choice.ready)
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 16))
-                    .foregroundStyle(selected ? Color.accentColor : Color.secondary.opacity(0.5))
+                    .foregroundStyle(selected ? Color.dsInk : Color.secondary.opacity(0.5))
+                    .contentTransition(.symbolEffect(.replace))
             }
             .contentShape(Rectangle())
             .padding(.vertical, DS.Space.xxs)
@@ -403,7 +408,12 @@ private struct ConnectionLabel: View {
         case .idle: EmptyView()
         case .testing: ProgressView().controlSize(.small)
         case .ok(let s): StatusBadge(text: s, ok: true)
-        case .failed(let s): Label(s, systemImage: "xmark.octagon.fill").font(.dsCaption).foregroundStyle(.red).lineLimit(2)
+        case .failed(let s):
+            HStack(alignment: .firstTextBaseline, spacing: DS.Space.xs) {
+                Image(systemName: "xmark.circle").foregroundStyle(Color.dsDanger)
+                Text(s).foregroundStyle(.secondary).lineLimit(2)
+            }
+            .font(.dsCaption)
         }
     }
 }

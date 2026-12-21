@@ -7,9 +7,9 @@ public enum ToastKind: String, CaseIterable, Sendable {
     var symbol: String {
         switch self {
         case .info: "info.circle"
-        case .success: "checkmark.circle.fill"
-        case .warning: "exclamationmark.triangle.fill"
-        case .error: "xmark.octagon.fill"
+        case .success: "checkmark.circle"
+        case .warning: "exclamationmark.triangle"
+        case .error: "xmark.circle"
         }
     }
 
@@ -47,10 +47,12 @@ struct ToastClock {
 @MainActor
 final class ToastCard: MaterialCard {
     let cardSize: CGSize
+    let label: NSTextField
+    private(set) var icon: NSImageView?
 
     // Annotation labels use the same surface and text metrics without a status icon.
     init(_ text: String, kind: ToastKind? = nil) {
-        let label = NSTextField(wrappingLabelWithString: text)
+        label = NSTextField(wrappingLabelWithString: text)
         label.font = DS.Font.callout
         label.textColor = DS.Color.textPrimary
         label.maximumNumberOfLines = DS.Toast.maxLines
@@ -65,30 +67,30 @@ final class ToastCard: MaterialCard {
         let line = ceil(NSLayoutManager().defaultLineHeight(for: DS.Font.callout))
         let height = min(line * CGFloat(DS.Toast.maxLines), ceil(label.intrinsicContentSize.height))
         cardSize = CGSize(width: width, height: max(DS.Space.l, height) + inset * 2)
-        super.init(material: DS.Material.hud)
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.spacing = DS.Space.s
-        row.alignment = .centerY
-        if let kind {
-            let icon = NSImageView()
-            icon.image = NSImage(systemSymbolName: kind.symbol, accessibilityDescription: kind.rawValue)
-            icon.symbolConfiguration = .init(pointSize: DS.Space.l, weight: .medium)
-            icon.contentTintColor = kind.color
-            row.addArrangedSubview(icon)
-            NSLayoutConstraint.activate([icon.widthAnchor.constraint(equalToConstant: DS.Space.l),
-                                         icon.heightAnchor.constraint(equalToConstant: DS.Space.l)])
-        }
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        row.addArrangedSubview(label)
-        row.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(row)
+        super.init(material: DS.Material.hud, radius: DS.Radius.toast)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(label)
         NSLayoutConstraint.activate([
-            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
-            row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset),
-            row.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset + iconWidth),
+            label.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
+            label.centerYAnchor.constraint(equalTo: content.centerYAnchor),
             label.heightAnchor.constraint(lessThanOrEqualToConstant: line * CGFloat(DS.Toast.maxLines))
         ])
+        if let kind {
+            let icon = NSImageView()
+            self.icon = icon
+            icon.image = NSImage(systemSymbolName: kind.symbol, accessibilityDescription: kind.rawValue)
+            icon.symbolConfiguration = .init(pointSize: DS.Space.l, weight: .regular)
+            icon.contentTintColor = kind.color
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(icon)
+            NSLayoutConstraint.activate([
+                icon.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
+                icon.centerYAnchor.constraint(equalTo: label.topAnchor, constant: line / 2),
+                icon.widthAnchor.constraint(equalToConstant: DS.Space.l),
+                icon.heightAnchor.constraint(equalToConstant: DS.Space.l)
+            ])
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("Programmatic toast") }

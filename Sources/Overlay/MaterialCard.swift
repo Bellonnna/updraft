@@ -1,63 +1,56 @@
 import AppKit
 import DesignSystem
 import QuartzCore
+import CoreImage
 
 @MainActor
 class MaterialCard: NSView {
-    private let effect = NSVisualEffectView()
+    private var surface: GlassSurface
+    private let fallback: NSVisualEffectView.Material
+    private var reduceTransparency = DS.Motion.reduceTransparency
+    // Keep constraints and control identity intact when the system replaces the glass.
+    let content = NSView()
     private var tracking: NSTrackingArea?
-    var radius: CGFloat { didSet { refreshSurface() } }
+    var radius: CGFloat {
+        get { surface.cornerRadius }
+        set { surface.cornerRadius = newValue }
+    }
+    var entranceRows: [NSView] { [] }
+    var elevation: DS.Shadow { self is ApprovalCard ? .lift : .float }
     var onHover: ((Bool) -> Void)? { didSet { updateTrackingAreas() } }
-    var flattened = false { didSet { refreshSurface() } }
 
     init(material: NSVisualEffectView.Material, radius: CGFloat = DS.Radius.card) {
-        self.radius = radius
+        fallback = material
+        surface = GlassSurface(cornerRadius: radius, fallback: material)
         super.init(frame: .zero)
         wantsLayer = true
-        effect.material = material
-        effect.blendingMode = .behindWindow
-        effect.state = .active
-        effect.wantsLayer = true
-        effect.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(effect)
-        NSLayoutConstraint.activate([
-            effect.leadingAnchor.constraint(equalTo: leadingAnchor),
-            effect.trailingAnchor.constraint(equalTo: trailingAnchor),
-            effect.topAnchor.constraint(equalTo: topAnchor),
-            effect.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
+        mount()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(refreshSurface),
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
-        refreshSurface()
     }
 
     required init?(coder: NSCoder) { fatalError("Programmatic card") }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        refreshSurface()
-    }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        refreshSurface()
+    private func mount() {
+        for (child, parent) in [(surface as NSView, self as NSView), (content, surface.content)] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            parent.addSubview(child)
+            NSLayoutConstraint.activate([
+                child.leadingAnchor.constraint(equalTo: parent.leadingAnchor),
+                child.trailingAnchor.constraint(equalTo: parent.trailingAnchor),
+                child.topAnchor.constraint(equalTo: parent.topAnchor),
+                child.bottomAnchor.constraint(equalTo: parent.bottomAnchor)
+            ])
+        }
     }
 
     @objc private func refreshSurface() {
-        guard let layer else { return }
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let opaque = flattened || DS.Motion.reduceTransparency
-            effect.isHidden = opaque
-            layer.backgroundColor = (opaque ? DS.Color.surface : DS.Color.clear).cgColor
-            layer.borderColor = DS.Color.separator.cgColor
-            layer.borderWidth = DS.Overlay.contrast / (window?.backingScaleFactor ?? DS.Overlay.scale)
-            layer.cornerCurve = radius == bounds.height / 2 ? .circular : .continuous
-            layer.cornerRadius = radius
-            layer.masksToBounds = true
-            effect.layer?.cornerCurve = layer.cornerCurve
-            effect.layer?.cornerRadius = radius
-            effect.layer?.masksToBounds = true
-        }
+        guard reduceTransparency != DS.Motion.reduceTransparency else { return }
+        reduceTransparency = DS.Motion.reduceTransparency
+        content.removeFromSuperview()
+        surface.removeFromSuperview()
+        surface = GlassSurface(cornerRadius: radius, fallback: fallback)
+        mount()
     }
 
     override func updateTrackingAreas() {
@@ -75,20 +68,60 @@ class MaterialCard: NSView {
 
     func appear() {
         guard let layer else { return }
+        let reduced = DS.Motion.reduced
+        let gentle = DS.Motion.gentle
+        func spring(_ property: String, from: CGFloat, to: CGFloat) -> CASpringAnimation {
+            let animation = DS.Motion.spring(keyPath: property, response: gentle.response, damping: gentle.damping)
+            animation.fromValue = from
+            animation.toValue = to
+            return animation
+        }
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = 0
         fade.toValue = 1
         fade.duration = DS.Motion.standard
         fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         layer.add(fade, forKey: "appear")
-        if !DS.Motion.reduced {
-            let scale = CABasicAnimation(keyPath: "transform.scale")
-            scale.fromValue = DS.Motion.appearScale
-            scale.toValue = 1
-            scale.duration = DS.Motion.standard
-            scale.timingFunction = fade.timingFunction
-            layer.add(scale, forKey: "scale")
+        guard !reduced else { return }
+        layer.add(spring("transform.scale", from: DS.Motion.appearScale, to: 1), forKey: "scale")
+        let drop = superview?.isFlipped == true ? -DS.Motion.appearDrop : DS.Motion.appearDrop
+        layer.add(spring("transform.translation.y", from: drop, to: 0), forKey: "drop")
+        if let blur = CIFilter(name: "CIGaussianBlur") {
+            blur.name = "entranceBlur"
+            blur.setValue(0, forKey: kCIInputRadiusKey)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.filters = [blur]
+            CATransaction.setCompletionBlock { [weak self] in
+                Task { @MainActor in self?.layer?.filters = nil }
+            }
+            layer.add(spring("filters.entranceBlur.inputRadius", from: DS.Motion.appearBlur, to: 0), forKey: "blur")
+            CATransaction.commit()
         }
+        for (index, view) in entranceRows.enumerated() {
+            view.wantsLayer = true
+            guard let row = view.layer else { continue }
+            fade.beginTime = row.convertTime(CACurrentMediaTime(), from: nil) + Double(index) * DS.Motion.stagger
+            fade.fillMode = .backwards
+            row.add(fade, forKey: "stagger")
+        }
+    }
+
+    func disappear() {
+        guard let layer else { return }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = layer.presentation()?.opacity ?? 1
+        fade.toValue = 0
+        let scale = CABasicAnimation(keyPath: "transform.scale")
+        scale.fromValue = 1
+        scale.toValue = DS.Motion.exitScale
+        let group = CAAnimationGroup()
+        group.animations = DS.Motion.reduced ? [fade] : [fade, scale]
+        group.duration = DS.Motion.exit
+        group.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        group.fillMode = .forwards
+        group.isRemovedOnCompletion = false
+        layer.add(group, forKey: "dismiss")
     }
 }
 
@@ -100,6 +133,7 @@ final class CardPanel: FloatingPanel {
 
     init() {
         super.init(rect: .zero, interactive: true)
+        hasShadow = false
         becomesKeyOnlyIfNeeded = true
     }
     required init?(coder: NSCoder) { fatalError("Programmatic panel") }
@@ -117,6 +151,7 @@ final class CardPanel: FloatingPanel {
             ignoresMouseEvents = false
             card.layoutSubtreeIfNeeded()
             orderFrontRegardless()
+            showShadow(for: card)
             card.appear()
         }
     }
@@ -124,21 +159,17 @@ final class CardPanel: FloatingPanel {
     func dismiss(animated: Bool) {
         dismissal?.cancel()
         ignoresMouseEvents = true
-        guard animated, isVisible, let card = contentView else { hide(); return }
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 1
-        fade.toValue = 0
-        fade.duration = DS.Motion.standard
-        fade.fillMode = .forwards
-        fade.isRemovedOnCompletion = false
-        card.layer?.add(fade, forKey: "dismiss")
+        guard animated, isVisible, let card = contentView as? MaterialCard else { hide(); return }
+        card.disappear()
+        fadeShadow()
         dismissal = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(DS.Motion.standard)) } catch { return }
+            do { try await Task.sleep(for: .seconds(DS.Motion.exit)) } catch { return }
             self?.hide()
         }
     }
 
     private func hide() {
+        removeShadow()
         orderOut(nil)
         contentView = nil
     }

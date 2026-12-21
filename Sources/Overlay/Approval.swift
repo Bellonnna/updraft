@@ -47,11 +47,12 @@ struct ApprovalGate {
 }
 
 @MainActor
-final class ApprovalButton: NSButton {
+final class ApprovalButton: HoverButton {
     private let hold: Bool
     private let primary: Bool
     private let ring = CAShapeLayer()
     private var gate = ApprovalGate()
+    private var feedback: Task<Void, Never>?
     var clicked: (() -> Void)?
 
     init(allow: Bool, high: Bool) {
@@ -70,13 +71,13 @@ final class ApprovalButton: NSButton {
         wantsLayer = true
         layer?.cornerRadius = DS.Radius.control
         layer?.cornerCurve = .continuous
+        let textColor = allow ? (high ? DS.Color.white : DS.Color.onInk) : DS.Color.textPrimary
         attributedTitle = NSAttributedString(string: title,
-            attributes: [.font: DS.Font.headline, .foregroundColor: allow ? DS.Color.white : DS.Color.textPrimary])
+            attributes: [.font: DS.Font.headline, .foregroundColor: textColor])
         heightAnchor.constraint(equalToConstant: DS.Space.xxl).isActive = true
-        refreshTint()
+        updateHover(false)
         widthAnchor.constraint(equalToConstant: DS.Space.xxxl * 2 + DS.Space.s).isActive = true
         if hold {
-            wantsLayer = true
             ring.strokeColor = DS.Color.white.cgColor
             ring.fillColor = DS.Color.clear.cgColor
             ring.lineWidth = DS.Space.xxs
@@ -89,16 +90,15 @@ final class ApprovalButton: NSButton {
     required init?(coder: NSCoder) { fatalError("Programmatic button") }
     override var alignmentRectInsets: NSEdgeInsets { .init() }
 
-    private func refreshTint() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = (primary ? (hold ? DS.Color.danger : DS.Color.accent) : DS.Color.secondaryFill).cgColor
+    override func updateHover(_ inside: Bool) {
+        if primary {
+            let base = hold ? DS.Color.danger : DS.Color.ink
+            setFill(inside ? DS.Color.hovered(base) : base, animated: window != nil)
+        } else {
+            setFill(inside ? DS.Color.secondaryFillHover : DS.Color.secondaryFill, animated: window != nil)
         }
     }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        refreshTint()
-    }
     override func highlight(_ flag: Bool) {
         super.highlight(flag)
         alphaValue = flag ? 0.78 : 1
@@ -125,16 +125,39 @@ final class ApprovalButton: NSButton {
         guard gate.began != nil else { return }
         highlight(true)
         guard hold else { return }
-        let r = DS.Radius.control
+        let r = DS.Space.m / 2
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ring.frame = bounds
         ring.path = CGPath(ellipseIn: CGRect(x: DS.Space.s, y: bounds.midY - r,
                                               width: r * 2, height: r * 2), transform: nil)
         ring.isHidden = false
-        let animation = CABasicAnimation(keyPath: "strokeEnd")
+        CATransaction.commit()
+        let animation = CABasicAnimation(keyPath: DS.Motion.reduced ? "opacity" : "strokeEnd")
         animation.fromValue = 0
         animation.toValue = 1
         animation.duration = DS.Approval.hold
-        animation.timingFunction = CAMediaTimingFunction(name: .linear)
+        animation.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         ring.add(animation, forKey: "hold")
+        // Give feedback while held, before the card can disappear on release.
+        // Only mouseUp can resolve the request.
+        feedback = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(DS.Approval.hold)) } catch { return }
+            guard let self, gate.began != nil, window?.isVisible == true else { return }
+            completeHold()
+        }
+    }
+
+    private func completeHold() {
+        feedback?.cancel()
+        feedback = nil
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        guard !DS.Motion.reduced else { return }
+        let spring = DS.Motion.spring(keyPath: "transform.scale", response: DS.Motion.snappy.response,
+                                     damping: DS.Motion.snappy.damping)
+        spring.fromValue = DS.Motion.appearScale
+        spring.toValue = 1
+        layer?.add(spring, forKey: "holdComplete")
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -145,11 +168,14 @@ final class ApprovalButton: NSButton {
 
     override func mouseUp(with event: NSEvent) {
         let accepted = gate.up(input(event, .leftMouseUp), inside: inside(event), now: event.timestamp, hold: hold)
+        if accepted, feedback != nil { completeHold() }
         reset()
         if accepted { clicked?() }
     }
 
     private func reset() {
+        feedback?.cancel()
+        feedback = nil
         gate.cancel()
         highlight(false)
         ring.removeAllAnimations()
@@ -167,6 +193,7 @@ final class ApprovalCard: MaterialCard {
     private var preview: NSTextField?
     private var full: NSScrollView?
     private let inset = DS.Space.l
+    override var entranceRows: [NSView] { column.arrangedSubviews.filter { !$0.isHidden } }
     var cardSize: CGSize {
         CGSize(width: DS.Approval.width, height: ceil(column.fittingSize.height) + inset * 2)
     }
@@ -178,10 +205,10 @@ final class ApprovalCard: MaterialCard {
         column.alignment = .leading
         column.spacing = DS.Space.m
         column.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(column)
+        content.addSubview(column)
         NSLayoutConstraint.activate([
-            column.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
-            column.topAnchor.constraint(equalTo: topAnchor, constant: inset),
+            column.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
+            column.topAnchor.constraint(equalTo: content.topAnchor, constant: inset),
             column.widthAnchor.constraint(equalToConstant: width)
         ])
 
@@ -206,18 +233,17 @@ final class ApprovalCard: MaterialCard {
         }
 
         let high = r.risk == .high
-        let symbol = high ? "exclamationmark.shield.fill" : "person.crop.circle"
+        let symbol = high ? "exclamationmark.shield" : "person.crop.circle"
         let image = NSImageView()
         image.image = NSImage(systemSymbolName: symbol, accessibilityDescription: r.source)
         image.symbolConfiguration = .init(pointSize: DS.Font.title.pointSize, weight: .medium)
-        image.contentTintColor = high ? DS.Color.danger : DS.Color.textSecondary
+        image.contentTintColor = DS.Color.textSecondary
         image.widthAnchor.constraint(equalToConstant: DS.Space.xxl).isActive = true
         let title = r.title.hasPrefix(r.source) ? r.title : "\(r.source) · \(r.title)"
         let heading = label(title, font: DS.Font.title, width: width - DS.Space.xxl - DS.Space.s, lines: 2)
         _ = row([image, heading])
 
         let detail = label(r.detail, font: DS.Font.callout, width: width, lines: DS.Approval.maxLines)
-        detail.textColor = DS.Color.textSecondary
         if !r.detail.isEmpty { column.addArrangedSubview(detail) }
         let targets = r.targets.joined(separator: " · ")
         let chipWidth = width - DS.Space.s * 2
@@ -262,7 +288,7 @@ final class ApprovalCard: MaterialCard {
             full = scroll
             expand.isBordered = false
             expand.font = DS.Font.caption
-            expand.contentTintColor = DS.Color.accent
+            expand.contentTintColor = DS.Color.textSecondary
             expand.target = self
             expand.action = #selector(toggleDetails)
             column.addArrangedSubview(expand)
@@ -274,7 +300,7 @@ final class ApprovalCard: MaterialCard {
         allow.clicked = { [weak self] in self?.answer?(true) }
         let hint = NSTextField(labelWithString: "按住 \(Int(DS.Approval.hold)) 秒允许")
         hint.font = DS.Font.caption
-        hint.textColor = DS.Color.danger
+        hint.textColor = DS.Color.textSecondary
         hint.isHidden = !high
         counter.font = DS.Font.mono
         counter.textColor = DS.Color.textSecondary

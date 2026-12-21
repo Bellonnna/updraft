@@ -3,6 +3,20 @@ import DesignSystem
 import QuartzCore
 
 public enum OverlayGallery {
+    private struct Sample {
+        let key: String
+        let size: CGSize
+        let card: MaterialCard?
+        let cursor: AgentCursor.Style?
+
+        init(_ key: String, size: CGSize, card: MaterialCard? = nil, cursor: AgentCursor.Style? = nil) {
+            self.key = key
+            self.size = size
+            self.card = card
+            self.cursor = cursor
+        }
+    }
+
     @MainActor
     private static func drawing(in appearance: NSAppearance, _ body: () throws -> Void) throws {
         var result: Result<Void, Error> = .success(())
@@ -19,46 +33,102 @@ public enum OverlayGallery {
             guard let appearance = NSAppearance(named: name) else { throw CocoaError(.featureUnsupported) }
             let prefix = name == .aqua ? "aqua" : "darkAqua"
             try drawing(in: appearance) {
-                @MainActor func save(_ key: String, size: CGSize, card: MaterialCard? = nil,
-                          cursor: AgentCursor.Style? = nil) throws {
-                    let canvas = GalleryCanvas(card: card, cursor: cursor, size: size)
+                for sample in samples().joined() {
+                    let canvas = GalleryCanvas(card: sample.card, cursor: sample.cursor, size: sample.size)
                     canvas.appearance = appearance
-                    let url = dir.appendingPathComponent("\(prefix)-\(key).png")
+                    let url = dir.appendingPathComponent("\(prefix)-\(sample.key).png")
                     try canvas.png().write(to: url, options: .atomic)
                     urls.append(url)
-                }
-                for status in HUDStatus.allCases {
-                    let hud = HUDView()
-                    hud.update(status, count: status == .thinking ? 3 : 0, detail: "TextEdit")
-                    hud.setAudioLevel(status == .speaking ? 0.9 : 0.5)
-                    try save("hud-\(status)", size: hud.cardSize, card: hud)
-                }
-                let examples: [(ToastKind, String)] = [
-                    (.info, "已切换到本地待机"),
-                    (.success, "会议纪要已保存到备忘录"),
-                    (.warning, "屏幕录制权限已关闭，暂时无法查看当前窗口\n语音对话仍然可用\n可在系统设置的「隐私与安全性」中重新授权"),
-                    (.error, "连接已断开，请检查网络后重试")
-                ]
-                for (kind, text) in examples {
-                    let toast = ToastCard(text, kind: kind)
-                    try save("toast-\(kind.rawValue)", size: toast.cardSize, card: toast)
-                }
-                for risk in [ApprovalRequest.Risk.normal, .high] {
-                    let high = risk == .high
-                    let card = ApprovalCard(ApprovalRequest(
-                        title: high ? "请求删除文件" : "请求打开文稿",
-                        detail: high ? "将永久删除以下文件，此操作无法撤销。" : "在文本编辑中打开文稿，检查排版。",
-                        source: "Codex", targets: high ? ["草稿.txt", "旧版摘要.txt"] : ["会议纪要.rtf"], risk: risk))
-                    if high { card.countdown(DS.Approval.countdown) }
-                    try save("approval-\(risk)", size: card.cardSize, card: card)
-                }
-                for style in [AgentCursor.Style.dot, .press, .typing] {
-                    let side = DS.Overlay.galleryCursor
-                    try save("cursor-\(style)", size: CGSize(width: side, height: side), cursor: style)
                 }
             }
         }
         return urls
+    }
+
+    @MainActor
+    private static func samples() -> [[Sample]] {
+        let huds = HUDStatus.allCases.map { status in
+            let hud = HUDView()
+            hud.update(status, count: status == .thinking ? 3 : 0, detail: "TextEdit")
+            hud.setAudioLevel(status == .speaking ? 0.9 : 0.5)
+            return Sample("hud-\(status)", size: hud.cardSize, card: hud)
+        }
+        let examples: [(ToastKind, String)] = [
+            (.info, "已切换到本地待机"),
+            (.success, "会议纪要已保存到备忘录"),
+            (.warning, "屏幕录制权限已关闭，暂时无法查看当前窗口\n语音对话仍然可用\n可在系统设置的「隐私与安全性」中重新授权"),
+            (.error, "连接已断开，请检查网络后重试")
+        ]
+        let toasts = examples.map { kind, text in
+            let toast = ToastCard(text, kind: kind)
+            return Sample("toast-\(kind.rawValue)", size: toast.cardSize, card: toast)
+        }
+        let approvals = [ApprovalRequest.Risk.normal, .high].map { risk in
+            let high = risk == .high
+            let card = ApprovalCard(ApprovalRequest(
+                title: high ? "请求删除文件" : "请求打开文稿",
+                detail: high ? "将永久删除以下文件，此操作无法撤销。" : "在文本编辑中打开文稿，检查排版。",
+                source: "Codex", targets: high ? ["草稿.txt", "旧版摘要.txt"] : ["会议纪要.rtf"], risk: risk))
+            if high { card.countdown(DS.Approval.countdown) }
+            return Sample("approval-\(risk)", size: card.cardSize, card: card)
+        }
+        let cursors = [AgentCursor.Style.dot, .press, .typing].map { style in
+            let side = DS.Overlay.galleryCursor
+            return Sample("cursor-\(style)", size: CGSize(width: side, height: side), cursor: style)
+        }
+        return [huds, toasts, approvals, cursors]
+    }
+
+    /// Preview only. No event monitors, approval queue, timers or live actions.
+    @MainActor
+    public static func present(on screen: NSScreen) -> [NSWindow] {
+        let columns = samples()
+        let frames = previewFrames(columns.map { $0.map(\.size) }, in: screen.visibleFrame)
+        return zip(columns.joined(), frames).map { sample, rect in
+            let panel = FloatingPanel(rect: rect, interactive: false)
+            // Unlike the live overlay, the preview is meant to be captured.
+            panel.sharingType = .readOnly
+            let host = NSView(frame: CGRect(origin: .zero, size: rect.size))
+            panel.contentView = host
+            host.bounds = CGRect(origin: .zero, size: sample.size)
+            if let card = sample.card {
+                card.frame = host.bounds
+                host.addSubview(card)
+            } else if let cursor = sample.cursor {
+                host.wantsLayer = true
+                let center = CGPoint(x: host.bounds.midX, y: host.bounds.midY)
+                if cursor == .press { host.layer?.addSublayer(CanvasPanel.pressRing(at: center)) }
+                let dot = CanvasPanel.cursorLayer(style: cursor, scale: screen.backingScaleFactor)
+                dot.position = center
+                host.layer?.addSublayer(dot)
+            }
+            panel.orderFrontRegardless()
+            if let card = sample.card { panel.showShadow(for: card, animated: false) }
+            return panel
+        }
+    }
+
+    static func previewFrames(_ columns: [[CGSize]], in area: CGRect) -> [CGRect] {
+        let gap = DS.Space.xxxl
+        let widths = columns.map { $0.map(\.width).max() ?? 0 }
+        let heights = columns.map { column in column.reduce(-gap) { $0 + $1.height + gap } }
+        let width = widths.reduce(-gap) { $0 + $1 + gap }
+        guard width > 0, let height = heights.max(), height > 0 else { return [] }
+        let scale = min(1, area.width / (width + 2 * gap), area.height / (height + 2 * gap))
+        var x = area.midX - width * scale / 2
+        var frames = [CGRect]()
+        for (i, column) in columns.enumerated() {
+            var top = area.midY + heights[i] * scale / 2
+            for item in column {
+                let left = x + (widths[i] - item.width) * scale / 2
+                top -= item.height * scale
+                frames.append(CGRect(x: left.rounded(), y: top.rounded(),
+                                     width: ceil(item.width * scale), height: ceil(item.height * scale)))
+                top -= gap * scale
+            }
+            x += (widths[i] + gap) * scale
+        }
+        return frames
     }
 }
 
@@ -77,7 +147,6 @@ private final class GalleryCanvas: NSView {
         super.init(frame: CGRect(x: 0, y: 0, width: ceil(size.width) + 2 * margin,
                                  height: ceil(size.height) + 2 * margin))
         if let card {
-            card.flattened = true
             card.frame = bounds.insetBy(dx: margin, dy: margin)
             addSubview(card)
         }
@@ -121,8 +190,7 @@ private final class GalleryCanvas: NSView {
         // Live panels have a WindowServer shadow. No window is ordered here.
         if let card = subviews.first as? MaterialCard, let layer = card.layer {
             layer.masksToBounds = false
-            let shadow = card is ApprovalCard ? DS.Shadow.lift : DS.Shadow.float
-            shadow.apply(to: layer)
+            card.elevation.apply(to: layer)
             layer.shadowPath = CGPath(roundedRect: card.bounds, cornerWidth: card.radius,
                                       cornerHeight: card.radius, transform: nil)
         }

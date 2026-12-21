@@ -37,57 +37,21 @@ struct HUDState {
 }
 
 @MainActor
-private final class HUDIndicator: NSView {
-    var status: HUDStatus = .standby {
-        didSet {
-            guard oldValue != status else { return }
-            invalidateIntrinsicContentSize()
-            needsDisplay = true
-        }
-    }
-    var level: CGFloat = 0 {
-        didSet { if level != oldValue && status.showsMeter { needsDisplay = true } }
-    }
-    override var intrinsicContentSize: NSSize {
-        let width = status.showsMeter ? 3 * DS.HUD.barWidth + 2 * DS.Space.xxs : DS.HUD.dot
-        return NSSize(width: width, height: DS.HUD.barHeight)
-    }
-    override func draw(_ dirtyRect: NSRect) {
-        let color: NSColor = switch status {
-        case .standby: DS.Color.Status.standby
-        case .thinking: DS.Color.Status.thinking
-        case .acting: DS.Color.Status.acting
-        case .listening: DS.Color.Status.listening
-        case .speaking: DS.Color.Status.speaking
-        }
-        color.setFill()
-        if status.showsMeter {
-            let width = DS.HUD.barWidth
-            for (i, scale) in [CGFloat(0.55), 1, 0.75].enumerated() {
-                let height = DS.Space.xs + (DS.HUD.barHeight - DS.Space.xs) * level * scale
-                let rect = CGRect(x: CGFloat(i) * (width + DS.Space.xxs), y: bounds.midY - height / 2,
-                                  width: width, height: height)
-                NSBezierPath(roundedRect: rect, xRadius: width / 2, yRadius: width / 2).fill()
-            }
-        } else {
-            let radius = DS.HUD.dot / 2
-            NSBezierPath(ovalIn: CGRect(x: bounds.midX - radius, y: bounds.midY - radius,
-                                       width: DS.HUD.dot, height: DS.HUD.dot)).fill()
-        }
-    }
-}
-
-@MainActor
-private final class StopButton: NSButton {
+final class StopButton: HoverButton {
     // Remove the bezel's optical insets so the 24 pt constraint describes the circle.
     override var alignmentRectInsets: NSEdgeInsets { .init() }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = DS.Color.stopBackground.cgColor
+    override func updateHover(_ inside: Bool) {
+        let animated = window?.isVisible == true
+        setFill(inside ? DS.Color.secondaryFillHover : DS.Color.secondaryFill, animated: animated)
+        if animated {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = DS.Motion.hover
+            layer?.add(fade, forKey: "stopTint")
         }
+        contentTintColor = inside ? DS.Color.danger : DS.Color.textSecondary
     }
 }
 
@@ -98,12 +62,13 @@ final class HUDView: MaterialCard {
     private var dragOffset: CGPoint?
     private var didDrag = false
     private var state = HUDState()
-    private let indicator = HUDIndicator()
+    private let indicator = HUDIndicator(frame: .zero)
     private let title = NSTextField(labelWithString: "")
     private let counter = NSTextField(labelWithString: "")
     private let icon = NSImageView()
     private let tasks = NSStackView()
-    private let button = StopButton(frame: .zero)
+    let button = StopButton(frame: .zero)
+    private weak var fadingTitle: NSTextField?
     private let stack = NSStackView()
     private var availableWidth: NSLayoutConstraint!
     var statusText: String { title.stringValue }
@@ -111,6 +76,7 @@ final class HUDView: MaterialCard {
     init() {
         super.init(material: DS.Material.hud, radius: DS.HUD.collapsed / 2)
         title.font = DS.Font.headline
+        title.wantsLayer = true
         title.textColor = DS.Color.textPrimary
         title.lineBreakMode = .byTruncatingTail
         title.maximumNumberOfLines = 1
@@ -133,11 +99,10 @@ final class HUDView: MaterialCard {
         button.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "停止")?
             .withSymbolConfiguration(.init(pointSize: DS.Font.callout.pointSize, weight: .medium))
         button.imagePosition = .imageOnly
-        button.contentTintColor = DS.Color.danger
         button.wantsLayer = true
         button.layer?.cornerCurve = .circular
         button.layer?.cornerRadius = DS.HUD.stopButton / 2
-        button.layer?.backgroundColor = DS.Color.stopBackground.cgColor
+        button.updateHover(false)
         button.target = self
         button.action = #selector(stopClicked)
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -149,21 +114,28 @@ final class HUDView: MaterialCard {
         for item in [indicator, title, tasks, button] as [NSView] { stack.addArrangedSubview(item) }
         indicator.setContentHuggingPriority(.required, for: .horizontal)
         indicator.setContentCompressionResistancePriority(.required, for: .horizontal)
-        addSubview(stack)
-        availableWidth = stack.widthAnchor.constraint(equalTo: widthAnchor)
+        content.addSubview(stack)
+        availableWidth = stack.widthAnchor.constraint(equalTo: content.widthAnchor)
         // The window is briefly narrower than its contents while springing open.
         availableWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
             button.widthAnchor.constraint(equalToConstant: DS.HUD.stopButton),
             button.heightAnchor.constraint(equalToConstant: DS.HUD.stopButton),
-            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
             availableWidth
         ])
         update(.standby, count: 0)
     }
 
     required init?(coder: NSCoder) { fatalError("Programmatic HUD") }
+
+    override func appear() {
+        indicator.refreshMotion()
+        super.appear()
+    }
+
+    func stopMotion() { indicator.stop() }
 
     var cardSize: CGSize {
         var width = indicator.intrinsicContentSize.width + DS.Space.s + title.intrinsicContentSize.width
@@ -177,10 +149,58 @@ final class HUDView: MaterialCard {
     func update(_ status: HUDStatus, count: Int, detail: String? = nil) {
         state.status = status
         indicator.status = status
-        title.stringValue = state.title(detail: detail)
+        updateTitle(state.title(detail: detail))
         counter.stringValue = String(max(0, count))
         setAccessibilityLabel(title.stringValue)
         refresh()
+    }
+
+    private func updateTitle(_ text: String) {
+        guard text != title.stringValue else { return }
+        defer { title.stringValue = text }
+        fadingTitle?.removeFromSuperview()
+        guard window?.isVisible == true, !state.collapsed else { return }
+        func animate(_ label: NSTextField, entering: Bool) {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = entering ? 0 : 1
+            fade.toValue = entering ? 1 : 0
+            let group = CAAnimationGroup()
+            group.animations = [fade]
+            if !DS.Motion.reduced {
+                let shift = CABasicAnimation(keyPath: "transform.translation.y")
+                let up = label.superview?.isFlipped == true ? -DS.Motion.labelTravel : DS.Motion.labelTravel
+                shift.fromValue = entering ? -up : 0
+                shift.toValue = entering ? 0 : up
+                group.animations?.append(shift)
+            }
+            group.duration = DS.Motion.standard
+            group.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            group.fillMode = .forwards
+            group.isRemovedOnCompletion = entering
+            label.layer?.add(group, forKey: "status")
+        }
+        if !title.isHidden {
+            let old = NSTextField(labelWithString: title.stringValue)
+            old.font = title.font
+            old.textColor = title.textColor
+            old.lineBreakMode = title.lineBreakMode
+            old.wantsLayer = true
+            old.setAccessibilityElement(false)
+            old.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(old)
+            NSLayoutConstraint.activate([
+                old.leadingAnchor.constraint(equalTo: title.leadingAnchor),
+                old.centerYAnchor.constraint(equalTo: title.centerYAnchor),
+                old.widthAnchor.constraint(equalToConstant: title.frame.width)
+            ])
+            fadingTitle = old
+            animate(old, entering: false)
+            Task { @MainActor [weak old] in
+                try? await Task.sleep(for: .seconds(DS.Motion.standard))
+                old?.removeFromSuperview()
+            }
+        }
+        animate(title, entering: true)
     }
 
     func hover(_ inside: Bool) {
@@ -190,6 +210,7 @@ final class HUDView: MaterialCard {
 
     private func refresh() {
         let collapsed = state.collapsed
+        if collapsed { fadingTitle?.removeFromSuperview() }
         title.isHidden = collapsed
         tasks.isHidden = collapsed || counter.stringValue == "0"
         button.isHidden = state.status == .standby
@@ -244,7 +265,7 @@ final class HUDPanel: FloatingPanel {
     init() {
         super.init(rect: CGRect(origin: .zero, size: hud.cardSize), interactive: true)
         contentView = hud
-        hasShadow = true
+        hasShadow = false
         hud.stop = { [weak self] in self?.stop?() }
         hud.onHover = { [weak self] inside in
             guard let self else { return }
@@ -266,6 +287,20 @@ final class HUDPanel: FloatingPanel {
     }
 
     required init?(coder: NSCoder) { fatalError("Programmatic panel") }
+
+    func showHUD() {
+        let firstAppearance = !isVisible
+        orderFrontRegardless()
+        if firstAppearance {
+            showShadow(for: hud)
+            hud.appear()
+        }
+    }
+
+    func stopMotion() {
+        removeShadow()
+        hud.stopMotion()
+    }
 
     private func screenArea(for point: CGPoint) -> CGRect? {
         NSScreen.screens.first(where: { $0.frame.contains(point) })?.visibleFrame
@@ -319,7 +354,8 @@ final class HUDPanel: FloatingPanel {
             fade.duration = DS.Motion.standard
             hud.layer?.add(fade, forKey: "hudResize")
         } else {
-            let spring = DS.Motion.spring(keyPath: "frame")
+            let spring = DS.Motion.spring(keyPath: "frame", response: DS.Motion.snappy.response,
+                                         damping: DS.Motion.snappy.damping)
             animations = ["frame": spring]
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = spring.duration

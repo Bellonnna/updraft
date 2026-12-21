@@ -1,14 +1,15 @@
-# Updraft 设计规范 v1
+# Updraft 设计规范 v2
 
 > 目标：像一个出自大厂的原生 Mac 应用，安静、克制、精确。不是 demo。
-> 基线是 Apple Human Interface Guidelines（macOS 15）。本文只规定 Updraft 在 HIG 之上的取舍。
+> 基线是 Apple Human Interface Guidelines（macOS 26 起的 Liquid Glass）。
+> v2（2026-12-21）修订：v1 看起来像模板生成的“AI 产品”——高饱和的青色、蓝色、紫色同时出现，渐变图标砖，浮层像不透明的色块。v2 改成**磨砂玻璃 + 单色为主 + 细腻动效**。本文只规定 Updraft 在 HIG 之上的取舍。
 > 所有数值都写在 `Sources/DesignSystem/`，**代码里不允许出现裸数字颜色、字号、间距和时长**（几何计算除外）。
 
 ## 1. 原则
 
-1. **原生优先**：系统材质（vibrancy）、SF Pro、SF Symbols、系统控件。不自造控件，不画假阴影。
+1. **原生优先**：浮层用系统玻璃（macOS 26+ `NSGlassEffectView` / SwiftUI `glassEffect`；更早系统退回 `NSVisualEffectView` 的 behind-window 模糊），SF Pro、SF Symbols、系统控件。不自造控件，不画假阴影，不用渐变色块。
 2. **安静**：Updraft 常驻在别的应用上面。默认只占屏幕顶部一枚胶囊，其余界面按需出现、用完就走。不抢焦点，不弹模态。
-3. **一个强调色**：品牌色 Updraft 青只用于"Updraft 正在做事"的信号：光标、描边、聆听状态。按钮和开关用系统强调色，跟随用户设置。
+3. **单色为主**：界面 95% 是墨色、灰阶和玻璃。颜色只在两处出现：低饱和的 Updraft 青表示“Updraft 正在做事”（光标、描边、在听的音量条）；低饱和的红、黄、绿只用来表达结果（失败、注意、完成），而且只上在小图标上，不铺底色。主按钮用墨色（浅色模式近黑，深色模式近白），不用系统蓝。同一个界面里最多出现一种彩色。
 4. **状态可读**：任何时候都能一眼看出 Updraft 在干什么：待机、在听、思考、说话、操作。颜色之外，必须同时有文字或图形。
 5. **可信**：有后果的操作必须由用户确认。确认卡片要说清**谁、要对什么、做什么**，并且模型、CUA 和合成事件都无法替用户点击。
 6. **对齐**：所有布局都落在 4 pt 网格上，用 stack 或约束排版，不手写 frame 坐标。
@@ -30,9 +31,10 @@
 ### 2.2 圆角
 | 名称 | 值 | 用途 |
 |---|---|---|
-| `control` | 6 | 按钮、输入框 |
-| `card` | 12 | 卡片、Toast、确认卡片 |
-| `window` | 16 | 浮动面板 |
+| `control` | 8 | 按钮、输入框 |
+| `toast` | 14 | Toast |
+| `card` | 16 | 卡片、确认卡片 |
+| `window` | 18 | 浮动面板、引导窗口内容卡片 |
 | `capsule` | 高度的一半 | HUD 胶囊、标签 |
 
 一律用连续曲率圆角（`cornerCurve = .continuous`）。
@@ -53,61 +55,78 @@
 ### 2.4 颜色：语义角色，自动适配浅色/深色
 | 角色 | 浅色 | 深色 | 用途 |
 |---|---|---|---|
-| `brand` | #0FA3A0 | #3BE0D2 | Updraft 正在行动：代理光标、屏幕描边、聆听 |
-| `brandInk` | #062A30 | #062A30 | 代理光标内芯 |
+| `brand` | #2E8C87 | #7FCFC7 | Updraft 正在行动：代理光标、屏幕描边、音量条（v1 的 #0FA3A0 / #3BE0D2 太艳） |
+| `brandInk` | #0E2A2C | #0E2A2C | 代理光标内芯 |
+| `ink` | #1D1D1F | #F2F2F4 | 主按钮底色、选中的步进点 |
+| `onInk` | #FFFFFF | #1D1D1F | 主按钮文字 |
+| `secondaryFill` | labelColor 9% | labelColor 9% | 次要按钮、停止按钮底色 |
 | `textPrimary` | labelColor | labelColor | |
 | `textSecondary` | secondaryLabelColor | secondaryLabelColor | |
 | `separator` | separatorColor | separatorColor | |
-| `status.standby` | systemGray | systemGray | 待机 |
-| `status.listening` | brand | brand | 在听 |
-| `status.thinking` | systemIndigo | systemIndigo | 思考中 |
-| `status.speaking` | brand | brand | 说话中 |
-| `status.acting` | systemBlue | systemBlue | 正在操作界面 |
-| `danger` | systemRed | systemRed | 停止、拒绝、失败 |
-| `warning` | systemOrange | systemOrange | 需要注意 |
-| `success` | systemGreen | systemGreen | 完成 |
+| `status.standby` / `thinking` | textSecondary | textSecondary | 待机、思考（灰色圆点，思考时缓慢呼吸） |
+| `status.listening` / `speaking` / `acting` | brand | brand | 在听、说话、操作 |
+| `danger` | #C4463D | #E5776E | 失败、高危确认 |
+| `warning` | #B0761C | #E3AC57 | 需要注意 |
+| `success` | #3E8A58 | #7DC495 | 完成 |
+| `glassStroke` | 黑 6% | 白 14% | 玻璃面板 0.5 pt 内描边 |
+| `glassHighlight` | 白 50% | 白 10% | 玻璃面板顶部 1 pt 高光 |
 
 规则：
-- 浮层背景一律用材质，不用纯色：HUD 和 Toast 用 `.hudWindow`，确认卡片用 `.popover`，窗口侧栏用 `.sidebar`。
-- 描边用 `separator`。只有"正在行动"时才用 `brand`。
-- 文字在材质上用 vibrancy（primary 或 secondary label）。
+- 浮层一律是玻璃：HUD、Toast、确认卡片用 `NSGlassEffectView`（`.regular`，不加 tint），不铺纯色底。玻璃面板必须有 `glassStroke` 描边和 `glassHighlight` 顶部高光，否则在白底上会“化掉”。
+- “减少透明度”打开时，玻璃改为 `windowBackgroundColor` 纯色 + `separator` 描边。
+- 描边用 `separator`。只有“正在行动”时才用 `brand`。
+- 文字在玻璃上用 vibrancy（primary 或 secondary label），不用彩色文字（警告文字也用 primary，颜色只给图标）。
 
 ### 2.5 阴影（只用于浮在别的应用之上的面板）
 | 名称 | 规格 |
 |---|---|
-| `float` | 黑色 18%，模糊半径 16，y 偏移 −4 |
-| `lift` | 黑色 28%，模糊半径 28，y 偏移 −10（确认卡片） |
+| `float` | 黑色 12%，模糊半径 24，y 偏移 −6（HUD、Toast） |
+| `lift` | 黑色 18%，模糊半径 40，y 偏移 −14（确认卡片） |
+
+阴影要大而淡，像悬浮在桌面上方，而不是贴着的黑边。
 
 ### 2.6 动效
+原则：**快进慢出、有质量感、不弹跳**。动效只解释“什么变了”，不表演。
+
 | 名称 | 值 | 用途 |
 |---|---|---|
 | `fast` | 0.12 s easeOut | 高亮、按下 |
-| `standard` | 0.20 s easeInOut | 出现、消失、尺寸变化 |
+| `standard` | 0.20 s easeInOut | 淡入淡出 |
 | `slow` | 0.32 s easeInOut | 描边呼吸、引导页切换 |
-| `spring` | response 0.30，阻尼 0.86 | 光标飞行、HUD 伸缩 |
+| `exit` | 0.16 s easeIn | 消失（比出现快） |
+| `snappy` | spring response 0.28，阻尼 0.90 | HUD 宽度变形、按钮按下回弹 |
+| `gentle` | spring response 0.42，阻尼 0.88 | Toast、确认卡片出现 |
+| `spring` | response 0.30，阻尼 0.86 | 光标飞行 |
+| `stagger` | 0.03 s | 卡片内元素依次出现的间隔 |
 
-- 出现：透明度 0→1，同时缩放 0.96→1。消失：透明度 1→0，不缩放。
-- **"减弱动态效果"打开时**：所有位移和缩放改成淡入淡出，光标直接瞬移，描边不呼吸。
+- **出现**：透明度 0→1、缩放 0.97→1、从上方 6 pt 落下、模糊 6→0 pt，用 `gentle`。卡片内的标题、说明、按钮行按 `stagger` 依次出现。
+- **消失**：透明度 1→0、缩放 1→0.98，用 `exit`，不位移。
+- **状态切换**：HUD 文字交叉淡化（旧字上移 4 pt 淡出，新字从下 4 pt 淡入），宽度用 `snappy` 变形；圆点和竖条之间用缩放过渡，不硬切。
+- **音量条**：按显示器刷新率插值；上升快（约 50 ms 跟上），回落慢（约 250 ms），三根竖条相位错开，静音时保持 4 pt 高的呼吸，不归零。
+- **思考中**：圆点 1.6 s 周期透明度呼吸（1 ↔ 0.4），不转圈。
+- **按住确认**：进度环 easeInOut，完成时触控板轻震一下（`NSHapticFeedbackManager` `.levelChange`），按钮缩放 0.97→1 回弹。
+- **悬停**：按钮和停止键悬停时底色加深 4%，0.12 s；停止键悬停时图标从灰变 `danger`。
+- **“减弱动态效果”打开时**：所有位移、缩放、模糊改成纯淡入淡出，光标直接瞬移，描边和圆点不呼吸。
 - 动画只做表现，不能阻塞执行：CUA 不等动画（见 r22）。
 
 ## 3. 组件
 
 ### 3.1 HUD 胶囊（屏幕顶部居中，距菜单栏下沿 8 pt）
-- 高 36，左右内边距 12，圆角为胶囊，材质 `.hudWindow`，阴影 `float`，1 px `separator` 描边。
-- 内容从左到右：状态指示（8 pt 圆点；在听和说话时换成 3 根随音量跳动的竖条）→ 状态文字（`headline`）→ 可选的后台任务计数（`caption` + SF Symbol `square.stack`，没有任务时隐藏）→ 停止按钮（SF Symbol `stop.fill`，24×24 圆形，`danger` 15% 底色，只在非待机时出现）。
+- 高 36，左右内边距 12，圆角为胶囊，玻璃材质，阴影 `float`，`glassStroke` 描边 + 顶部高光。
+- 内容从左到右：状态指示（8 pt 圆点；在听和说话时换成 3 根随音量跳动的竖条）→ 状态文字（`headline`）→ 可选的后台任务计数（`caption` + SF Symbol `square.stack`，没有任务时隐藏）→ 停止按钮（SF Symbol `stop.fill`，24×24 圆形，`secondaryFill` 底色、灰色图标，悬停时图标变 `danger`；只在非待机时出现）。
 - 宽度随内容变化（spring 动画），最小 120，最大 360。
 - 状态文案：待机 / 在听 / 思考中 / 说话中 / 正在操作 ‹应用名›。
 - 待机时缩成一枚 28×28 的圆形，只显示状态点，悬停时展开。可以拖动，位置会记住。
 
 ### 3.2 Toast
 - 出现在 HUD 正下方 8 pt，最大宽度 420，正文最多 3 行（`callout`），超出部分截断。
-- 左侧 16 pt SF Symbol 表示类型：信息 `info.circle`（secondary）、成功 `checkmark.circle.fill`（success）、警告 `exclamationmark.triangle.fill`（warning）、错误 `xmark.octagon.fill`（danger）。
+- 左侧 16 pt SF Symbol 表示类型，用细线图标（不用实心）：信息 `info.circle`（secondary）、成功 `checkmark.circle`（success）、警告 `exclamationmark.triangle`（warning）、错误 `xmark.circle`（danger）。图标和第一行文字的中线对齐，不跟整段垂直居中。
 - 停留时间 = 2.5 s + 每 10 个字 1 s，上限 8 s。鼠标悬停时暂停计时。同时最多 1 条，新的替换旧的。
 - 文案：先说结果，再说怎么办。不加感叹号，句末不加句号。
 
 ### 3.3 确认卡片（取代 NSAlert）
-- 不抢焦点的面板（non-activating），出现在 HUD 下方，宽 380，材质 `.popover`，圆角 `card`，阴影 `lift`。
-- 结构：发起方图标 + 标题（`title`，例如「Codex 想要运行命令」）→ 说明（`callout`，最多 6 行，可展开）→ 目标标签行（应用、路径）→ 按钮行，右对齐：「拒绝」（次要）和「允许」（主要；高危时改用 `danger` 样式，并且要按住 1 秒才生效）。
+- 不抢焦点的面板（non-activating），出现在 HUD 下方，宽 380，玻璃材质，圆角 `card`，阴影 `lift`。
+- 结构：发起方图标 + 标题（`title`，例如「Codex 想要运行命令」）→ 说明（`callout`，最多 6 行，可展开）→ 目标标签行（应用、路径）→ 按钮行，右对齐：「拒绝」（次要，`secondaryFill`）和「允许」（主要，`ink` 底 `onInk` 字；高危时改用 `danger` 底，并且要按住 1 秒才生效）。两个按钮同高、同圆角、文字基线对齐。
 - 键盘：卡片获得键盘焦点前不响应任何键。不支持用回车默认允许。
 - **防代点**：拒绝 accessibility 的按下动作（`accessibilityPerformPress` 返回 false）；只接受来源进程号为 0 的鼠标事件（硬件事件）。Updraft 自己的 CUA 和其他程序合成的点击都无效。
 - 超时（默认 120 s）按拒绝处理，最后 10 s 显示倒计时。
@@ -146,7 +165,8 @@
 - 改动即时保存。需要重启才能生效的项，在该项下方显示一行 `caption` 提示和一个「立即重启」按钮。
 
 ### 3.8 首次启动引导
-- 一个 640×480 窗口，3 步：欢迎 → 授权（一项一项来：说明用途，点按钮唤起系统弹窗或打开系统设置，授予后自动打勾，进入下一项）→ 选模型并试说一句。
+- 窗口背景为磨砂玻璃（透出桌面），内容卡片用玻璃。欢迎页只放真实的 App 图标（不画渐变图标砖），后面几步不放图标，只有标题。功能列表的图标用 secondary 单色。主按钮用 `ink`，步进点选中为 `ink`。
+- 一个 640×520 窗口，4 步：欢迎 → 授权（一项一项来：说明用途，点按钮唤起系统弹窗或打开系统设置，授予后自动打勾，进入下一项）→ 选模型并试说一句。
 - 底部步进点和「继续」按钮。随时可以跳过，之后在设置里也能完成。
 
 ## 4. 文案规范
@@ -163,4 +183,5 @@
 
 ## 6. 验收
 - 每个组件都要有离屏渲染截图：浅色和深色各一张，`--render-ui` 输出到 `build/ui/`。
+- 玻璃在离屏渲染里看不出来（没有背后的内容可模糊），所以浮层还要有**真屏截图**：`--glass-preview` 把画廊面板放到真实桌面上，截一张屏再收起，浅色壁纸和深色壁纸各验一次。
 - 用 4 pt 网格叠加检查对齐；同一类元素在不同界面中的尺寸、间距要一致。
