@@ -42,42 +42,61 @@ if [[ -n "$ID" ]]; then
 fi
 
 # 2. Reuse dedicated keychain (unlock first, as it may lock after reboot).
-if [[ -f "$KC" ]]; then
+case "${KC:t}" in
+  login.keychain|login.keychain-db|System.keychain)
+    print -u2 -- "拒绝将登录或系统钥匙串用作专用签名钥匙串：$KC"
+    exit 1
+    ;;
+esac
+
+EXISTING_KC=""
+if [[ -e "$KC" ]]; then
+  EXISTING_KC="$KC"
+elif [[ -e "${KC}-db" ]]; then
+  EXISTING_KC="${KC}-db"
+fi
+
+if [[ -n "$EXISTING_KC" ]]; then
   if [[ ! -f "$PASSFILE" ]]; then
     print -u2 -- "未找到签名钥匙串密码文件：$PASSFILE"
-    print -u2 -- "请删除旧钥匙串后重试：security delete-keychain \"$KC\""
+    print -u2 -- "请删除旧钥匙串后重试：security delete-keychain \"$EXISTING_KC\""
     exit 1
   fi
   PW=$(<"$PASSFILE")
-  if [[ -z "$PW" ]] || ! security unlock-keychain -p "$PW" "$KC" >/dev/null 2>&1; then
-    print -u2 -- "无法解锁签名钥匙串：$KC"
-    print -u2 -- "请删除旧钥匙串后重试：security delete-keychain \"$KC\""
+  if [[ -z "$PW" ]] || ! security unlock-keychain -p "$PW" "$EXISTING_KC" >/dev/null 2>&1; then
+    print -u2 -- "无法解锁签名钥匙串：$EXISTING_KC"
+    print -u2 -- "请删除旧钥匙串后重试：security delete-keychain \"$EXISTING_KC\""
     exit 1
   fi
-  ID=$(find_id "$KC")
+  ID=$(find_id "$EXISTING_KC")
   if [[ -n "$ID" ]]; then
     print -r -- "$ID"
-    print -r -- "$KC"
+    print -r -- "$EXISTING_KC"
     exit 0
   fi
-  print -u2 -- "钥匙串存在但未找到「$CERT_NAME」身份：$KC"
-  print -u2 -- "请删除旧钥匙串后重试：security delete-keychain \"$KC\""
+  print -u2 -- "钥匙串存在但未找到「$CERT_NAME」身份：$EXISTING_KC"
+  print -u2 -- "请删除旧钥匙串后重试：security delete-keychain \"$EXISTING_KC\""
   exit 1
 fi
 
 # 3. Create dedicated keychain and self-signed code-signing identity.
+if [[ -e "$KC" || -e "${KC}-db" ]]; then
+  print -u2 -- "目标钥匙串已存在，拒绝覆盖创建：$KC"
+  exit 1
+fi
+
 print -u2 -- "首次签名：正在创建本机签名身份（$CERT_NAME）…"
 
 TMPDIR_WORK=$(mktemp -d)
-CREATED_KC=0
+CREATED_KC_PATH=""
 # create-keychain adds the new keychain to the user's search list; put the old list back so nothing else
 # (Safari, Mail, other signing tools) ever sees it. Callers pass --keychain to codesign instead.
 SEARCH_LIST=("${(@f)$(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')}")
 restore_search_list() { security list-keychains -d user -s "${SEARCH_LIST[@]}" >/dev/null 2>&1 || true; }
 cleanup() {
   rm -rf "$TMPDIR_WORK"
-  if (( CREATED_KC )); then
-    security delete-keychain "$KC" >/dev/null 2>&1 || true
+  if [[ -n "$CREATED_KC_PATH" ]]; then
+    security delete-keychain "$CREATED_KC_PATH" >/dev/null 2>&1 || true
     rm -f "$PASSFILE"
   fi
   restore_search_list
@@ -86,10 +105,18 @@ trap cleanup EXIT
 
 mkdir -p "${PASSFILE:h}" "${KC:h}"
 PW=$("$OPENSSL" rand -base64 32)
+
+security create-keychain -p "$PW" "$KC" >/dev/null
+if [[ -e "$KC" ]]; then
+  CREATED_KC_PATH="$KC"
+elif [[ -e "${KC}-db" ]]; then
+  CREATED_KC_PATH="${KC}-db"
+else
+  CREATED_KC_PATH="$KC"
+fi
+KC="$CREATED_KC_PATH"
 ( umask 077; rm -f "$PASSFILE"; print -r -- "$PW" > "$PASSFILE" )
 
-CREATED_KC=1
-security create-keychain -p "$PW" "$KC" >/dev/null
 security set-keychain-settings "$KC" >/dev/null
 security unlock-keychain -p "$PW" "$KC" >/dev/null
 
@@ -129,6 +156,6 @@ if [[ -z "$ID" ]]; then
   exit 1
 fi
 
-CREATED_KC=0
+CREATED_KC_PATH=""
 print -r -- "$ID"
 print -r -- "$KC"

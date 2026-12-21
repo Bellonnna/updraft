@@ -88,16 +88,42 @@ fi
 
 DEST="${INSTALL_DIR%/}/Updraft.app"
 STAGE="${DEST}.new"
+BACKUP="${DEST}.old"
+NEW_IN_PLACE=0
+HAD_BACKUP=0
 
 ensure_not_running
 
-cleanup() { rm -rf "$STAGE"; }
+cleanup() {
+  rm -rf "$STAGE"
+  if (( NEW_IN_PLACE )); then
+    rm -rf "$BACKUP"
+  fi
+}
 trap cleanup EXIT
 
-rm -rf "$STAGE"
+rm -rf "$STAGE" "$BACKUP"
 ditto "$SRC" "$STAGE"
-rm -rf "$DEST"
-mv "$STAGE" "$DEST"
+
+if [[ -e "$DEST" ]]; then
+  mv "$DEST" "$BACKUP"
+  HAD_BACKUP=1
+fi
+
+if ! mv "$STAGE" "$DEST"; then
+  if (( HAD_BACKUP )) && [[ -e "$BACKUP" ]]; then
+    if mv "$BACKUP" "$DEST" 2>/dev/null; then
+      print -u2 -- "替换应用失败，已恢复原有安装：$DEST"
+    else
+      print -u2 -- "替换应用失败，且未能自动恢复；原有应用位于：$BACKUP"
+    fi
+  else
+    print -u2 -- "安装应用失败：$DEST"
+  fi
+  exit 1
+fi
+NEW_IN_PLACE=1
+rm -rf "$BACKUP"
 
 xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
 
