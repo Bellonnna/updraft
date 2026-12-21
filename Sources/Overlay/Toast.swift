@@ -28,7 +28,11 @@ struct ToastClock {
     private var started: TimeInterval?
 
     init(text: String, now: TimeInterval) {
-        remaining = DS.Toast.duration(for: text)
+        self.init(duration: DS.Toast.duration(for: text), now: now)
+    }
+
+    init(duration: TimeInterval, now: TimeInterval) {
+        remaining = duration
         started = now
     }
 
@@ -47,6 +51,12 @@ struct ToastClock {
 @MainActor
 final class ToastCard: MaterialCard {
     let cardSize: CGSize
+    /// Set for notices the user can click (e.g. "task done" → wake and hear it). Plain toasts ignore clicks.
+    var onClick: (() -> Void)?
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { onClick != nil }
+    override func mouseUp(with event: NSEvent) {
+        if let onClick { onClick() } else { super.mouseUp(with: event) }
+    }
     let label: NSTextField
     private(set) var icon: NSImageView?
 

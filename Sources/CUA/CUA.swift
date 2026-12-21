@@ -130,11 +130,18 @@ public struct AppState: Codable, Sendable {
     public let elements: [UIElementInfo]
     public let readMs: Double
     public let truncated: Bool
+    public internal(set) var webContentUnavailable: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case pid, bundleID, name, windowTitle, windowNumber, windowFrame, windowVisible, displayFrames
+        case windowID, stateVersion, elements, readMs, truncated
+        case webContentUnavailable = "web_content_unavailable"
+    }
 
     public init(app: AppSummary, windowTitle: String?, stateVersion: UInt64,
                 elements: [UIElementInfo], readMs: Double = 0, truncated: Bool = false, windowID: UInt64? = nil,
                 windowNumber: CGWindowID? = nil, windowFrame: CGRect? = nil,
-                windowVisible: Bool? = nil, displayFrames: [CGRect]? = nil) {
+                windowVisible: Bool? = nil, displayFrames: [CGRect]? = nil, webContentUnavailable: String? = nil) {
         pid = app.pid
         bundleID = app.bundleID
         name = app.name
@@ -148,6 +155,7 @@ public struct AppState: Codable, Sendable {
         self.elements = elements
         self.readMs = readMs
         self.truncated = truncated
+        self.webContentUnavailable = webContentUnavailable
     }
 
     public func ref(_ index: Int) -> ElementRef { .init(index: index, stateVersion: stateVersion) }
@@ -197,6 +205,7 @@ public struct ActStep: Codable, Sendable {
 
 public struct StepTiming: Codable, Sendable {
     public internal(set) var selectedText: String?
+    public internal(set) var note: String?
     public var dispatchMs: Double = 0
     public var effectMs: Double = 0
     public var probeCount = 0
@@ -260,6 +269,8 @@ public protocol AXBackend: Sendable {
     func observe(pid: pid_t, ref: ElementRef?, notify: @escaping @Sendable () -> Void)
         async -> @Sendable () async -> Void
     func dispatch(_ action: CUAAction, pid: pid_t) async throws
+    /// Optional observation about this dispatch, kept separate from failures.
+    func dispatchWithNote(_ action: CUAAction, pid: pid_t) async throws -> String?
     func hitTest(_ point: CGPoint, pid: pid_t) async throws -> UIElementInfo?
     func textEquals(_ ref: ElementRef, pid: pid_t, text: String, selected: Bool) async throws -> Bool
     /// Verify the just-dispatched selection, including the precise range if available.
@@ -269,6 +280,11 @@ public protocol AXBackend: Sendable {
 }
 
 public extension AXBackend {
+    func dispatchWithNote(_ action: CUAAction, pid: pid_t) async throws -> String? {
+        try await dispatch(action, pid: pid)
+        return nil
+    }
+
     func readForModel(_ app: AppSummary, maxElements: Int) async throws -> AppState {
         try await read(app, maxElements: maxElements)
     }

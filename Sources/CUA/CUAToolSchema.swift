@@ -242,6 +242,7 @@ public enum CUAToolSchema {
             if let text = t.selectedText, !text.isEmpty {
                 lines.append("  实际选中 \(String(text.prefix(160)).debugDescription)" + (text.count > 160 ? "…" : ""))
             }
+            if let note = t.note { lines.append("  \(note)") }
         }
         if !r.diff.added.isEmpty { lines.append("新增：" + r.diff.added.joined(separator: "；")) }
         if !r.diff.removed.isEmpty { lines.append("消失：" + r.diff.removed.joined(separator: "；")) }

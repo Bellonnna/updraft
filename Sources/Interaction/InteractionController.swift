@@ -35,6 +35,11 @@ public actor InteractionController {
         public var allowTaskWake = true
         /// A finished task wakes us to report it if the user talked with us within this window.
         public var reportWindow: TimeInterval = 600
+        /// In standby the realtime connection is closed after this long (the next wake reconnects with a recap).
+        public var standbyDisconnectAfter: TimeInterval = 120
+        /// Chime with on-screen notices (never during calls).
+        public var noticeSound = true
+        public var presenceThresholds = Presence.Thresholds()
         public var instructions = InteractionController.defaultInstructions
         public init() {}
     }
@@ -78,6 +83,12 @@ public actor InteractionController {
     /// When the user last finished an utterance (nil until they first speak).
     private var lastUserTurn: Date?
     private var pendingNotices: [(String, NoticePriority)] = []
+    /// News that came while the user was away or locked: one notice when they are back.
+    private var heldNotices: [String] = []
+    private var signals: PresenceSignals?
+    /// Where the user's attention is (nil until the app feeds presence signals).
+    public private(set) var presence: Presence?
+    private var standbySince: Date?
     private var loops: [Task<Void, Never>] = []
     private var connected = false
     /// `.disconnected` events our own close() will still deliver; they describe a connection we already dropped.
@@ -208,6 +219,9 @@ public actor InteractionController {
         try await ensureConnected()
         prewarmedAt = nil
         mode = .active
+        standbySince = nil
+        heldNotices.removeAll()   // they are in pendingNotices too and get said now
+        refreshPresence()
         await hud?.setState(.listening)
         if let pack {
             if provider.acceptsFasterThanRealtimeAudio, let pre = pack.preRollAudio { provider.sendAudio(pre) }
@@ -316,6 +330,8 @@ public actor InteractionController {
         guard mode == .active else { return }
         // Sentinels keep running in standby (they are local); their notices queue for the next wake.
         mode = .standby
+        standbySince = Date()
+        refreshPresence()
         flushTiming()
         videoIdleCheck?.cancel(); videoBusy = false
         for l in streamLoops { l.cancel() }
@@ -375,6 +391,12 @@ public actor InteractionController {
             await closeOwnConnection()
             return
         }
+        if mode == .standby, connected, prewarmedAt == nil, toolsInFlight == 0, let since = standbySince,
+           Date().timeIntervalSince(since) > settings.standbyDisconnectAfter {
+            await closeOwnConnection()   // nothing is billed or held open while nobody talks; wake reconnects
+            return
+        }
+        refreshPresence()   // "engaged" fades a minute after the last turn
         if mode == .active, connected, needsRotation { await rotateIfDue() }
         guard mode == .active, !userSpeaking, !assistantSpeaking else { return }
         if Date().timeIntervalSince(lastActivity) > settings.idleToStandby {
@@ -781,8 +803,15 @@ public actor InteractionController {
         guard let text = Self.noticeText(e) else { return }
         let ui = InteractionSnapshot(mode: mode, userSpeaking: userSpeaking, assistantSpeaking: assistantSpeaking,
                                      allowTaskWake: settings.allowTaskWake,
-                                     recentlyActive: lastUserTurn.map { Date().timeIntervalSince($0) < settings.reportWindow } ?? false)
+                                     recentlyActive: lastUserTurn.map { Date().timeIntervalSince($0) < settings.reportWindow } ?? false,
+                                     presence: presence)
         switch NoticePolicy.decide(pri, ui) {
+        case .banner, .silentBanner:
+            pendingNotices.append((text, pri))   // clicking the notice wakes us and we say it
+            await postNotice(Self.noticeLine(e) ?? text, sound: settings.noticeSound && presence != .inCall)
+        case .holdForReturn:
+            pendingNotices.append((text, pri))
+            heldNotices.append(Self.noticeLine(e) ?? text)
         case .hudOnly:
             await hud?.toast(text)
             if pri >= .normal { pendingNotices.append((text, pri)) }   // say it next time the user wakes us
@@ -795,6 +824,52 @@ public actor InteractionController {
             try? await wake(.taskEvent)
         }
     }
+
+    /// What the on-screen notice says: one sentence about the result, not the process.
+    static func noticeLine(_ e: HubEvent) -> String? {
+        func cap(_ t: String) -> String { t.count > 120 ? String(t.prefix(119)) + "…" : t }
+        switch e {
+        case .progress: return nil
+        case .needsConfirmation(_, let p): return cap("需要你确认：\(p)")
+        case .taskChanged(let s):
+            switch s.state {
+            case .succeeded(let sum): return cap(sum.isEmpty ? "「\(s.spec.goal)」做好了" : sum)
+            case .failed(let m): return cap("「\(s.spec.goal)」没做成：\(m)")
+            default: return nil
+            }
+        }
+    }
+
+    // MARK: Presence
+
+    /// Feed the latest presence signals (from `PresenceMonitor`). Held news is shown once the user is back.
+    public func updatePresence(_ s: PresenceSignals) async {
+        signals = s
+        let before = presence
+        refreshPresence()
+        if before?.isAbsent == true, presence?.isAbsent == false { await deliverHeld() }
+    }
+
+    private func refreshPresence() {
+        guard let signals else { return }
+        presence = Presence.classify(signals, conversationActive: mode == .active, lastConversation: lastUserTurn,
+                                     thresholds: settings.presenceThresholds)
+    }
+
+    private func deliverHeld() async {
+        guard !heldNotices.isEmpty else { return }
+        let lines = heldNotices; heldNotices.removeAll()
+        let text = lines.count == 1 ? lines[0] : "你不在时：" + lines.joined(separator: "；")
+        await postNotice(text, sound: false)   // they just came back: a quiet card, no chime
+    }
+
+    private func postNotice(_ text: String, sound: Bool) async {
+        await hud?.notice(text, sound: sound) { [weak self] in
+            Task { try? await self?.wake(.click) }
+        }
+    }
+
+    public var heldNoticeCount: Int { heldNotices.count }
 
     static func noticeText(_ e: HubEvent) -> String? {
         switch e {

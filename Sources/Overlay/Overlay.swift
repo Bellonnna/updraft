@@ -248,11 +248,26 @@ public final class OverlayController: NSObject {
         await windows.approvals.request(r)
     }
 
-    public func toast(_ text: String, kind: ToastKind = .info) {
+    /// A notice that stays until clicked (or `stickyFor` passes): for news the user may only see later,
+    /// e.g. a delegated task finishing while they work in a full-screen app. Clicking runs `onClick`.
+    public func notice(_ text: String, kind: ToastKind = .info, stickyFor: TimeInterval = 15 * 60,
+                       onClick: @escaping @MainActor () -> Void) {
+        toast(text, kind: kind, duration: stickyFor)
+        currentToast?.onClick = { [weak self] in
+            self?.dismissToast(animated: true)
+            onClick()
+        }
+    }
+
+    public func toast(_ text: String, kind: ToastKind = .info) { toast(text, kind: kind, duration: nil) }
+
+    private func toast(_ text: String, kind: ToastKind, duration: TimeInterval?) {
         currentToast?.onHover = nil
+        currentToast?.onClick = nil
         let card = ToastCard(text, kind: kind)
         currentToast = card
-        let clock = ToastClock(text: text, now: CACurrentMediaTime())
+        var clock = ToastClock(text: text, now: CACurrentMediaTime())
+        if let duration { clock = ToastClock(duration: duration, now: CACurrentMediaTime()) }
         toastClock = clock
         scheduleToast(after: clock.remaining)
         card.onHover = { [weak self, weak card] inside in
@@ -278,6 +293,7 @@ public final class OverlayController: NSObject {
     private func dismissToast(animated: Bool) {
         toastTask?.cancel()
         currentToast?.onHover = nil
+        currentToast?.onClick = nil
         currentToast = nil
         toastClock = nil
         windows.toastPanel?.dismiss(animated: animated)

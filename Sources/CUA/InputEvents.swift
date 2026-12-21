@@ -78,15 +78,18 @@ enum InputEvents {
         }
     }
 
+    enum KeyboardCheck { case initial, originalFocus, ownedWindow }
+
     static func postKeyboard(_ action: CUAAction, pid: pid_t,
-                             windowReady: () throws -> Bool,
+                             windowReady: (KeyboardCheck) throws -> Bool,
                              secure: () -> Bool = { IsSecureEventInputEnabled() },
                              post: (CGEvent, pid_t) -> Void = { $0.postToPid($1) }) throws {
         guard pid > 0, pid != getpid() else { throw Failure.invalidInput }
         try checkKeyboardSafety(action, secure: secure())
+        var check = KeyboardCheck.initial
         func send(_ code: CGKeyCode, flags: CGEventFlags = [], text: [UInt16] = []) throws {
             try Task.checkCancellation()
-            guard try windowReady() else { throw CUAError.failure("目标应用没有可接收键盘的窗口") }
+            guard try windowReady(check) else { throw CUAError.failure("目标应用没有可接收键盘的窗口") }
             try sendKey(code, flags: flags, text: text, action: action, pid: pid, secure: secure, post: post)
         }
         switch action {
@@ -95,7 +98,7 @@ enum InputEvents {
             try send(key.code, flags: key.flags)
         case .typeText(let text), .typeTextAt(_, let text):
             // Validate even the last run before posting any text or Return.
-            var keys: [(CGKeyCode, [UInt16])] = []
+            var keys: [(code: CGKeyCode, text: [UInt16])] = []
             var start = text.startIndex
             for index in text.indices {
                 guard let key = controlKey(text[index]) else { continue }
@@ -104,8 +107,16 @@ enum InputEvents {
                 start = text.index(after: index)
             }
             keys += try unicodeChunks(String(text[start...])).map { (0, $0) }
-            for (code, chunk) in keys {
-                try send(code, text: chunk)
+            for (index, key) in keys.enumerated() {
+                do {
+                    try send(key.code, text: key.text)
+                } catch where index > 0 {
+                    throw CUAError.failure("文本可能已部分写入，请先读取状态确认再决定是否重试（\(error)）")
+                }
+                // Only Tab and Return have no Unicode payload. Either can
+                // intentionally move focus or open a new sheet in this app.
+                if key.text.isEmpty { check = .ownedWindow }
+                else if check == .initial { check = .originalFocus }
             }
         default: throw Failure.invalidInput
         }
@@ -159,8 +170,6 @@ enum InputEvents {
         case .drag(let from, let to):
             try hitTest(from, pid: pid)
             try hitTest(to, pid: pid)
-            // The two AX hit tests above can block long enough for revocation.
-            if let valid = dragLeaseValid { try await checkLease(valid) }
             try await drag(from: from, to: to, pid: pid, checkActive: { try requireActive(pid) },
                            secure: { IsSecureEventInputEnabled() }, post: { $0.postToPid($1) })
         default:
@@ -184,15 +193,20 @@ enum InputEvents {
         else { throw Failure.creationFailed }
         escDown.flags = []
         escUp.flags = []
+        // Hit tests and event creation can outlive the lease. Recheck before
+        // down: if revoked just after it, a down/up at the source can still click.
+        if let valid = dragLeaseValid { try await checkLease(valid) }
         try checkActive()
         try Task.checkCancellation()
         post(down, pid)
+        var lastMove: CGPoint?
         var completed = false
         defer {
             if completed {
                 up.location = to
-            } else {
-                if !secure() {
+            } else if let lastMove {
+                // Until a drag starts, Esc could dismiss the containing sheet.
+                if hypot(lastMove.x - from.x, lastMove.y - from.y) >= 3, !secure() {
                     post(escDown, pid)
                     post(escUp, pid)
                 }
@@ -205,8 +219,12 @@ enum InputEvents {
             else { try Task.checkCancellation() }
             let t = CGFloat(i) / CGFloat(segments)
             try checkActive()
-            post(try mouse(.leftMouseDragged, CGPoint(x: from.x + t * dx, y: from.y + t * dy)), pid)
+            let point = CGPoint(x: from.x + t * dx, y: from.y + t * dy)
+            post(try mouse(.leftMouseDragged, point), pid)
+            lastMove = point
         }
+        // The final move commits the drag. Even a concurrent cancellation
+        // must now release at the destination without sending Esc or moving back.
         completed = true
     }
 

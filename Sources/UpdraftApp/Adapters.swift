@@ -46,6 +46,11 @@ final class OverlayAdapter: OverlaySink, HUDSink {
 
     func toast(_ text: String) async { controller.toast(String(text.prefix(120)), kind: Self.kind(of: text)) }
 
+    func notice(_ text: String, sound: Bool, onClick: @escaping @Sendable () -> Void) async {
+        controller.notice(String(text.prefix(120)), kind: Self.kind(of: text)) { onClick() }
+        if sound, let chime = NSSound(named: "Tink") { chime.volume = 0.35; chime.play() }
+    }
+
     /// Interaction only passes text; infer the visual kind from it so errors and completions read at a glance.
     nonisolated static func kind(of text: String) -> ToastKind {
         if ["出错", "失败", "连不上", "没能", "不可用"].contains(where: text.contains) { return .error }

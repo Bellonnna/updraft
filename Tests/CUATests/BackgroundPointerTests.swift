@@ -66,7 +66,7 @@ final class BackgroundPointerTests: XCTestCase {
         XCTAssertThrowsError(try InputEvents.checkHitOwner(editor.pid + 1, target: editor.pid))
         XCTAssertNoThrow(try InputEvents.checkHitOwner(editor.pid, target: editor.pid))
         XCTAssertThrowsError(try InputEvents.postKeyboard(.typeText("X"), pid: getpid(),
-            windowReady: { true }, secure: { false }, post: { _, _ in XCTFail() }))
+            windowReady: { _ in true }, secure: { false }, post: { _, _ in XCTFail() }))
     }
 
     func testRoutingIsOptInAndPreflightStillRequired() async {

@@ -21,6 +21,8 @@ public actor LiveAXBackend: AXBackend {
     private let idleTimeout: Duration
     private let warmupTimeout: Duration
     private let injectedTree: (@Sendable (AppSummary, Int) throws -> AppState)?
+    private let webWindow: @Sendable (pid_t, CGWindowID) -> WebWindow?
+    private let isActive: @Sendable (pid_t) -> Bool?
     private var assertions: [pid_t: AXEnablementAssertion] = [:]
     private var closed = false
 
@@ -29,17 +31,23 @@ public actor LiveAXBackend: AXBackend {
         idleTimeout = .seconds(60)
         warmupTimeout = .milliseconds(600)
         injectedTree = nil
+        webWindow = WebWindow.live
+        isActive = { NSRunningApplication(processIdentifier: $0)?.isActive }
         // AX applies a system-wide element's timeout to this client's subsequent requests.
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.15)
     }
 
     init(attributeWriter: any AXAttributeWriter, idleTimeout: Duration = .seconds(60),
          warmupTimeout: Duration = .milliseconds(600),
+         webWindow: @escaping @Sendable (pid_t, CGWindowID) -> WebWindow? = { _, _ in nil },
+         isActive: @escaping @Sendable (pid_t) -> Bool? = { _ in nil },
          readTree: @escaping @Sendable (AppSummary, Int) throws -> AppState) {
         writer = attributeWriter
         self.idleTimeout = idleTimeout
         self.warmupTimeout = warmupTimeout
         injectedTree = readTree
+        self.webWindow = webWindow
+        self.isActive = isActive
     }
 
     public func close() async {
@@ -149,7 +157,7 @@ public actor LiveAXBackend: AXBackend {
         return CGRect(origin: origin, size: size)
     }
 
-    private func selectionRange(_ value: AnyObject) -> NSRange? {
+    private static func selectionRange(_ value: AnyObject) -> NSRange? {
         var range = CFRange()
         guard CFGetTypeID(value) == AXValueGetTypeID(),
               AXValueGetValue(value as! AXValue, .cfRange, &range),
@@ -157,12 +165,12 @@ public actor LiveAXBackend: AXBackend {
         return NSRange(location: range.location, length: range.length)
     }
 
-    private func typingState(_ node: AXUIElement) -> LiteralTyping.State {
-        let values = try? attributes(node, [kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute])
-        var count = (values?[0] as? NSNumber)?.intValue
-        let selection = values.flatMap { selectionRange($0[1]) }
+    static func typingState(read: ([String]) throws -> [AnyObject]) -> LiteralTyping.State {
+        let values = try? read([kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute])
+        var count = (values?.first as? NSNumber)?.intValue
+        let selection = values.flatMap { $0.count == 2 ? selectionRange($0[1]) : nil }
         // Avoid fetching a potentially large document when the caret is available.
-        if count == nil, selection == nil, let value = try? attributes(node, [kAXValueAttribute])[0] as? String {
+        if count == nil, selection == nil, let value = try? read([kAXValueAttribute]).first as? String {
             count = value.utf16.count
         }
         return .init(count: count, selection: selection)
@@ -177,7 +185,7 @@ public actor LiveAXBackend: AXBackend {
             desc: fields[4] as? String, identifier: fields[5] as? String, frame: frame(fields),
             enabled: fields[8] as? Bool ?? true, focused: fields[9] as? Bool ?? false, actions: actions, depth: depth,
             url: (fields[12] as? URL)?.absoluteString ?? fields[12] as? String,
-            selectedText: fields[14] as? String, selectionRange: selectionRange(fields[13]))
+            selectedText: fields[14] as? String, selectionRange: Self.selectionRange(fields[13]))
     }
 
     private func actionNames(_ node: AXUIElement) throws -> [String] {
@@ -278,12 +286,9 @@ public actor LiveAXBackend: AXBackend {
         // Use the actual outline walk as the first probe. A populated page
         // costs neither a second traversal nor any enablement attribute I/O.
         var result = try walk()
-        while let until = assertions[pid]?.warmupDeadline {
+        while webProcess {
             try Task.checkCancellation()
-            if result.populated != false || ContinuousClock.now >= until {
-                assertions[pid]?.finishWarmup(webAreaMissing: result.populated == false)
-                guard assertions[pid]?.warmupDeadline != nil else { break }
-            } else {
+            if let until = assertions[pid]?.warmupDeadline, result.populated == false, ContinuousClock.now < until {
                 // While Chrome initializes, poll just role + children off the
                 // actor. Refresh the snapshot after suspension (other reads can
                 // replace its handles) and before escalating to either flag.
@@ -299,6 +304,19 @@ public actor LiveAXBackend: AXBackend {
                     guard !closed, writer.identity(pid: pid) == identity else { throw CUAError.stale }
                     if ready == true || assertions[pid]?.warmupDeadline != until { break }
                 } while ContinuousClock.now < until
+            } else {
+                // Recheck on later reads too, even if a previous foreground
+                // read completed warmup. Keep a pending escalation deferred
+                // until the window can actually render its web content.
+                if result.populated == false,
+                   WebWindow.isBackground(result.state, active: app.isActive,
+                                          window: result.state.windowNumber.flatMap { webWindow(pid, $0) }) {
+                    result.state.webContentUnavailable = "background_window"
+                    break
+                }
+                guard assertions[pid]?.warmupDeadline != nil else { break }
+                assertions[pid]?.finishWarmup(webAreaMissing: result.populated == false)
+                guard assertions[pid]?.warmupDeadline != nil else { break }
             }
             result = try walk()
         }
@@ -362,7 +380,7 @@ public actor LiveAXBackend: AXBackend {
                              windowVisible: windowFrame != nil,
                              displayFrames: displays.map(\.frame))
         snapshot = Snapshot(state: state, process: process, window: root, handles: handles, labels: labels)
-        return (state, populated ? true : (incomplete || windowFrame == nil ? nil : false))
+        return (state, populated ? true : (incomplete ? nil : false))
     }
 
     public func readForModel(_ app: AppSummary, maxElements: Int) async throws -> AppState {
@@ -521,7 +539,7 @@ public actor LiveAXBackend: AXBackend {
         let key = selected ? kAXSelectedTextAttribute : kAXValueAttribute
         let values = try attributes(node, [key, kAXRoleAttribute, kAXSubroleAttribute, kAXSelectedTextRangeAttribute])
         guard values[1] as? String != "AXSecureTextField", values[2] as? String != "AXSecureTextField" else { return false }
-        if selected, text.isEmpty, selectionRange(values[3])?.length == 0 { return true }
+        if selected, text.isEmpty, Self.selectionRange(values[3])?.length == 0 { return true }
         let value = values[0] as? String ?? (values[0] as? NSNumber)?.stringValue
         return selected ? TextSelection.equals(value, text) : value == text
     }
@@ -537,7 +555,7 @@ public actor LiveAXBackend: AXBackend {
         let values = try attributes(node, [kAXSelectedTextRangeAttribute, kAXSelectedTextAttribute,
                                            kAXRoleAttribute, kAXSubroleAttribute])
         guard values[2] as? String == prior.role, values[3] as? String == prior.subrole else { throw CUAError.stale }
-        guard selectionRange(values[0]) == expected.range else { return nil }
+        guard Self.selectionRange(values[0]) == expected.range else { return nil }
         // Some AX implementations return no value for a zero-length selection.
         let actual = values[1] as? String ?? ""
         return TextSelection.equals(actual, text) ? actual : nil
@@ -557,7 +575,28 @@ public actor LiveAXBackend: AXBackend {
         return { await subscription.stop() }
     }
 
+    static func unlistedFocus(owner: pid_t, target: pid_t, inspect: () throws -> UIElementInfo) throws -> UIElementInfo? {
+        guard owner > 0 else { throw CUAError.stale("process") }
+        // Remote save panels receive host PID keys. Don't inspect foreign AX
+        // controls or run checkKeyboardFocus on them. Global secure input is
+        // checked before every key-down, and explicit targets still fail closed.
+        guard owner == target else { return nil }
+        return try inspect()
+    }
+
+    static func sameFocus(_ current: AXUIElement?, _ previous: AXUIElement?) -> Bool {
+        switch (current, previous) {
+        case (nil, nil): true
+        case let (lhs?, rhs?): CFEqual(lhs, rhs)
+        default: false
+        }
+    }
+
     public func dispatch(_ action: CUAAction, pid: pid_t) async throws {
+        _ = try await dispatchWithNote(action, pid: pid)
+    }
+
+    public func dispatchWithNote(_ action: CUAAction, pid: pid_t) async throws -> String? {
         try Task.checkCancellation()
         guard let snapshot, snapshot.state.pid == pid, writer.identity(pid: pid) == snapshot.process
         else { throw CUAError.stale("process") }
@@ -589,50 +628,54 @@ public actor LiveAXBackend: AXBackend {
             } else if let node = try focused(kAXFocusedUIElementAttribute, pid: pid) {
                 // The focused node can lie beyond the capped outline.
                 var owner: pid_t = 0
-                guard AXUIElementGetPid(node, &owner) == .success, owner > 0 else { throw CUAError.stale("process") }
-                if owner == pid {
-                    control = (node, try info(attributes(node, Self.fields), at: -1, actions: []))
-                } else {
-                    // A remote save panel can receive keys via the host. Never
-                    // inspect or write its foreign node as a local text control.
-                    remoteFocus = node
-                    control = nil
+                guard AXUIElementGetPid(node, &owner) == .success else { throw CUAError.stale("process") }
+                let prior = try Self.unlistedFocus(owner: owner, target: pid) {
+                    try info(attributes(node, Self.fields), at: -1, actions: [])
                 }
+                control = prior.map { (node, $0) }
+                if prior == nil { remoteFocus = node }
             } else {
                 control = nil
             }
             let focusChanged = CUAError.failure("键盘输入焦点已变化，请重新确认目标")
             if action.keyboardTarget != nil, control == nil { throw focusChanged }
-            var first = true
-            func windowReady() throws -> Bool {
+            func windowReady(_ check: InputEvents.KeyboardCheck) throws -> Bool {
                 guard let current = try window(pid) else { return false }
-                guard current == snapshot.window else { throw focusChanged }
+                if check == .ownedWindow {
+                    var owner: pid_t = 0
+                    return AXUIElementGetPid(current, &owner) == .success && owner == pid
+                }
+                guard Self.sameFocus(current, snapshot.window) else { throw focusChanged }
                 if let (node, prior) = control {
                     guard try hasFocus(node, pid: pid) else { throw focusChanged }
-                    if first {
+                    if check == .initial {
                         let now = try currentInfo(attributes(node, Self.fields), prior: prior)
                         if case .ref = action.keyboardTarget { try RowIdentity(prior).validate(now) }
                         try InputEvents.checkKeyboardFocus(now, prior: prior, target: action.keyboardTarget)
                     }
-                } else if try focused(kAXFocusedUIElementAttribute, pid: pid) != remoteFocus {
+                } else if try !Self.sameFocus(focused(kAXFocusedUIElementAttribute, pid: pid), remoteFocus) {
                     throw focusChanged
                 }
-                first = false
                 return true
             }
             if let control {
-                let inserted = try LiteralTyping.insertIfSupported(action, in: control.prior,
+                func readState() -> LiteralTyping.State {
+                    Self.typingState { try attributes(control.node, $0) }
+                }
+                let baseline = try LiteralTyping.insertIfSupported(action, in: control.prior,
                     secure: { IsSecureEventInputEnabled() }, writable: {
                         var writable = DarwinBoolean(false)
                         let status = AXUIElementIsAttributeSettable(control.node, kAXSelectedTextAttribute as CFString, &writable)
                         return (status, writable.boolValue)
-                    }, windowReady: windowReady, read: { typingState(control.node) }, insert: { value in
+                    }, windowReady: { try windowReady(.initial) }, read: readState, insert: { value in
                         AXUIElementSetAttributeValue(control.node, kAXSelectedTextAttribute as CFString, value as CFString)
                     })
-                if inserted { return }
+                if let baseline {
+                    return try await LiteralTyping.verify(baseline, read: readState).note
+                }
             }
             try InputEvents.postKeyboard(action, pid: pid, windowReady: windowReady)
-            return
+            return nil
         default:
             guard try window(pid) == snapshot.window else { throw CUAError.stale }
         }
@@ -673,6 +716,7 @@ public actor LiveAXBackend: AXBackend {
         case .press, .setValue, .focus, .selectText: throw CUAError.failure("需要已解析的元素编号")
         default: try await InputEvents.postPointer(action, pid: pid)
         }
+        return nil
     }
 }
 

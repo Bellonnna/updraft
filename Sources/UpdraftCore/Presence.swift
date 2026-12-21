@@ -1,0 +1,87 @@
+import Foundation
+
+// MARK: - Where is the user's attention?
+
+/// What the user is doing right now, as far as Updraft can tell. Decides whether the AI may use the screen
+/// and how it reports. Pure: derived from `PresenceSignals` plus our own conversation state.
+public enum Presence: Equatable, Sendable {
+    /// Working together: talking with Updraft now or a moment ago. The AI acts in front of the user.
+    case engaged
+    /// At the computer doing something else (possibly a full-screen app). Don't take the screen; report quietly.
+    case busy(fullscreen: Bool)
+    /// No input for a while, screen unlocked. The screen is free; put things back afterwards.
+    case away
+    /// Screen locked: nothing on screen can be used.
+    case locked
+    /// Another app is using the microphone (call or meeting): no voice, no screen (it may be shared).
+    case inCall
+
+    public struct Thresholds: Sendable {
+        /// Talked with Updraft within this window → still working together.
+        public var engagedWindow: TimeInterval = 60
+        /// No hardware input for this long → away.
+        public var awayAfter: TimeInterval = 300
+        public init() {}
+    }
+
+    /// - Parameters:
+    ///   - conversationActive: Updraft is in an active voice session right now.
+    ///   - lastConversation: when the user last talked with Updraft.
+    public static func classify(_ s: PresenceSignals, conversationActive: Bool, lastConversation: Date?,
+                                now: Date = Date(), thresholds t: Thresholds = Thresholds()) -> Presence {
+        if s.screenLocked { return .locked }
+        // A call outranks everything else that is on screen: never speak over it or move things it may be sharing.
+        if s.micInUseByOthers { return .inCall }
+        if conversationActive { return .engaged }
+        if let last = lastConversation, now.timeIntervalSince(last) < t.engagedWindow { return .engaged }
+        if s.idleSeconds >= t.awayAfter { return .away }
+        return .busy(fullscreen: s.frontIsFullscreen)
+    }
+
+    /// The user can't see or hear anything right now; news waits until they are back.
+    public var isAbsent: Bool { self == .away || self == .locked }
+}
+
+// MARK: - May the AI do this step now?
+
+/// What a UI step needs from the machine. Derived from the CUA action, never from the model's say-so.
+public enum StepNeed: String, Sendable, Codable, CaseIterable {
+    /// Works on a window in the background: AX reads, AX press/set value on native controls, shell, code.
+    case background
+    /// The target window must be in front (coordinate clicks, web content in a Stage Manager strip window, …).
+    case foreground
+    /// Needs the real pointer: hover-only controls, dragging a scrubber, canvases.
+    case pointer
+}
+
+public enum ActDecision: Equatable, Sendable {
+    /// Do it now.
+    case go
+    /// Do it now, then put the user's front app (and pointer, for `.pointer`) back where they were.
+    case goThenRestore
+    /// The user is using the computer: wait until they pause (or lend the screen), don't take it.
+    case waitForUser(reason: String)
+    /// Not possible in this state; stop this step and try again later.
+    case pause(reason: String)
+
+    public var allowsNow: Bool { self == .go || self == .goThenRestore }
+}
+
+public enum ActPolicy {
+    public static func decide(_ need: StepNeed, _ presence: Presence) -> ActDecision {
+        switch (need, presence) {
+        case (_, .locked):
+            return .pause(reason: SessionState.lockedMessage)
+        case (.background, _):
+            return .go
+        case (_, .engaged):
+            return .go   // in front of the user, who can stop it any time (input lease)
+        case (_, .away):
+            return .goThenRestore
+        case (_, .busy):
+            return .waitForUser(reason: "用户正在用电脑，这一步需要\(need == .pointer ? "鼠标" : "前台窗口")，等用户停下或同意借用屏幕后再做")
+        case (_, .inCall):
+            return .pause(reason: "用户正在通话或开会，屏幕可能在共享，这一步需要\(need == .pointer ? "鼠标" : "前台窗口")，通话结束后再做")
+        }
+    }
+}

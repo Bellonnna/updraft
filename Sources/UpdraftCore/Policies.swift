@@ -9,10 +9,12 @@ public struct InteractionSnapshot: Sendable {
     public var allowTaskWake: Bool
     /// The user talked with us a few minutes ago (likely still at the desk, waiting for the result).
     public var recentlyActive: Bool
+    /// Where the user's attention is. nil = unknown (no presence monitor): behave as before.
+    public var presence: Presence?
     public init(mode: InteractionMode, userSpeaking: Bool = false, assistantSpeaking: Bool = false, allowTaskWake: Bool = true,
-                recentlyActive: Bool = false) {
+                recentlyActive: Bool = false, presence: Presence? = nil) {
         self.mode = mode; self.userSpeaking = userSpeaking; self.assistantSpeaking = assistantSpeaking; self.allowTaskWake = allowTaskWake
-        self.recentlyActive = recentlyActive
+        self.recentlyActive = recentlyActive; self.presence = presence
     }
 }
 
@@ -21,6 +23,12 @@ public enum NoticeDecision: Equatable, Sendable {
     case speakWhenIdle
     case speakNow
     case wakeAndSpeak
+    /// One-sentence system notification (visible over full-screen apps); clicking it wakes us to say the rest.
+    case banner
+    /// Same, without sound: the user is in a call.
+    case silentBanner
+    /// The user is away or the screen is locked: keep it and post one banner when they are back.
+    case holdForReturn
 }
 
 public enum NoticePolicy {
@@ -38,6 +46,18 @@ public enum NoticePolicy {
     }
 
     public static func decide(_ priority: NoticePriority, _ ui: InteractionSnapshot) -> NoticeDecision {
+        if priority == .ambient || ui.mode == .off { return .hudOnly }
+        // Talking with us right now (even during a call: the user chose to): voice, as before.
+        if ui.mode == .active { return voice(priority, ui) }
+        switch ui.presence {
+        case .inCall?: return .silentBanner
+        case .away?, .locked?: return .holdForReturn
+        case .busy?: return .banner
+        case .engaged?, nil: return voice(priority, ui)
+        }
+    }
+
+    private static func voice(_ priority: NoticePriority, _ ui: InteractionSnapshot) -> NoticeDecision {
         switch (priority, ui.mode) {
         case (.ambient, _): return .hudOnly
         case (_, .off): return .hudOnly

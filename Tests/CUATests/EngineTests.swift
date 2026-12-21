@@ -3,7 +3,7 @@ import XCTest
 import UpdraftCore
 
 private actor MockAX: AXBackend {
-    enum Effect { case immediate, notification, silent, never, unsupportedPress, staleAfterTyping, staleDuringKey }
+    enum Effect { case immediate, notification, silent, never, unsupportedPress, staleAfterTyping, staleDuringKey, unverifiable }
 
     private let effect: Effect
     private let allowCount: Int
@@ -116,6 +116,11 @@ private actor MockAX: AXBackend {
         !moved && button.frame.contains(point) ? button : nil
     }
 
+    func dispatchWithNote(_ action: CUAAction, pid: pid_t) async throws -> String? {
+        try dispatch(action, pid: pid)
+        return effect == .unverifiable ? LiteralTyping.Verification.unverifiable.note : nil
+    }
+
     func dispatch(_ action: CUAAction, pid: pid_t) throws {
         observedAtDispatch = notify != nil
         writes.append(action)
@@ -167,6 +172,16 @@ private actor MockAX: AXBackend {
 
 @MainActor
 final class EngineTests: XCTestCase {
+    func testUnverifiableWriteSucceedsWithVisibleNote() async {
+        let ax = MockAX(.unverifiable)
+        let report = await ax.engine().act([ActStep(.typeText("text"))], in: .pid(42))
+        XCTAssertEqual(report.completed, 1)
+        XCTAssertNil(report.failedIndex)
+        XCTAssertTrue(CUAToolSchema.reportText(report, total: 1).contains("无法核实"))
+        let actions = await ax.writes
+        XCTAssertEqual(actions.count, 1)
+    }
+
     func testTypedReturnRequiresApprovalBeforeAnyDispatch() async {
         let ax = MockAX(allowCount: 2)
         let action = CUAAction.typeTextAt(.ref(.init(index: 0, stateVersion: 1)), "a\r\nb\t\n")

@@ -57,6 +57,79 @@ final class EnablementTests: XCTestCase {
     private let enabled = ["AXManualAccessibility=true", "AXEnhancedUserInterface=true"]
     private let restored = ["AXManualAccessibility=false", "AXEnhancedUserInterface=false"]
 
+    func testStageManagerSkipsFlagsReportsStatusAndRecovers() async throws {
+        let writer = FakeWriter("com.google.Chrome")
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let thumbnail = CGRect(x: -233, y: 490, width: 162, height: 145)
+        let backend = LiveAXBackend(attributeWriter: writer, warmupTimeout: .milliseconds(20),
+                                    webWindow: { pid, id in
+            XCTAssertEqual(pid, 42)
+            XCTAssertEqual(id, 77)
+            return WebWindow(onScreen: true, bounds: thumbnail)
+        }) { app, _ in
+            writer.state.withLock { $0.walks += 1 }
+            var rows = [UIElementInfo(index: 0, role: "AXButton")]
+            if app.isActive == true {
+                rows += [.init(index: 1, role: "AXWebArea"), .init(index: 2, role: "AXLink", depth: 1)]
+            }
+            return AppState(app: app, windowTitle: "Tab", stateVersion: 1, elements: rows,
+                            windowNumber: 77, windowFrame: screen, windowVisible: true, displayFrames: [screen])
+        }
+        let state = try await backend.read(app, maxElements: 300)
+        XCTAssertGreaterThanOrEqual(writer.state.withLock { $0.walks }, 2)
+        XCTAssertEqual(state.webContentUnavailable, "background_window")
+        XCTAssertEqual(state.elements.first?.role, "AXButton")
+        let json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(state)) as? [String: Any]
+        XCTAssertEqual(json?["web_content_unavailable"] as? String, "background_window")
+        XCTAssertTrue(Outline.describe(state, since: nil).contains("locate_on_screen"))
+        let active = AppSummary(pid: app.pid, bundleID: app.bundleID, name: app.name, isActive: true)
+        let restored = try await backend.read(active, maxElements: 300)
+        XCTAssertNil(restored.webContentUnavailable)
+        XCTAssertFalse(Outline.describe(restored, since: state).contains("台前调度"))
+        let hidden = try await backend.read(app, maxElements: 300)
+        XCTAssertTrue(Outline.describe(hidden, since: restored).contains("台前调度"))
+        await backend.close()
+        XCTAssertTrue(writer.log.isEmpty)
+    }
+
+    func testWindowGeometryAccountsForAdjacentDisplaysAndForegroundPopups() {
+        let first = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let second = CGRect(x: -1200, y: 0, width: 1200, height: 800)
+        let state = AppState(app: app, windowTitle: nil, stateVersion: 1, elements: [],
+                             windowFrame: first, displayFrames: [first, second])
+        func background(_ rect: CGRect, active: Bool = false) -> Bool {
+            WebWindow.isBackground(state, active: active, window: .init(onScreen: true, bounds: rect))
+        }
+        XCTAssertTrue(WebWindow.isBackground(state, active: false, window: .init(onScreen: false, bounds: first)))
+        XCTAssertTrue(background(CGRect(x: 900, y: 0, width: 800, height: 600)))
+        XCTAssertFalse(background(CGRect(x: -400, y: -150, width: 800, height: 600)))
+        XCTAssertTrue(background(CGRect(x: 0, y: 0, width: 420, height: 300)))
+        let popup = CGRect(x: 40, y: 50, width: 162, height: 145)
+        XCTAssertTrue(background(popup))
+        XCTAssertFalse(background(popup, active: true))
+        XCTAssertFalse(WebWindow.isBackground(state, active: false, window: nil))
+        let hidden = AppState(app: app, windowTitle: nil, stateVersion: 2, elements: [],
+                              windowFrame: first, windowVisible: false, displayFrames: [first])
+        XCTAssertTrue(WebWindow.isBackground(hidden, active: false, window: nil))
+    }
+
+    func testMinimizedEmptyWebAreaDefersEscalationUntilVisible() async throws {
+        let writer = FakeWriter("com.google.Chrome")
+        let backend = LiveAXBackend(attributeWriter: writer, warmupTimeout: .zero) { app, _ in
+            let visible = app.isActive == true
+            return AppState(app: app, windowTitle: nil, stateVersion: 1,
+                            elements: [.init(index: 0, role: "AXWebArea")], windowVisible: visible)
+        }
+        let hidden = try await backend.read(app, maxElements: 300)
+        XCTAssertEqual(hidden.webContentUnavailable, "background_window")
+        XCTAssertTrue(writer.log.isEmpty)
+        let active = AppSummary(pid: app.pid, bundleID: app.bundleID, name: app.name, isActive: true)
+        let visible = try await backend.read(active, maxElements: 300)
+        XCTAssertNil(visible.webContentUnavailable)
+        XCTAssertEqual(writer.writes, enabled)
+        await backend.close()
+    }
+
     func testEmptyVisibleChildrenOnFirstChromeWalk() async throws {
         let writer = FakeWriter("com.google.Chrome")
         let backend = LiveAXBackend(attributeWriter: writer) { app, _ in

@@ -1,6 +1,41 @@
 import ApplicationServices
 import Foundation
 
+/// Stage Manager can leave AX reporting the full window frame while the
+/// WindowServer is displaying a small, partly off-screen thumbnail.
+struct WebWindow: Sendable {
+    let onScreen: Bool
+    let bounds: CGRect?
+
+    static func live(pid: pid_t, number: CGWindowID) -> WebWindow? {
+        guard number != 0,
+              let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, number) as? [[String: Any]],
+              let row = rows.first, row[kCGWindowNumber as String] as? CGWindowID == number,
+              row[kCGWindowOwnerPID as String] as? pid_t == pid else { return nil }
+        let rect = row[kCGWindowBounds as String] as? [String: Any]
+        return WebWindow(onScreen: row[kCGWindowIsOnscreen as String] as? Bool ?? false,
+                         bounds: rect.flatMap { CGRect(dictionaryRepresentation: $0 as CFDictionary) })
+    }
+
+    static func isBackground(_ state: AppState, active: Bool?, window: WebWindow?) -> Bool {
+        if (window?.onScreen ?? state.windowVisible) == false { return true }
+        guard let frame = window?.bounds ?? state.windowFrame else { return false }
+        if frame.isEmpty { return true }
+        // Do not mistake a small foreground popup for a strip thumbnail.
+        if active != true {
+            if frame.width < 320, frame.height < 240 { return true }
+            if WindowChoice.isThumbnail(scSize: window?.bounds?.size, axSize: state.windowFrame?.size) { return true }
+        }
+        guard let displays = state.displayFrames, !displays.isEmpty else { return false }
+        // Count portions on both sides of a display seam, ignoring mirrored duplicates.
+        let visible = Set(displays).reduce(CGFloat.zero) { area, display in
+            let portion = frame.intersection(display)
+            return area + portion.width * portion.height
+        }
+        return visible < frame.width * frame.height / 2
+    }
+}
+
 /// A web area need not be actionable or in the numbered outline. Only a complete
 /// negative search is evidence that Enhanced UI is needed. nil means unknown.
 enum WebAreaScan {

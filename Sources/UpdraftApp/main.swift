@@ -24,6 +24,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .appendingPathComponent("Updraft/waiting-tasks.json")))
     private let leases = InputLeaseManager()
     private var controller: InteractionController?
+    private var presenceTask: Task<Void, Never>?
+    private var powerKeeper: PowerKeeper?
     private var hotkey: HotKey?
     private var toggleItem: NSMenuItem!
     private var statusLine: NSMenuItem!
@@ -201,6 +203,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let timingLog = selfTestLog ?? appLog
         await ic.setTurnTimingSink { timingLog.write($0.description) }
         await ic.start()
+        // Where the user's attention is: decides how finished work is reported (voice / quiet card / later).
+        let monitor = PresenceMonitor()
+        presenceTask?.cancel()
+        presenceTask = Task { for await s in monitor.changes() { await ic.updatePresence(s) } }
+        powerKeeper = PowerKeeper(hub: hub)
         appLog.write("模型：\(Self.label(provider.id))")
         modelLabel = Self.label(provider.id)
         refreshStatus()
@@ -217,6 +224,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func interactionSettings() -> InteractionController.Settings {
         var s = InteractionController.Settings()
         let argv = CommandLine.arguments
+        // Automated runs never chime on the user's speakers.
+        if UserDefaults.standard.object(forKey: "noticeSound") as? Bool == false || argv.contains("--selftest") { s.noticeSound = false }
         if let i = argv.firstIndex(of: "--rotate-turns"), i + 1 < argv.count, let n = Int(argv[i + 1]) {
             s.rotateAfterTurns = n
             s.rotateQuietGap = 1

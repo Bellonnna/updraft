@@ -16,20 +16,20 @@ final class LiteralTypingTests: XCTestCase {
                 writable: { (.success, true) }, windowReady: { true },
                 read: { .init(count: received.joined().utf16.count, selection: nil) },
                 insert: { received.append($0); return .success })
-            XCTAssertTrue(inserted)
+            XCTAssertNotNil(inserted)
             XCTAssertEqual(received, [payload])
             for target in [area, nil] {
                 let usedAX = try LiteralTyping.insertIfSupported(action, in: target, secure: { false },
                     writable: { (.success, false) }, windowReady: { true }, read: { self.empty },
                     insert: { _ in XCTFail("Not writable"); return .failure })
-                XCTAssertFalse(usedAX)
+                XCTAssertNil(usedAX)
             }
         }
     }
 
     func testUnsupportedAndFailedProbesAllowKeyboardFallback() throws {
         for status in [AXError.cannotComplete, .failure, .invalidUIElement, .attributeUnsupported] {
-            XCTAssertFalse(try LiteralTyping.insertIfSupported(.typeText(payload), in: area,
+            XCTAssertNil(try LiteralTyping.insertIfSupported(.typeText(payload), in: area,
                 secure: { false }, writable: { (status, true) }, windowReady: { true },
                 read: { self.empty }, insert: { _ in XCTFail("Probe failed"); return .failure }))
         }
@@ -37,7 +37,7 @@ final class LiteralTypingTests: XCTestCase {
 
     func testControlCharactersSkipAXBeforeProbe() throws {
         for value in ["query\n", "\r", "a\r\nb", "x\ty"] {
-            XCTAssertFalse(try LiteralTyping.insertIfSupported(.typeText(value), in: area,
+            XCTAssertNil(try LiteralTyping.insertIfSupported(.typeText(value), in: area,
                 secure: { false }, writable: { XCTFail("Unexpected probe"); return (.success, true) },
                 windowReady: { true }, read: { self.empty }, insert: { _ in XCTFail(); return .failure }))
         }
@@ -75,27 +75,84 @@ final class LiteralTypingTests: XCTestCase {
         }
     }
 
-    func testSilentNoOpAndLostReadbackAreUnconfirmed() {
+    func testSilentNoOpAndLostReadbackAreUnconfirmed() async throws {
         for count in [0, nil] {
             var attempts = 0
-            XCTAssertThrowsError(try LiteralTyping.insertIfSupported(.typeText(payload), in: area,
+            let before = try XCTUnwrap(LiteralTyping.insertIfSupported(.typeText(payload), in: area,
                 secure: { false }, writable: { (.success, true) }, windowReady: { true },
-                read: { attempts == 0 ? self.empty : .init(count: count, selection: nil) },
-                insert: { _ in attempts += 1; return .success })) { error in
+                read: { self.empty }, insert: { _ in attempts += 1; return .success }))
+            do {
+                _ = try await LiteralTyping.verify(before, read: { .init(count: count, selection: nil) })
+                XCTFail("Missing readback")
+            } catch {
                 XCTAssertTrue(String(describing: error).contains("未确认写入"))
             }
             XCTAssertEqual(attempts, 1)
         }
     }
 
-    func testEqualLengthReplacementCanBeConfirmedBySelection() throws {
+    func testEqualLengthReplacementCanBeConfirmedBySelection() async throws {
         var selection = NSRange(location: 1, length: 2)
-        XCTAssertTrue(try LiteralTyping.insertIfSupported(.typeText("ab"), in: area,
+        let before = try XCTUnwrap(LiteralTyping.insertIfSupported(.typeText("ab"), in: area,
             secure: { false }, writable: { (.success, true) }, windowReady: { true },
             read: { .init(count: 4, selection: selection) }, insert: { _ in
                 selection = NSRange(location: 3, length: 0)
                 return .success
             }))
+        let result = try await LiteralTyping.verify(before, read: { .init(count: 4, selection: selection) })
+        XCTAssertEqual(result, .confirmed)
+    }
+
+    func testDelayedReadbackAndUnobservableBaseline() async throws {
+        var reads = 0
+        let result = try await LiteralTyping.verify(empty, read: {
+            reads += 1
+            return .init(count: reads < 3 ? 0 : 2, selection: nil)
+        })
+        XCTAssertEqual(result, .confirmed)
+        XCTAssertEqual(reads, 3)
+        let unavailable = try await LiteralTyping.verify(.init(count: nil, selection: nil), read: {
+            XCTFail("Nothing to compare")
+            return self.empty
+        })
+        XCTAssertEqual(unavailable, .unverifiable)
+        XCTAssertTrue(unavailable.note?.contains("无法核实") == true)
+    }
+
+    func testTypingStateUsesRangeAndCountBeforeFetchingValue() throws {
+        var range = CFRange(location: 7, length: 3)
+        let axRange = try XCTUnwrap(AXValueCreate(.cfRange, &range))
+        let state = LiveAXBackend.typingState { keys in
+            XCTAssertEqual(keys, [kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute])
+            return [NSNumber(value: 10), axRange]
+        }
+        XCTAssertEqual(state.count, 10)
+        XCTAssertEqual(state.selection, NSRange(location: 7, length: 3))
+        let fallback = LiveAXBackend.typingState { keys in
+            if keys == [kAXValueAttribute] { return ["🌊" as NSString] }
+            return [NSNull(), NSNull()]
+        }
+        XCTAssertEqual(fallback.count, 2)
+        XCTAssertNil(fallback.selection)
+        let unavailable = LiveAXBackend.typingState { _ in throw CUAError.stale }
+        XCTAssertNil(unavailable.count)
+        XCTAssertNil(unavailable.selection)
+    }
+
+    func testRemoteFocusAvoidsInspectionAndRequiresSameHandle() throws {
+        let remote = try LiveAXBackend.unlistedFocus(owner: 43, target: 42) {
+            XCTFail("Foreign node must not be inspected")
+            return self.area
+        }
+        XCTAssertNil(remote)
+        XCTAssertEqual(try LiveAXBackend.unlistedFocus(owner: 42, target: 42) { self.area }, area)
+        XCTAssertThrowsError(try LiveAXBackend.unlistedFocus(owner: 0, target: 42) { self.area })
+        // Creating handles does not contact either application.
+        let node = AXUIElementCreateApplication(43)
+        XCTAssertTrue(LiveAXBackend.sameFocus(node, AXUIElementCreateApplication(43)))
+        XCTAssertFalse(LiveAXBackend.sameFocus(node, AXUIElementCreateApplication(44)))
+        XCTAssertFalse(LiveAXBackend.sameFocus(node, nil))
+        XCTAssertTrue(LiveAXBackend.sameFocus(nil, nil))
     }
 
     // UPDRAFT_R27_TEXTEDIT=1 tools/build.sh test --filter testBackgroundTextEditSubstitution

@@ -206,7 +206,7 @@ public actor CUAEngine {
                     let start = ContinuousClock.now
                     var checkFocus: ElementRef?
                     do {
-                        checkFocus = try await send(plan, app: app) { dispatched in
+                        checkFocus = try await send(plan, app: app, note: &timing.note) { dispatched in
                             if dispatched.countsForProgress { countForProgress = true }
                             guard event == nil else { return } // AXPress fallback is still one step.
                             settle.arm()
@@ -550,7 +550,8 @@ public actor CUAEngine {
     }
 
     /// Return the exact element to verify if a background press became AXFocus.
-    private func send(_ plan: Plan, app: AppSummary, willDispatch: (CUAAction) -> Void) async throws -> ElementRef? {
+    private func send(_ plan: Plan, app: AppSummary, note: inout String?,
+                      willDispatch: (CUAAction) -> Void) async throws -> ElementRef? {
         func authorizedDispatch(_ action: CUAAction, _ descriptor: ActionDescriptor) async throws {
             try Task.checkCancellation()
             guard await preflight(descriptor) else { throw CUAError.failure("preflight 拒绝派发 \(descriptor.kind)") }
@@ -598,7 +599,7 @@ public actor CUAEngine {
                     try await backend.dispatch(action, pid: app.pid)
                 }
             } else {
-                try await backend.dispatch(action, pid: app.pid)
+                note = try await backend.dispatchWithNote(action, pid: app.pid)
             }
         }
         func focus(_ ref: ElementRef) async throws -> ElementRef {

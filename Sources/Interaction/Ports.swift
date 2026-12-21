@@ -22,6 +22,13 @@ public protocol HUDSink: Sendable {
     func setState(_ s: HUDState) async
     func toast(_ text: String) async
     func showTasks(_ tasks: [TaskSnapshot]) async
+    /// One-sentence news that stays on screen (also over full-screen apps) until clicked; clicking calls `onClick`.
+    /// `sound`: a soft chime, off during calls.
+    func notice(_ text: String, sound: Bool, onClick: @escaping @Sendable () -> Void) async
+}
+
+public extension HUDSink {
+    func notice(_ text: String, sound: Bool, onClick: @escaping @Sendable () -> Void) async { await toast(text) }
 }
 
 /// Fast-path actions the realtime model may call directly (single, unambiguous steps).

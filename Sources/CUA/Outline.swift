@@ -3,6 +3,10 @@ import Foundation
 enum Outline {
     static func describe(_ s: AppState, since previous: AppState?) -> String {
         var lines = ["\(s.name) pid=\(s.pid) v=\(s.stateVersion) \(s.windowTitle ?? "")"]
+        if s.webContentUnavailable == "background_window" {
+            lines.append("web_content_unavailable: \"background_window\"")
+            lines.append("该窗口在后台（台前调度侧栏或已最小化），浏览器没有渲染网页内容。请用户将窗口切到前台，或用 locate_on_screen 识别截图。")
+        }
         let current = rows(s.elements)
         if let previous, sameWindow(previous, s), let changes = delta(rows(previous.elements), current) {
             lines += changes
