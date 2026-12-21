@@ -32,6 +32,11 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
     private var sending = false
     private var seenCallIDs = Set<String>()
     private var resampler = Upsampler16to24()
+    private let turnFrames = TurnFramePrefetch()
+    /// Ids of auto-attached turn images still in the conversation; older ones are deleted to bound context.
+    private var turnImageIDs: [String] = []
+    private var turnImageSeq = 0
+    static let turnImageBudget = 2
 
     public init(options: Options, connectionFactory: (@Sendable (URLRequest) -> WSConnection)? = nil) {
         self.options = options
@@ -53,7 +58,8 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
                                          "parameters": JSONText.schema($0.parametersJSON)] },
             "audio": [
                 "input": ["format": ["type": "audio/pcm", "rate": 24_000],
-                          "turn_detection": ["type": options.turnDetection],
+                          // We send response.create ourselves after attaching the turn frame (see handle).
+                          "turn_detection": ["type": options.turnDetection, "create_response": false],
                           "transcription": ["model": "gpt-4o-transcribe"]],
                 "output": ["format": ["type": "audio/pcm", "rate": 24_000], "voice": config.voice ?? options.voice],
             ],
@@ -125,6 +131,28 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
 
     public func interrupt() { enqueue(["type": "response.cancel"]) }
 
+    public func setTurnFrameSource(_ source: TurnFrameSource?) { turnFrames.setSource(source) }
+
+    /// The user's audio turn is committed: attach the screen if it changed, then ask for the reply.
+    /// Order on the socket is image item → response.create, so the reply already sees the frame.
+    private func respondToCommittedTurn() async {
+        if let tf = await turnFrames.take() {
+            let id: String = lock.withLock { turnImageSeq += 1; return "upd_turn_\(turnImageSeq)" }
+            enqueue(["type": "conversation.item.create", "item": ["id": id, "type": "message", "role": "user", "content": [
+                ["type": "input_text", "text": tf.note],
+                ["type": "input_image", "image_url": "data:image/jpeg;base64,\(tf.frame.jpeg.base64EncodedString())"],
+            ]]])
+            let stale: [String] = lock.withLock {
+                turnImageIDs.append(id)
+                let drop = max(0, turnImageIDs.count - Self.turnImageBudget)
+                defer { turnImageIDs.removeFirst(drop) }
+                return Array(turnImageIDs.prefix(drop))
+            }
+            for old in stale { enqueue(["type": "conversation.item.delete", "item_id": old]) }
+        }
+        enqueue(["type": "response.create"])
+    }
+
     public func close() async {
         receiveTask?.cancel()
         lock.withLock { ws }?.close()
@@ -151,7 +179,10 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
             cont.yield(.userStartedSpeaking)
             cont.yield(.stopPlayback)   // barge-in: flush local playback immediately
         case "input_audio_buffer.speech_stopped":
+            turnFrames.start()   // overlaps the server's commit; usually ready before it arrives
             cont.yield(.userStoppedSpeaking)
+        case "input_audio_buffer.committed":
+            Task { [weak self] in await self?.respondToCommittedTurn() }
         case "conversation.item.input_audio_transcription.delta":
             cont.yield(.userTranscript(text: e["delta"] as? String ?? "", final: false))
         case "conversation.item.input_audio_transcription.completed":

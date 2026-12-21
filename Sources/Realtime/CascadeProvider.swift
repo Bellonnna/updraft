@@ -117,6 +117,7 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
     private var lastPartial = ""
     private var pendingContext: [String] = []
     private var latestFrame: Data?
+    private let turnFrames = TurnFramePrefetch()
     private var turn: Task<Void, Never>?
     private var speakingUntil = Date.distantPast
     private var turnActive = false
@@ -166,6 +167,7 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
 
     private func speechStarted(barge: Bool) {
         if barge { interrupt() }
+        turnFrames.discard()   // a new utterance: the screen is read again when it ends
         emit(.userStartedSpeaking)
         let (n, head) = lock.withLock { () -> (Int, Data) in
             utterance += 1; lastPartial = ""
@@ -181,6 +183,7 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
     }
 
     private func speechEnded() {
+        turnFrames.start()   // runs while the recognizer finalizes, so the turn doesn't wait for it
         emit(.userStoppedSpeaking)
         stt.end()
         let n = lock.withLock { utterance }
@@ -213,12 +216,21 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
             return (c, f)
         }
         let text = context.isEmpty ? userText : "【新的背景信息】\n\(context)\n\n【用户说】\(userText)"
+        let frames = turnFrames
         lock.withLock {
             turn?.cancel()
             turnGeneration += 1
             let g = turnGeneration
             turnActive = true
-            turn = Task { [weak self] in await self?.runTurn(text: text, image: frame, generation: g) }
+            turn = Task { [weak self] in
+                // An explicit look (or wake keyframe) wins; otherwise attach the screen if it changed.
+                var text = text, image = frame
+                if image == nil, let tf = await frames.take() {
+                    image = tf.frame.jpeg
+                    text = "\(tf.note)\n\(text)"
+                }
+                await self?.runTurn(text: text, image: image, generation: g)
+            }
         }
     }
 
@@ -310,6 +322,8 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
     public func sendFrame(_ frame: EncodedFrame) {
         lock.withLock { latestFrame = frame.jpeg }
     }
+
+    public func setTurnFrameSource(_ source: TurnFrameSource?) { turnFrames.setSource(source) }
 
     public func injectContext(_ pack: ContextPack) async {
         var lines: [String] = []

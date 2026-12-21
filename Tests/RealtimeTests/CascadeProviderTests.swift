@@ -175,6 +175,24 @@ final class CascadeProviderTests: XCTestCase {
         await p.close(); t.cancel()
     }
 
+    func testTurnFrameIsAttachedWhenNoExplicitLook() async throws {
+        let brain = FakeBrain(), stt = FakeSTT(), tts = FakeTTS()
+        let p = CascadeProvider(brain: brain, stt: stt, tts: tts)
+        let shot = TurnFrame(frame: EncodedFrame(jpeg: Data([7]), capturedAt: Date(), displayID: 1, pixelWidth: 1, pixelHeight: 1,
+                                                 pointsPerPixel: 1), note: "（自动附上的窗口）")
+        p.setTurnFrameSource { shot }
+        try await p.connect(RealtimeSessionConfig(instructions: "x", tools: []))
+        let log = EventLog(); let t = run(p, log)
+        p.sendAudio(tone(ms: 100, amplitude: 50))
+        p.sendAudio(tone(ms: 300, amplitude: 3000))
+        p.sendAudio(tone(ms: 800, amplitude: 50))
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(brain.sent.count, 1)
+        XCTAssertEqual(brain.sent.first?.1, Data([7]))
+        XCTAssertTrue(brain.sent.first?.0.hasPrefix("（自动附上的窗口）") == true)
+        await p.close(); t.cancel()
+    }
+
     func testToolFirstSpeaksFillerRightAway() async throws {
         let brain = FakeBrain(), stt = FakeSTT(), tts = FakeTTS()
         brain.script = [.toolCall(callID: "c1", name: "look_screen", argumentsJSON: "{}"), .textDelta("屏幕上是 Safari"), .turnDone]

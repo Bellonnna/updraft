@@ -269,6 +269,11 @@ final class RecorderVision: VisionSource, @unchecked Sendable {
 
     static func mouse() -> CGPoint { CGEvent(source: nil)?.location ?? .zero }
 
+    func screenSignature() async -> [UInt8]? {
+        let recorder = self.recorder
+        return await MainActor.run { recorder.recentFrames().last?.gray }
+    }
+
     /// Frame of the focused window, via AX.
     static func focusedWindowRect() -> CGRect? {
         var app: CFTypeRef?, win: CFTypeRef?, pos: CFTypeRef?, size: CFTypeRef?

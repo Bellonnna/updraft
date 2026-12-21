@@ -114,6 +114,7 @@ final class LoggingProvider: RealtimeProvider, @unchecked Sendable {
     }
     func interrupt() { log.write("interrupt（插话打断）"); base.interrupt() }
     func close() async { log.write("close"); await base.close() }
+    func setTurnFrameSource(_ source: TurnFrameSource?) { base.setTurnFrameSource(source) }
 }
 
 /// A microphone that "speaks" scripted phrases with system TTS, waiting for each reply.

@@ -50,6 +50,12 @@ public protocol VisionSource: Sendable {
     func watch(_ target: LookTarget, threshold: Double) -> AsyncStream<Void>
     /// Capture one app's own window (works for background windows and under Stage Manager; never activates the app).
     func lookApp(_ app: String) async throws -> LookShot
+    /// 32×32 luminance of the latest captured screen, for cheap "did anything change" checks. nil if unknown.
+    func screenSignature() async -> [UInt8]?
+}
+
+public extension VisionSource {
+    func screenSignature() async -> [UInt8]? { nil }
 }
 
 public struct VisionUnsupported: Error, CustomStringConvertible {

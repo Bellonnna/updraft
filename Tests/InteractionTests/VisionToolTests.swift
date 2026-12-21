@@ -121,3 +121,18 @@ final class VisionToolTests: XCTestCase {
         XCTAssertFalse(tools.contains("look_screen"))
     }
 }
+
+final class TurnFrameChangeTests: XCTestCase {
+    func testSmallFlickerIsNotAChange() {
+        let a = [UInt8](repeating: 100, count: 1024)
+        var b = a
+        for i in 0..<5 { b[i] = 200 }          // a blinking caret / clock: a few cells
+        XCTAssertFalse(InteractionController.visiblyChanged(a, b))
+        for i in 0..<40 { b[i] = 200 }         // a new panel / scrolled page
+        XCTAssertTrue(InteractionController.visiblyChanged(a, b))
+    }
+
+    func testMismatchedSignaturesCountAsChanged() {
+        XCTAssertTrue(InteractionController.visiblyChanged([1, 2], [1, 2, 3]))
+    }
+}

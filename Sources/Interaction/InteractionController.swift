@@ -12,6 +12,9 @@ public actor InteractionController {
         public var minLookInterval: TimeInterval = 1.5
         /// Attach a crop around the mouse when the user says "this/here" (local, no model round trip).
         public var autoLookOnDeixis = true
+        /// When the user stops talking, attach the focused window if the screen changed since the model last saw it,
+        /// so "what's this / click that" is answered without a look_screen round trip. Live-video providers ignore it.
+        public var autoAttachTurnFrame = true
         public var maxWatches = 4
         public var allowTaskWake = true
         /// A finished task wakes us to report it if the user talked with us within this window.
@@ -30,7 +33,7 @@ public actor InteractionController {
     - 后台任务的进展会以系统消息出现，用一两句话转述就行，不要念细节。
     - 后台任务需要确认时，屏幕上会弹出本地确认框，只有用户亲手点"允许"才会执行。你只需提醒用户去点；用户明确说不要时可以调用 confirm_task(approved: false) 拒绝。
     - 用户说"先这样""没事了""你休息吧"时调用 go_standby。
-    - 你平时看不到屏幕。需要看时用 look_screen，范围尽量小（pointer/focus 优先，必要时才 screen/all）；用户说"这个/这里"时系统会自动附上鼠标附近的截图。要等屏幕上某个变化（进度条、弹窗、加载完成）就用 watch_screen 布哨兵，不要反复截图。用截图里的位置做标注时，overlay_* 传 shot_id 和像素坐标。
+    - 你平时看不到屏幕。用户说完话时，如果屏幕有变化，系统会自动附上当前窗口的截图（带 shot_id），这时直接回答，不要再 look_screen。需要看别处时用 look_screen，范围尽量小（pointer/focus 优先，必要时才 screen/all）；用户说"这个/这里"时系统会自动附上鼠标附近的截图。要等屏幕上某个变化（进度条、弹窗、加载完成）就用 watch_screen 布哨兵，不要反复截图。用截图里的位置做标注时，overlay_* 传 shot_id 和像素坐标。
     - 用户提到以前说过的事而你不记得时，用 recall_history 翻记录；用户的偏好、约定等值得长期记住的，用 remember 记下来。
     说话要短，像一个坐在旁边的同事。
     """
@@ -46,6 +49,8 @@ public actor InteractionController {
     private let ledger: ContextLedger?
     private let vision: (any VisionSource)?
     private var lastLookAt: Date?
+    /// Screen signature at the last frame the model received (auto-attached or looked at).
+    private var seenSignature: [UInt8]?
     private var watches: [String: Task<Void, Never>] = [:]
     private var settings: Settings
 
@@ -165,6 +170,12 @@ public actor InteractionController {
     /// because the provider's own conversation memory died with the old connection.
     private func ensureConnected() async throws {
         guard !connected else { return }
+        if settings.autoAttachTurnFrame, vision != nil, !provider.wantsLiveVideo {
+            provider.setTurnFrameSource { [weak self] in await self?.turnFrame() }
+        } else {
+            provider.setTurnFrameSource(nil)
+        }
+        seenSignature = nil   // a new session has seen nothing yet
         try await provider.connect(RealtimeSessionConfig(instructions: settings.instructions, tools: allTools))
         connected = true
         sessionCount += 1
@@ -436,6 +447,7 @@ public actor InteractionController {
         do {
             let shot = try await vision.look(target)
             lastLookAt = Date()
+            if target == .screen || target == .all || target == .focus { seenSignature = await vision.screenSignature() }
             provider.sendFrame(shot.frame)
             if reason == "deixis" {
                 await provider.injectNotice("（用户在指代屏幕上的东西，已附上鼠标附近的截图 shot_id=\(shot.id)：\(shot.note)）", priority: .ambient)
@@ -445,6 +457,30 @@ public actor InteractionController {
         } catch {
             return ["error": "截图失败：\(error)"]
         }
+    }
+
+    /// The frame for the turn that just ended, or nil if the model already has an up-to-date view.
+    func turnFrame() async -> TurnFrame? {
+        guard let vision, mode == .active else { return nil }
+        let sig = await vision.screenSignature()
+        if let sig, let seen = seenSignature, !Self.visiblyChanged(seen, sig) { return nil }
+        guard let shot = try? await vision.look(.focus) else { return nil }
+        seenSignature = sig
+        lastLookAt = Date()
+        return TurnFrame(frame: shot.frame,
+                         note: "（用户说完话时的屏幕，系统自动附上：\(shot.note)，shot_id=\(shot.id)。画面已在对话里，不用再 look_screen）")
+    }
+
+    /// True when enough of the 32×32 luminance grid moved to matter (a scrolled page, a new window, a changed panel).
+    /// Cursor blinks and clock ticks stay under the bar.
+    static func visiblyChanged(_ a: [UInt8], _ b: [UInt8], cellDelta: Int = 10, minCells: Int = 6) -> Bool {
+        guard a.count == b.count, !a.isEmpty else { return true }
+        var n = 0
+        for i in a.indices where abs(Int(a[i]) - Int(b[i])) > cellDelta {
+            n += 1
+            if n >= minCells { return true }
+        }
+        return false
     }
 
     func lookApp(_ app: String) async -> [String: Any] {

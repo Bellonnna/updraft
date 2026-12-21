@@ -56,4 +56,80 @@ final class OpenAIRealtimeProviderTests: XCTestCase {
         let types = ws.sentJSON.compactMap { $0["type"] as? String }
         XCTAssertEqual(Array(types.suffix(2)), ["conversation.item.create", "response.create"])
     }
+
+    // MARK: Turn frames
+
+    private func connected(_ ws: FakeWS, source: TurnFrameSource?) async throws -> OpenAIRealtimeProvider {
+        let p = OpenAIRealtimeProvider(options: .init(apiKey: "sk"), connectionFactory: { _ in ws })
+        p.setTurnFrameSource(source)
+        try await p.connect(RealtimeSessionConfig(instructions: "hi", tools: []))
+        return p
+    }
+
+    private static let frame = TurnFrame(frame: EncodedFrame(jpeg: Data([0xFF, 0xD8]), capturedAt: Date(), displayID: 1,
+                                                             pixelWidth: 10, pixelHeight: 10, pointsPerPixel: 1),
+                                         note: "（自动附上）")
+
+    private func waitForSent(_ ws: FakeWS, type: String, count: Int = 1) async {
+        for _ in 0..<100 where ws.sentJSON.filter({ $0["type"] as? String == type }).count < count {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    func testServerVADDoesNotAutoRespond() async throws {
+        let ws = FakeWS()
+        _ = try await connected(ws, source: nil)
+        let td = (((ws.sentJSON.first?["session"] as? [String: Any])?["audio"] as? [String: Any])?["input"] as? [String: Any])?["turn_detection"] as? [String: Any]
+        XCTAssertEqual(td?["create_response"] as? Bool, false)
+    }
+
+    func testCommittedTurnWithoutSourceJustResponds() async throws {
+        let ws = FakeWS()
+        _ = try await connected(ws, source: nil)
+        ws.pushJSON(["type": "input_audio_buffer.speech_stopped"])
+        ws.pushJSON(["type": "input_audio_buffer.committed"])
+        await waitForSent(ws, type: "response.create")
+        XCTAssertEqual(ws.sentJSON.compactMap { $0["type"] as? String }, ["session.update", "response.create"])
+    }
+
+    func testCommittedTurnAttachesFrameBeforeResponse() async throws {
+        let ws = FakeWS()
+        _ = try await connected(ws, source: { Self.frame })
+        ws.pushJSON(["type": "input_audio_buffer.speech_stopped"])
+        ws.pushJSON(["type": "input_audio_buffer.committed"])
+        await waitForSent(ws, type: "response.create")
+        let types = ws.sentJSON.compactMap { $0["type"] as? String }
+        XCTAssertEqual(types, ["session.update", "conversation.item.create", "response.create"])
+        let content = (ws.sentJSON[1]["item"] as? [String: Any])?["content"] as? [[String: Any]]
+        XCTAssertEqual(content?.compactMap { $0["type"] as? String }, ["input_text", "input_image"])
+    }
+
+    func testUnchangedScreenSkipsImage() async throws {
+        let ws = FakeWS()
+        _ = try await connected(ws, source: { nil })
+        ws.pushJSON(["type": "input_audio_buffer.committed"])
+        await waitForSent(ws, type: "response.create")
+        XCTAssertFalse(ws.sentJSON.contains { $0["type"] as? String == "conversation.item.create" })
+    }
+
+    func testSlowFrameIsDroppedNotWaitedFor() async throws {
+        let ws = FakeWS()
+        _ = try await connected(ws, source: { try? await Task.sleep(nanoseconds: 3_000_000_000); return Self.frame })
+        let t0 = Date()
+        ws.pushJSON(["type": "input_audio_buffer.committed"])
+        await waitForSent(ws, type: "response.create")
+        XCTAssertLessThan(Date().timeIntervalSince(t0), 1.0)
+        XCTAssertFalse(ws.sentJSON.contains { $0["type"] as? String == "conversation.item.create" })
+    }
+
+    func testOldTurnImagesAreDeleted() async throws {
+        let ws = FakeWS()
+        _ = try await connected(ws, source: { Self.frame })
+        for i in 1...3 {
+            ws.pushJSON(["type": "input_audio_buffer.committed"])
+            await waitForSent(ws, type: "response.create", count: i)
+        }
+        let deletes = ws.sentJSON.filter { $0["type"] as? String == "conversation.item.delete" }
+        XCTAssertEqual(deletes.compactMap { $0["item_id"] as? String }, ["upd_turn_1"])
+    }
 }
