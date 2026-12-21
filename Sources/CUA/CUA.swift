@@ -9,10 +9,12 @@ public struct AppSummary: Codable, Sendable {
     public let pid: pid_t
     public let bundleID: String?
     public let name: String
-    public init(pid: pid_t, bundleID: String?, name: String) {
+    public let isActive: Bool?
+    public init(pid: pid_t, bundleID: String?, name: String, isActive: Bool? = nil) {
         self.pid = pid
         self.bundleID = bundleID
         self.name = name
+        self.isActive = isActive
     }
 }
 
@@ -110,6 +112,9 @@ public struct AppState: Codable, Sendable {
     public let windowTitle: String?
     /// WindowServer number for screenshots. windowID is the backend's outline identity.
     public let windowNumber: CGWindowID?
+    public let windowFrame: CGRect?
+    public let windowVisible: Bool?
+    let displayFrames: [CGRect]?
     public let windowID: UInt64?
     public let stateVersion: UInt64
     public let elements: [UIElementInfo]
@@ -118,12 +123,16 @@ public struct AppState: Codable, Sendable {
 
     public init(app: AppSummary, windowTitle: String?, stateVersion: UInt64,
                 elements: [UIElementInfo], readMs: Double = 0, truncated: Bool = false, windowID: UInt64? = nil,
-                windowNumber: CGWindowID? = nil) {
+                windowNumber: CGWindowID? = nil, windowFrame: CGRect? = nil,
+                windowVisible: Bool? = nil, displayFrames: [CGRect]? = nil) {
         pid = app.pid
         bundleID = app.bundleID
         name = app.name
         self.windowTitle = windowTitle
         self.windowNumber = windowNumber
+        self.windowFrame = windowFrame
+        self.windowVisible = windowVisible ?? app.isActive
+        self.displayFrames = displayFrames
         self.windowID = windowID
         self.stateVersion = stateVersion
         self.elements = elements

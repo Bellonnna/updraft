@@ -3,6 +3,11 @@ import CoreGraphics
 import UpdraftCore
 
 public actor CUAEngine {
+    private nonisolated let stepPipe = AsyncStream<CUAStepEvent>.makeStream(bufferingPolicy: .bufferingNewest(64))
+    /// Single-consumer, best-effort events. A slow renderer drops old events, never stalls input.
+    public nonisolated var steps: AsyncStream<CUAStepEvent> { stepPipe.stream }
+    private var nextStepID: UInt64 = 0
+    private var stage: (pid: pid_t, window: CGWindowID, visible: Bool, expires: ContinuousClock.Instant)?
     private let backend: any AXBackend
     private let snapshotSource: @Sendable (pid_t, CGWindowID?) async throws -> WindowSnapshot
     private let preflight: @Sendable (ActionDescriptor) async -> Bool
@@ -47,13 +52,30 @@ public actor CUAEngine {
         let preferred = windowID ?? (lastRead?.pid == pid ? lastRead?.windowNumber : nil)
         let snapshot = try await snapshotSource(pid, preferred)
         try Task.checkCancellation()
+        // Reuse only visibility, never retain the image or request a screenshot for the cursor.
+        stage = nil
+        if let window = snapshot.windowID, snapshot.isThumbnail || snapshot.isOnScreen != nil {
+            stage = (pid, window, snapshot.isOnScreen == true && !snapshot.isThumbnail, .now + .seconds(3))
+        }
         return snapshot
     }
 
+    private func onStage(_ state: AppState, app: AppSummary) -> Bool {
+        if let stage, stage.pid == state.pid, stage.window == state.windowNumber, stage.expires > .now {
+            return stage.visible
+        }
+        // Background AX frames alone cannot distinguish Stage Manager thumbnails.
+        return app.isActive != false
+    }
+
     public func close() async {
+        stepPipe.continuation.finish()
+        stage = nil
         lastRead = nil
         await backend.close()
     }
+
+    deinit { stepPipe.continuation.finish() }
 
     private func resolve(_ target: AppTarget) throws -> AppSummary {
         let apps = listApps().filter { app in
@@ -123,6 +145,16 @@ public actor CUAEngine {
         do {
             for step in steps {
                 try Task.checkCancellation()
+                nextStepID &+= 1
+                let stepID = nextStepID
+                let index = report.completed
+                var event: CUAStepEvent?
+                defer {
+                    // Preparation failures have no dispatch, but still complete the step.
+                    let attempt = event ?? CUAStepEvent(id: stepID, action: step.action, state: latest,
+                                                        element: nil, onStage: false)
+                    stepPipe.continuation.yield(attempt.done(ok: report.completed > index))
+                }
                 guard step.timeoutMs >= 0 else { throw CUAError.failure("无效的超时") }
                 if dirty {
                     var reusable = false
@@ -145,7 +177,13 @@ public actor CUAEngine {
                     let start = ContinuousClock.now
                     var checkFocus: ElementRef?
                     do {
-                        checkFocus = try await send(plan, app: app)
+                        checkFocus = try await send(plan, app: app) {
+                            guard event == nil else { return } // AXPress fallback is still one step.
+                            let pending = CUAStepEvent(id: stepID, action: step.action, state: latest,
+                                                       element: plan.element, onStage: onStage(latest, app: app))
+                            event = pending
+                            stepPipe.continuation.yield(pending)
+                        }
                     } catch {
                         timing.dispatchMs = start.duration(to: .now).millisecondsDouble
                         throw error
@@ -443,7 +481,7 @@ public actor CUAEngine {
     }
 
     /// Return the exact element to verify if a background press became AXFocus.
-    private func send(_ plan: Plan, app: AppSummary) async throws -> ElementRef? {
+    private func send(_ plan: Plan, app: AppSummary, willDispatch: () -> Void) async throws -> ElementRef? {
         func authorizedDispatch(_ action: CUAAction, _ descriptor: ActionDescriptor) async throws {
             try Task.checkCancellation()
             guard await preflight(descriptor) else { throw CUAError.failure("preflight 拒绝派发 \(descriptor.kind)") }
@@ -461,6 +499,7 @@ public actor CUAEngine {
             default: break
             }
             try Task.checkCancellation()
+            willDispatch()
             try await backend.dispatch(action, pid: app.pid)
         }
         func focus(_ ref: ElementRef) async throws -> ElementRef {

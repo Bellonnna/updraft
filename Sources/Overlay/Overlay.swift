@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Geometry
+import QuartzCore
 
 /// All positions, including rectangle origins, use global Quartz points.
 public enum OverlayAnnotation: Sendable {
@@ -48,7 +49,8 @@ struct EscapePair {
 
 @MainActor
 private final class Windows {
-    let hud = HUDPanel()
+    let hud: HUDPanel?
+    init(showHUD: Bool) { hud = showHUD ? HUDPanel() : nil }
     var canvases: [CanvasPanel] = []
     var monitor: Any?
 
@@ -56,7 +58,7 @@ private final class Windows {
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         for canvas in canvases { canvas.orderOut(nil) }
-        hud.orderOut(nil)
+        hud?.orderOut(nil)
     }
 }
 
@@ -65,7 +67,11 @@ public final class OverlayController: NSObject {
     public var onStop: (() -> Void)?
     public var onEmergencyStop: (() -> Void)?
 
-    private let windows = Windows()
+    private let windows: Windows
+    private var agent = AgentCursor()
+    private var agentID: UUID?
+    private var agentStep: UInt64?
+    private var ripples: Set<UUID> = []
     private var version: UInt64?
     private var glow = false
     private var pointerID: UUID?
@@ -74,9 +80,12 @@ public final class OverlayController: NSObject {
     private var expiry: [UUID: Task<Void, Never>] = [:]
     private var escapes = EscapePair()
 
-    public override init() {
+    public override convenience init() { self.init(showHUD: true) }
+
+    public init(showHUD: Bool) {
+        windows = Windows(showHUD: showHUD)
         super.init()
-        windows.hud.stop = { [weak self] in self?.onStop?() }
+        windows.hud?.stop = { [weak self] in self?.onStop?() }
         rebuild()
         NotificationCenter.default.addObserver(self, selector: #selector(screenChanged(_:)),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
@@ -107,10 +116,11 @@ public final class OverlayController: NSObject {
             canvas.setGlow(glow)
             return canvas
         }
+        guard let hud = windows.hud else { return }
         let primary = layout.quartzToAppKit(layout.primary.frame)
         let visible = NSScreen.screens.first { $0.frame == primary }?.visibleFrame ?? primary
-        windows.hud.place(in: visible)
-        windows.hud.orderFrontRegardless()
+        hud.place(in: visible)
+        hud.orderFrontRegardless()
     }
 
     public func show(_ a: OverlayAnnotation, duration: TimeInterval = 6) {
@@ -128,11 +138,70 @@ public final class OverlayController: NSObject {
         expire(id, after: duration)
     }
 
+    /// Pass the step's point, rect, kind.rawValue and isVisible. No CUA dependency
+    /// is needed in a canvas-only relay process.
+    public func moveAgentCursor(to point: CGPoint? = nil, rect: CGRect? = nil, kind: String,
+                                isVisible: Bool = true, stepID: UInt64? = nil) {
+        agentStep = stepID
+        let now = CACurrentMediaTime()
+        var origin = agent.target
+        let previous = agentID
+        if let previous {
+            origin = windows.canvases.lazy.compactMap { $0.agentPosition(previous) }.first ?? origin
+        }
+        // Mount the replacement before retiring the old layer so a fast batch
+        // does not repeatedly hide and re-order the same panel.
+        defer { if let previous { remove(previous) } }
+        agent.move(to: point, rect: rect, kind: kind, visible: isVisible,
+                   screens: windows.canvases.map(\.quartzFrame), now: now)
+        guard let target = agent.target else {
+            for ripple in ripples { remove(ripple) }
+            return
+        }
+        // A fast next step may replace the cursor before the press animation lands.
+        if agent.style == .press {
+            let ripple = UUID()
+            ripples.insert(ripple)
+            for canvas in windows.canvases { canvas.pressRipple(ripple, at: target, landing: agent.landing) }
+            expire(ripple, after: agent.landing - now + 0.34)
+        }
+        let id = UUID()
+        agentID = id
+        for canvas in windows.canvases {
+            canvas.drawAgent(id, at: target, from: origin, style: agent.style, now: now)
+        }
+        fadeAgent(id, failed: false)
+    }
+
+    public func agentCursorDone(ok: Bool, stepID: UInt64? = nil) {
+        guard stepID == agentStep, let point = agent.target else { return }
+        // A long verification can outlive the idle fade. Show its failure at the target.
+        if agentID == nil {
+            guard !ok else { return }
+            moveAgentCursor(to: point, kind: "failure", stepID: stepID)
+        }
+        guard let agentID else { return }
+        agent.done(now: CACurrentMediaTime())
+        fadeAgent(agentID, failed: !ok)
+    }
+
+    private func fadeAgent(_ id: UUID, failed: Bool) {
+        for canvas in windows.canvases {
+            canvas.fadeAgent(id, at: agent.fadeAt, flashAt: failed ? max(agent.landing, CACurrentMediaTime()) : nil)
+        }
+        expiry[id]?.cancel()
+        expire(id, after: AgentCursor.idle + AgentCursor.fade)
+    }
+
     public func clear() {
         expiry.values.forEach { $0.cancel() }
         expiry.removeAll()
         pointerID = nil
         previousPoint = nil
+        agent = AgentCursor()
+        agentID = nil
+        agentStep = nil
+        ripples.removeAll()
         toastID = nil
         for canvas in windows.canvases { canvas.clearMarks() }
     }
@@ -144,14 +213,14 @@ public final class OverlayController: NSObject {
     }
 
     public func setHUD(_ status: HUDStatus, taskCount: Int = 0) {
-        windows.hud.update(status, count: taskCount)
+        windows.hud?.update(status, count: taskCount)
     }
 
     public func toast(_ text: String) {
+        guard let hud = windows.hud?.frame else { return }
         if let toastID { remove(toastID) }
         let id = UUID()
         toastID = id
-        let hud = windows.hud.frame
         let center = CGPoint(x: hud.midX, y: hud.midY)
         if let canvas = windows.canvases.first(where: { $0.frame.contains(center) }) {
             canvas.toast(text, below: hud, id: id)
@@ -171,11 +240,14 @@ public final class OverlayController: NSObject {
         expiry.removeValue(forKey: id)?.cancel()
         for canvas in windows.canvases { canvas.removeMark(id) }
         if pointerID == id { pointerID = nil }
+        if agentID == id { agentID = nil }
+        ripples.remove(id)
         if toastID == id { toastID = nil }
     }
 
     public func close() {
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         clear()
         windows.close()
     }

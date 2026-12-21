@@ -9,15 +9,18 @@ public struct WindowSnapshot: Sendable {
     public let jpeg: Data
     public let windowID: CGWindowID?
     public let windowTitle: String?
+    public let isOnScreen: Bool?
     /// Window sizes in points, independent of JPEG resolution.
     public let axSize: CGSize?
     public let scSize: CGSize?
     public var isThumbnail: Bool { WindowChoice.isThumbnail(scSize: scSize, axSize: axSize) }
 
-    init(jpeg: Data, windowID: CGWindowID?, windowTitle: String?, axSize: CGSize? = nil, scSize: CGSize? = nil) {
+    init(jpeg: Data, windowID: CGWindowID?, windowTitle: String?, axSize: CGSize? = nil, scSize: CGSize? = nil,
+         isOnScreen: Bool? = nil) {
         self.jpeg = jpeg
         self.windowID = windowID
         self.windowTitle = windowTitle
+        self.isOnScreen = isOnScreen
         self.axSize = axSize
         self.scSize = scSize
     }
@@ -154,7 +157,7 @@ enum WindowSnapshots {
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         try Task.checkCancellation()
         return try WindowSnapshot(jpeg: jpeg(image), windowID: target.windowID, windowTitle: target.title,
-                                  axSize: axSize, scSize: target.frame.size)
+                                  axSize: axSize, scSize: target.frame.size, isOnScreen: target.isOnScreen)
     }
 
     static func jpeg(_ image: CGImage) throws -> Data {

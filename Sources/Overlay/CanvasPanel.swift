@@ -55,6 +55,121 @@ final class CanvasPanel: FloatingPanel {
         return CGPoint(x: app.x - frame.minX, y: app.y - frame.minY)
     }
 
+    var quartzFrame: CGRect { info.frame }
+
+    func agentPosition(_ id: UUID) -> CGPoint? {
+        guard let p = marks[id]?.presentation()?.position else { return nil }
+        return geometry.appKitToQuartz(CGPoint(x: p.x + frame.minX, y: p.y + frame.minY))
+    }
+
+    func drawAgent(_ id: UUID, at point: CGPoint, from origin: CGPoint?, style: AgentCursor.Style,
+                   now: TimeInterval) {
+        let p = local(point), start = local(origin ?? point)
+        let flight = CGRect(origin: start, size: .zero).union(CGRect(origin: p, size: .zero))
+        guard root.bounds.intersects(flight.insetBy(dx: -42, dy: -42)) else { return }
+        let cursor = CALayer()
+        cursor.position = p
+        cursor.zPosition = 5
+        let ink = NSColor(srgbRed: 0.03, green: 0.11, blue: 0.18, alpha: 1)
+        func dot(_ x: CGFloat, _ y: CGFloat, _ radius: CGFloat, _ color: NSColor) -> CALayer {
+            let layer = CALayer()
+            layer.frame = CGRect(x: x-radius, y: y-radius, width: radius*2, height: radius*2)
+            layer.cornerRadius = radius
+            layer.backgroundColor = color.cgColor
+            cursor.addSublayer(layer)
+            return layer
+        }
+        let duration = start == p ? 0 : AgentCursor.flight
+        _ = dot(-14, -9, 1.8, accent.withAlphaComponent(0.7))
+        _ = dot(-9, -6, 3, accent)
+        let orb = dot(0, 0, 8, ink)
+        orb.borderWidth = 1.5
+        orb.borderColor = NSColor.white.cgColor
+        orb.shadowOpacity = 0.45
+        orb.shadowRadius = 3
+        orb.shadowOffset = CGSize(width: 0, height: -1)
+        if style == .typing {
+            let beam = CGMutablePath()
+            for y: CGFloat in [-4, 4] {
+                beam.move(to: CGPoint(x: -3, y: y))
+                beam.addLine(to: CGPoint(x: 3, y: y))
+            }
+            beam.move(to: CGPoint(x: 0, y: -4))
+            beam.addLine(to: CGPoint(x: 0, y: 4))
+            let glyph = CAShapeLayer()
+            glyph.bounds = CGRect(x: -5, y: -5, width: 10, height: 10)
+            glyph.path = beam
+            glyph.strokeColor = accent.cgColor
+            glyph.lineWidth = 2
+            glyph.contentsScale = info.backingScale
+            cursor.addSublayer(glyph)
+        } else {
+            _ = dot(0, 0, 4, accent)
+        }
+        if duration > 0 {
+            let fly = CASpringAnimation(keyPath: "position")
+            fly.fromValue = NSValue(point: start)
+            fly.toValue = NSValue(point: p)
+            fly.mass = 0.65
+            fly.stiffness = 850
+            fly.damping = 43
+            fly.beginTime = now
+            fly.duration = duration
+            cursor.add(fly, forKey: "flight")
+        }
+        mount(cursor, id: id)
+    }
+
+    func pressRipple(_ id: UUID, at point: CGPoint, landing: TimeInterval) {
+        let p = local(point)
+        guard root.bounds.insetBy(dx: -32, dy: -32).contains(p) else { return }
+        let ring = CALayer()
+        ring.frame = CGRect(x: p.x - 11, y: p.y - 11, width: 22, height: 22)
+        ring.cornerRadius = 11
+        ring.borderColor = accent.cgColor
+        ring.borderWidth = 1.5
+        ring.opacity = 0
+        let grow = CABasicAnimation(keyPath: "transform.scale")
+        grow.fromValue = 0.8
+        grow.toValue = 2.6
+        let vanish = CABasicAnimation(keyPath: "opacity")
+        vanish.fromValue = 1
+        vanish.toValue = 0
+        let ripple = CAAnimationGroup()
+        ripple.animations = [grow, vanish]
+        ripple.beginTime = landing
+        ripple.duration = 0.32
+        ripple.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        ring.add(ripple, forKey: "ripple")
+        mount(ring, id: id)
+    }
+
+    func fadeAgent(_ id: UUID, at time: TimeInterval, flashAt: TimeInterval?) {
+        guard let cursor = marks[id] else { return }
+        if let flashAt {
+            let flash = CALayer()
+            flash.frame = CGRect(x: -10, y: -10, width: 20, height: 20)
+            flash.cornerRadius = 10
+            flash.backgroundColor = NSColor.systemRed.cgColor
+            flash.opacity = 0
+            cursor.addSublayer(flash)
+            let pulse = CABasicAnimation(keyPath: "opacity")
+            pulse.fromValue = 1
+            pulse.toValue = 0
+            pulse.beginTime = flashAt
+            pulse.duration = 0.32
+            flash.add(pulse, forKey: "failure")
+        }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 1
+        fade.toValue = 0
+        fade.beginTime = time
+        fade.duration = AgentCursor.fade
+        fade.fillMode = .forwards
+        fade.isRemovedOnCompletion = false
+        cursor.add(fade, forKey: "idle")
+    }
+
     private func group() -> CALayer {
         let layer = CALayer()
         layer.anchorPoint = .zero

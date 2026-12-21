@@ -87,7 +87,7 @@ private actor MockAX: AXBackend {
         }
         return AppState(app: app, windowTitle: "Draft", stateVersion: version,
                         elements: Array([editor, button].prefix(maxElements)), truncated: truncated || maxElements < 2,
-                        windowID: 987654, windowNumber: 72)
+                        windowID: 987654, windowNumber: 72, windowVisible: frontmost)
     }
 
     func probe(_ e: Expectation, pid: pid_t, hint: ElementRef?) async throws -> Bool? {
@@ -137,7 +137,7 @@ private actor MockAX: AXBackend {
             }
         case .pressKey, .pressKeyAt:
             if effect == .staleDuringKey { throw CUAError.stale }
-        case .click, .press(.ref), .focus(.ref): break
+        case .click, .press(.ref), .focus(.ref), .drag, .scroll: break
         default: throw CUAError.failure("Unexpected or unresolved mock action")
         }
     }
@@ -167,6 +167,109 @@ private actor MockAX: AXBackend {
 
 @MainActor
 final class EngineTests: XCTestCase {
+    func testStepStreamPreservesRequestedCoordinatesAndDoesNotReadAX() async throws {
+        let ax = MockAX(), engine = ax.engine()
+        let point = CGPoint(x: 55, y: 15), end = CGPoint(x: -110, y: 50)
+        let report = await engine.act([
+            ActStep(.press(.selector(.init(role: "AXButton")))),
+            ActStep(.click(point)), // optimized to AXPress, but still a coordinate step
+            ActStep(.typeText("private text")), ActStep(.pressKey("return")),
+            ActStep(.drag(from: point, to: end))
+        ], in: .pid(42))
+        XCTAssertEqual(report.completed, 5, report.reason ?? "")
+        let reads = await ax.reads
+        XCTAssertEqual(reads, 5)
+        await engine.close()
+        var events: [CUAStepEvent] = []
+        for await event in engine.steps { events.append(event) }
+        XCTAssertEqual(events.count, 10)
+        guard events.count == 10 else { return }
+        for i in stride(from: 0, to: events.count, by: 2) {
+            XCTAssertEqual(events[i].phase, .willDispatch)
+            XCTAssertEqual(events[i+1], events[i].done(ok: true))
+            XCTAssertEqual(events[i].pid, 42)
+            XCTAssertTrue(events[i].isVisible)
+        }
+        XCTAssertEqual(events.map(\.id), [1,1,2,2,3,3,4,4,5,5])
+        XCTAssertEqual(events.filter { $0.phase == .willDispatch }.map(\.kind),
+                       [.press, .click, .typeText, .pressKey, .drag])
+        XCTAssertEqual(events[0].rect, CGRect(x: 50, y: 10, width: 40, height: 20))
+        XCTAssertEqual(events[2].point, point)
+        XCTAssertNil(events[2].rect)
+        XCTAssertEqual(events[4].rect, CGRect(x: 0, y: 100, width: 200, height: 200))
+        XCTAssertEqual(events[6].rect, events[4].rect)
+        XCTAssertEqual(events[8].from, point)
+        XCTAssertEqual(events[8].point, end)
+        let data = try JSONEncoder().encode(events)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("private text"))
+    }
+
+    func testFailedStepAndBackgroundTargetsAreReportedWithoutRetryEvents() async {
+        let ax = MockAX(.unsupportedPress)
+        await ax.background()
+        let engine = ax.engine()
+        let report = await engine.act([ActStep(send, expect: .exists(.init(role: "Missing")), timeoutMs: 0)],
+                                      in: .pid(42))
+        XCTAssertEqual(report.failedIndex, 0)
+        await engine.close()
+        var events: [CUAStepEvent] = []
+        for await event in engine.steps { events.append(event) }
+        XCTAssertEqual(events.map(\.phase), [.willDispatch, .done(ok: false)])
+        XCTAssertTrue(events.allSatisfy { !$0.isVisible && $0.kind == .press })
+        let reads = await ax.reads
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testOffscreenTargetsHaveNoVisibleCursor() {
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let state = AppState(app: .init(pid: 42, bundleID: nil, name: "Test"), windowTitle: nil,
+                             stateVersion: 1, elements: [], windowFrame: bounds, displayFrames: [bounds])
+        let point = CGPoint(x: -200, y: 10)
+        let button = UIElementInfo(index: 0, role: "AXButton", frame: CGRect(origin: point, size: CGSize(width: 40, height: 20)))
+        XCTAssertFalse(CUAStepEvent(id: 1, action: send, state: state, element: button).isVisible)
+        XCTAssertFalse(CUAStepEvent(id: 2, action: .click(point), state: state, element: nil).isVisible)
+    }
+
+    func testKnownThumbnailSuppressesCursorOnlyForMatchingWindow() async throws {
+        let ax = MockAX()
+        let engine = CUAEngine(backend: ax, snapshotSource: { _, id in
+            WindowSnapshot(jpeg: Data(), windowID: id, windowTitle: "Draft",
+                           axSize: CGSize(width: 627, height: 877), scSize: CGSize(width: 53, height: 108),
+                           isOnScreen: true)
+        }) { _ in true }
+        for id: CGWindowID in [72, 99] {
+            _ = try await engine.windowSnapshot(pid: 42, windowID: id)
+            _ = await engine.act([ActStep(send)], in: app)
+        }
+        await engine.close()
+        var events: [CUAStepEvent] = []
+        for await event in engine.steps { events.append(event) }
+        XCTAssertEqual(events.map(\.isVisible), [false, false, true, true])
+        let reads = await ax.reads
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testSlowConsumerCannotBlockDispatchOrVerification() async {
+        let ax = MockAX(probeResult: true), engine = ax.engine()
+        let stream = engine.steps
+        let observer = Task {
+            for await _ in stream {
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            }
+        }
+        defer { observer.cancel() }
+        let batch = Array(repeating: ActStep(.pressKey("return"), expect: .exists(editor)), count: 80)
+        let start = ContinuousClock.now
+        let report = await engine.act(batch, in: .pid(42))
+        let elapsed = start.duration(to: .now)
+        XCTAssertEqual(report.completed, batch.count)
+        XCTAssertLessThan(elapsed, .seconds(1))
+        let reads = await ax.reads, probes = await ax.probes
+        XCTAssertEqual(reads, batch.count)
+        XCTAssertEqual(probes.count, batch.count)
+        await engine.close()
+    }
+
     func testSnapshotUsesAXWindowNumberAndReportsActualWindow() async throws {
         let engine = CUAEngine(backend: MockAX(), snapshotSource: { pid, preferred in
             if pid == 43 { XCTAssertNil(preferred) }

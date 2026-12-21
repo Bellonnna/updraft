@@ -89,7 +89,8 @@ public actor LiveAXBackend: AXBackend {
         NSWorkspace.shared.runningApplications.compactMap { app in
             guard app.activationPolicy == .regular, !app.isTerminated else { return nil }
             return AppSummary(pid: app.processIdentifier, bundleID: app.bundleIdentifier,
-                              name: app.localizedName ?? app.bundleIdentifier ?? String(app.processIdentifier))
+                              name: app.localizedName ?? app.bundleIdentifier ?? String(app.processIdentifier),
+                              isActive: app.isActive && !app.isHidden)
         }
     }
 
@@ -254,6 +255,7 @@ public actor LiveAXBackend: AXBackend {
         let root = try window(app.pid)
         let displays = try DisplayLayout.current().displays
         var title: String?
+        var windowFrame: CGRect?
         var elements = [UIElementInfo]()
         var handles = [AXUIElement]()
         var outline = [UIElementInfo]()
@@ -267,7 +269,11 @@ public actor LiveAXBackend: AXBackend {
             guard visited.insert(node).inserted else { continue }
             let item = try inspect(node, root: visited.count == 1, clip: clip, displays: displays,
                                    selector: nil, index: handles.count, depth: depth)
-            if visited.count == 1 { title = item.title }
+            if visited.count == 1 {
+                title = item.title
+                // inspect already excludes hidden, minimized and off-screen roots.
+                windowFrame = item.clip
+            }
             if let element = item.element {
                 outline.append(element)
                 sources.append(node)
@@ -303,7 +309,9 @@ public actor LiveAXBackend: AXBackend {
         let number = root.flatMap(WindowChoice.number)
         let state = AppState(app: app, windowTitle: title, stateVersion: version, elements: elements,
                              readMs: start.duration(to: .now).millisecondsDouble, truncated: incomplete,
-                             windowID: windowID, windowNumber: number)
+                             windowID: windowID, windowNumber: number, windowFrame: windowFrame,
+                             windowVisible: windowFrame != nil,
+                             displayFrames: displays.map(\.frame))
         snapshot = Snapshot(state: state, window: root, handles: handles, labels: labels)
         return state
     }

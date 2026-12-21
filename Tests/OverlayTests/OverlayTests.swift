@@ -2,6 +2,38 @@ import XCTest
 @testable import Overlay
 
 final class OverlayTests: XCTestCase {
+    private let screens = [CGRect(x: -800, y: -100, width: 800, height: 600),
+                           CGRect(x: 0, y: 0, width: 1200, height: 800)]
+
+    func testAgentCrossDisplayPositionAndIdleDeadline() {
+        var cursor = AgentCursor()
+        cursor.move(to: nil, rect: CGRect(x: -180, y: -60, width: 80, height: 20),
+                    kind: "press", visible: true, screens: screens, now: 1)
+        XCTAssertEqual(cursor.target, CGPoint(x: -140, y: -50))
+        XCTAssertEqual(cursor.style, .press)
+        XCTAssertEqual(cursor.fadeAt, 2.2, accuracy: 0.001)
+        cursor.move(to: CGPoint(x: 400, y: 200), rect: nil, kind: "click", visible: true, screens: screens, now: 2)
+        XCTAssertEqual(cursor.target, CGPoint(x: 400, y: 200))
+        XCTAssertGreaterThan(cursor.landing, 2)
+        XCTAssertLessThanOrEqual(cursor.landing, 2.25)
+        cursor.done(now: 2.5)
+        XCTAssertEqual(cursor.fadeAt, 3.7, accuracy: 0.001)
+    }
+
+    func testAgentClipsTypingTargetAndHidesInvisibleSteps() {
+        var cursor = AgentCursor()
+        let field = CGRect(x: -1100, y: -200, width: 500, height: 400)
+        cursor.move(to: nil, rect: field, kind: "typeText", visible: true, screens: screens, now: 0)
+        XCTAssertEqual(cursor.target, CGPoint(x: -786, y: -86))
+        XCTAssertEqual(cursor.style, .typing)
+        cursor.move(to: .zero, rect: field, kind: "pressKey", visible: false, screens: screens, now: 1)
+        XCTAssertNil(cursor.target)
+        cursor.done(now: 2)
+        XCTAssertEqual(cursor.fadeAt, 0)
+        cursor.move(to: CGPoint(x: 10, y: -10), rect: nil, kind: "click", visible: true, screens: screens, now: 3)
+        XCTAssertNil(cursor.target)
+    }
+
     func testInnermostBoxWinsRegardlessOfOrder() {
         let p = CGPoint(x: -300, y: -50)
         let inner = CGRect(x: -304, y: -51, width: 8, height: 9)
