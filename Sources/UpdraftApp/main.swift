@@ -67,12 +67,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSApp.terminate(nil)
             return
         }
-        if let i = CommandLine.arguments.firstIndex(of: "--render-icon"), let dir = CommandLine.arguments.dropFirst(i + 1).first {
-            let n = RenderUI.renderIconset(dir: URL(fileURLWithPath: dir))
-            AppLog(name: "render-ui", truncate: true).write("图标 \(n) 张：\(dir)")
-            NSApp.terminate(nil)
-            return
-        }
         if let i = CommandLine.arguments.firstIndex(of: "--exec") {
             runBundledTool(Array(CommandLine.arguments[(i + 1)...]))
             return
