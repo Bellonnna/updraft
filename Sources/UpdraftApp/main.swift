@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var relayOverlay: OverlayController?
     private var adapter: OverlayAdapter!
     private var recorder: PreRollRecorder!
+    private var echoOn = false
     /// Long-waiting tasks persist here (0600) and are re-armed on launch.
     private let hub = TaskHub(watcher: MacTriggerWatcher(), store: JSONWaitingTaskStore(url:
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -71,9 +72,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         overlay = OverlayController()
         adapter = OverlayAdapter(controller: overlay)
-        // Echo cancellation (system voice processing) is opt-in until verified on this Mac: on 12-21 at night,
-        // enabling it with the screen locked failed and CoreAudio input stopped responding afterwards.
-        recorder = PreRollRecorder(wakeWords: .init(), voiceProcessing: UserDefaults.standard.bool(forKey: "echoCancellation"))
+        // Echo cancellation: default `auto` = on for the built-in speakers, off for headphones (see EchoMode).
+        echoOn = EchoMode.current.resolved
+        recorder = PreRollRecorder(wakeWords: .init(), voiceProcessing: echoOn)
         adapter.onStandby = { [weak self] in
             guard let self, ProcessInfo.processInfo.environment["UPDRAFT_NO_CAPTURE"] != "1" else { return }
             Task { try? await self.startStandby(); self.toggleItem.title = "唤醒  ⌃⌥Space" }
@@ -104,7 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
                 _ = await withCheckedContinuation { c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }
             }
-            do { try await startStandby(); reportAudio(); appLog.write("待机缓冲已启动，mode=\(recorder.mode) 屏幕=\(recorder.screenError.map { "不可用(\($0))" } ?? "正常") 唤醒词错误=\(String(describing: recorder.wakeWordError)) 麦克风=\(recorder.audioError.map { "不可用(\($0))" } ?? "正常") 回声消除=\(!UserDefaults.standard.bool(forKey: "echoCancellation") ? "关" : recorder.voiceProcessingError.map { "失败(\($0))" } ?? "开")") }
+            do { try await startStandby(); reportAudio(); appLog.write("待机缓冲已启动，mode=\(recorder.mode) 屏幕=\(recorder.screenError.map { "不可用(\($0))" } ?? "正常") 唤醒词错误=\(String(describing: recorder.wakeWordError)) 麦克风=\(recorder.audioError.map { "不可用(\($0))" } ?? "正常") 回声消除=\(EchoMode.current.rawValue)→\(!echoOn ? "关" : recorder.voiceProcessingError.map { "失败(\($0))" } ?? "开") 输出=\(AudioRoute.outputDescription())") }
             catch { appLog.write("待机缓冲启动失败：\(error)"); overlay.toast("本地缓冲未启动：\(error.localizedDescription)（检查录屏/麦克风权限）") }
         }
 
@@ -329,11 +330,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.toast("麦克风暂时没有响应：语音唤醒不可用，可以用 ⌃⌥Space 唤醒。会每 30 秒自动重试；一直不行就在终端运行 sudo killall coreaudiod")
     }
 
-    @objc func toggleEchoCancellation(_ sender: NSMenuItem) {
-        let on = !UserDefaults.standard.bool(forKey: "echoCancellation")
-        UserDefaults.standard.set(on, forKey: "echoCancellation")
-        sender.state = on ? .on : .off
-        overlay.toast("回声消除已\(on ? "打开" : "关闭")，重启 Updraft 后生效")
+    @objc func pickEchoMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let mode = EchoMode(rawValue: raw) else { return }
+        EchoMode.current = mode
+        sender.menu?.items.forEach { $0.state = ($0.representedObject as? String) == raw ? .on : .off }
+        if mode.resolved != echoOn { overlay.toast("回声消除：\(mode.title)。重启 Updraft 后生效") }
     }
 
     @objc func pauseBuffer() {
@@ -463,8 +464,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(NSMenuItem(title: "设置自定义模型 API…", action: #selector(setCustomAPI), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "设置 MOSS-Live Key…", action: #selector(setMossKey), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "设置 OpenAI Key…", action: #selector(setOpenAIKey), keyEquivalent: ""))
-        let echo = NSMenuItem(title: "回声消除（实验，外放时用）", action: #selector(toggleEchoCancellation(_:)), keyEquivalent: "")
-        echo.state = UserDefaults.standard.bool(forKey: "echoCancellation") ? .on : .off
+        let echoMenu = NSMenu()
+        for mode in EchoMode.allCases {
+            let item = NSMenuItem(title: mode.title, action: #selector(pickEchoMode(_:)), keyEquivalent: "")
+            item.representedObject = mode.rawValue
+            item.target = self
+            item.state = mode == EchoMode.current ? .on : .off
+            echoMenu.addItem(item)
+        }
+        let echo = NSMenuItem(title: "回声消除", action: nil, keyEquivalent: "")
+        echo.submenu = echoMenu
         menu.addItem(echo)
         menu.addItem(NSMenuItem(title: "权限…", action: #selector(showPermissions), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "退出 Updraft", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
