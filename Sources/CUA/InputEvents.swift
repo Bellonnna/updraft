@@ -68,6 +68,16 @@ enum InputEvents {
         }
     }
 
+    // Swift treats CRLF as one Character. Use the same mapping for approval
+    // and dispatch so a pasted Windows line ending never submits twice.
+    static func controlKey(_ character: Character) -> String? {
+        switch character {
+        case "\n", "\r", "\r\n": "return"
+        case "\t": "tab"
+        default: nil
+        }
+    }
+
     static func postKeyboard(_ action: CUAAction, pid: pid_t,
                              windowReady: () throws -> Bool,
                              secure: () -> Bool = { IsSecureEventInputEnabled() },
@@ -84,8 +94,18 @@ enum InputEvents {
             let key = try parse(combo)
             try send(key.code, flags: key.flags)
         case .typeText(let text), .typeTextAt(_, let text):
-            for chunk in try unicodeChunks(text) {
-                try send(0, text: chunk)
+            // Validate even the last run before posting any text or Return.
+            var keys: [(CGKeyCode, [UInt16])] = []
+            var start = text.startIndex
+            for index in text.indices {
+                guard let key = controlKey(text[index]) else { continue }
+                keys += try unicodeChunks(String(text[start..<index])).map { (0, $0) }
+                keys.append((try parse(key).code, []))
+                start = text.index(after: index)
+            }
+            keys += try unicodeChunks(String(text[start...])).map { (0, $0) }
+            for (code, chunk) in keys {
+                try send(code, text: chunk)
             }
         default: throw Failure.invalidInput
         }
@@ -139,35 +159,55 @@ enum InputEvents {
         case .drag(let from, let to):
             try hitTest(from, pid: pid)
             try hitTest(to, pid: pid)
-            let down = try mouse(.leftMouseDown, from)
-            let up = try mouse(.leftMouseUp, from)
             // The two AX hit tests above can block long enough for revocation.
             if let valid = dragLeaseValid { try await checkLease(valid) }
-            try requireActive(pid)
-            try await drag(from: from, to: to, down: { down.postToPid(pid) }, move: { point in
-                try requireActive(pid)
-                try mouse(.leftMouseDragged, point).postToPid(pid)
-                up.location = point
-            }, up: { up.postToPid(pid) })
+            try await drag(from: from, to: to, pid: pid, checkActive: { try requireActive(pid) },
+                           secure: { IsSecureEventInputEnabled() }, post: { $0.postToPid($1) })
         default:
             throw Failure.invalidInput
         }
     }
 
-    static func drag(from: CGPoint, to: CGPoint, down: () -> Void,
-                     move: (CGPoint) throws -> Void, up: () -> Void,
+    static func drag(from: CGPoint, to: CGPoint, pid: pid_t, checkActive: () throws -> Void,
+                     secure: () -> Bool, post: (CGEvent, pid_t) -> Void,
                      isolation: isolated (any Actor)? = #isolation) async throws {
         let dx = to.x - from.x, dy = to.y - from.y
         let segments = Int(max(1, min(120, ceil(hypot(dx, dy) / 8))))
+        // Prepare the full rollback before pressing down. Cleanup must work even
+        // after cancellation, lease revocation, loss of focus or event allocation failure.
+        let down = try mouse(.leftMouseDown, from)
+        let back = try mouse(.leftMouseDragged, from)
+        let up = try mouse(.leftMouseUp, from)
+        let escape = CGKeyCode(kVK_Escape)
+        guard let escDown = CGEvent(keyboardEventSource: nil, virtualKey: escape, keyDown: true),
+              let escUp = CGEvent(keyboardEventSource: nil, virtualKey: escape, keyDown: false)
+        else { throw Failure.creationFailed }
+        escDown.flags = []
+        escUp.flags = []
+        try checkActive()
         try Task.checkCancellation()
-        down()
-        defer { up() }
+        post(down, pid)
+        var completed = false
+        defer {
+            if completed {
+                up.location = to
+            } else {
+                if !secure() {
+                    post(escDown, pid)
+                    post(escUp, pid)
+                }
+                post(back, pid)
+            }
+            post(up, pid)
+        }
         for i in 1...segments {
             if let valid = dragLeaseValid { try await checkLease(valid) }
             else { try Task.checkCancellation() }
             let t = CGFloat(i) / CGFloat(segments)
-            try move(CGPoint(x: from.x + t * dx, y: from.y + t * dy))
+            try checkActive()
+            post(try mouse(.leftMouseDragged, CGPoint(x: from.x + t * dx, y: from.y + t * dy)), pid)
         }
+        completed = true
     }
 
     static func mouse(_ type: CGEventType, _ point: CGPoint,

@@ -7,40 +7,95 @@ import XCTest
 final class LiteralTypingTests: XCTestCase {
     private let area = UIElementInfo(index: 0, role: "AXTextArea", enabled: true, focused: true)
     private let payload = #"teh  "hello" 'world'  don't "#
+    private let empty = LiteralTyping.State(count: 0, selection: nil)
 
     func testLiteralReplacementAndKeyboardFallback() throws {
         for action in [CUAAction.typeText(payload), .typeTextAt(.selector(.init(role: "AXTextArea")), payload)] {
             var received: [String] = []
             let inserted = try LiteralTyping.insertIfSupported(action, in: area, secure: { false },
-                writable: { true }, windowReady: { true }, insert: { received.append($0) })
+                writable: { (.success, true) }, windowReady: { true },
+                read: { .init(count: received.joined().utf16.count, selection: nil) },
+                insert: { received.append($0); return .success })
             XCTAssertTrue(inserted)
             XCTAssertEqual(received, [payload])
             for target in [area, nil] {
                 let usedAX = try LiteralTyping.insertIfSupported(action, in: target, secure: { false },
-                    writable: { false }, windowReady: { true }, insert: { _ in XCTFail("Not writable") })
+                    writable: { (.success, false) }, windowReady: { true }, read: { self.empty },
+                    insert: { _ in XCTFail("Not writable"); return .failure })
                 XCTAssertFalse(usedAX)
             }
         }
     }
 
-    func testSecureChangedFocusAndAmbiguousFailureNeverReplay() {
+    func testUnsupportedAndFailedProbesAllowKeyboardFallback() throws {
+        for status in [AXError.cannotComplete, .failure, .invalidUIElement, .attributeUnsupported] {
+            XCTAssertFalse(try LiteralTyping.insertIfSupported(.typeText(payload), in: area,
+                secure: { false }, writable: { (status, true) }, windowReady: { true },
+                read: { self.empty }, insert: { _ in XCTFail("Probe failed"); return .failure }))
+        }
+    }
+
+    func testControlCharactersSkipAXBeforeProbe() throws {
+        for value in ["query\n", "\r", "a\r\nb", "x\ty"] {
+            XCTAssertFalse(try LiteralTyping.insertIfSupported(.typeText(value), in: area,
+                secure: { false }, writable: { XCTFail("Unexpected probe"); return (.success, true) },
+                windowReady: { true }, read: { self.empty }, insert: { _ in XCTFail(); return .failure }))
+        }
+    }
+
+    func testSecureAndChangedFocusPreventInsertion() {
         for lateSecure in [true, false] {
             var secure = false
             XCTAssertThrowsError(try LiteralTyping.insertIfSupported(.typeText(payload), in: area,
-                secure: { secure }, writable: { true },
+                secure: { secure }, writable: { (.success, true) },
                 windowReady: { secure = lateSecure; return lateSecure },
-                insert: { _ in XCTFail("Focus or secure input changed") }))
+                read: { self.empty }, insert: { _ in XCTFail("Focus or secure input changed"); return .failure }))
         }
         let password = UIElementInfo(index: 0, role: "AXTextField", subrole: "AXSecureTextField")
         XCTAssertThrowsError(try LiteralTyping.insertIfSupported(.typeText(payload), in: password,
-            secure: { false }, writable: { true }, windowReady: { true }, insert: { _ in XCTFail("Secure") }))
-        var attempts = 0
-        XCTAssertThrowsError(try LiteralTyping.insertIfSupported(.typeText(payload), in: area,
-            secure: { false }, writable: { true }, windowReady: { true }, insert: { _ in
-                attempts += 1
-                throw CUAError.failure("timeout")
+            secure: { false }, writable: { (.success, true) }, windowReady: { true }, read: { self.empty },
+            insert: { _ in XCTFail("Secure"); return .failure }))
+    }
+
+    func testFailedInsertionPreservesAXCodeAndWarnsEvenForExplicitRef() {
+        let target = ElementTarget.ref(.init(index: 0, stateVersion: 1))
+        for action in [CUAAction.typeText(payload), .typeTextAt(target, payload)] {
+            for status in [AXError.cannotComplete, .invalidUIElement, .failure] {
+                var attempts = 0
+                XCTAssertThrowsError(try LiteralTyping.insertIfSupported(action, in: area,
+                    secure: { false }, writable: { (.success, true) }, windowReady: { true },
+                    read: { self.empty }, insert: { _ in attempts += 1; return status })) { error in
+                    let reason = String(describing: error)
+                    XCTAssertTrue(reason.contains("AXError \(status.rawValue)"))
+                    XCTAssertTrue(reason.contains("文本可能已写入，请先读取状态确认再决定是否重试"))
+                    XCTAssertFalse(reason.contains(self.payload))
+                }
+                XCTAssertEqual(attempts, 1)
+            }
+        }
+    }
+
+    func testSilentNoOpAndLostReadbackAreUnconfirmed() {
+        for count in [0, nil] {
+            var attempts = 0
+            XCTAssertThrowsError(try LiteralTyping.insertIfSupported(.typeText(payload), in: area,
+                secure: { false }, writable: { (.success, true) }, windowReady: { true },
+                read: { attempts == 0 ? self.empty : .init(count: count, selection: nil) },
+                insert: { _ in attempts += 1; return .success })) { error in
+                XCTAssertTrue(String(describing: error).contains("未确认写入"))
+            }
+            XCTAssertEqual(attempts, 1)
+        }
+    }
+
+    func testEqualLengthReplacementCanBeConfirmedBySelection() throws {
+        var selection = NSRange(location: 1, length: 2)
+        XCTAssertTrue(try LiteralTyping.insertIfSupported(.typeText("ab"), in: area,
+            secure: { false }, writable: { (.success, true) }, windowReady: { true },
+            read: { .init(count: 4, selection: selection) }, insert: { _ in
+                selection = NSRange(location: 3, length: 0)
+                return .success
             }))
-        XCTAssertEqual(attempts, 1)
     }
 
     // UPDRAFT_R27_TEXTEDIT=1 tools/build.sh test --filter testBackgroundTextEditSubstitution

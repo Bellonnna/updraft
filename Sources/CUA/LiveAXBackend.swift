@@ -157,6 +157,17 @@ public actor LiveAXBackend: AXBackend {
         return NSRange(location: range.location, length: range.length)
     }
 
+    private func typingState(_ node: AXUIElement) -> LiteralTyping.State {
+        let values = try? attributes(node, [kAXNumberOfCharactersAttribute, kAXSelectedTextRangeAttribute])
+        var count = (values?[0] as? NSNumber)?.intValue
+        let selection = values.flatMap { selectionRange($0[1]) }
+        // Avoid fetching a potentially large document when the caret is available.
+        if count == nil, selection == nil, let value = try? attributes(node, [kAXValueAttribute])[0] as? String {
+            count = value.utf16.count
+        }
+        return .init(count: count, selection: selection)
+    }
+
     private func info(_ fields: [AnyObject], at index: Int, actions: [String], depth: Int = 0) -> UIElementInfo {
         let subrole = fields[1] as? String
         let secure = subrole == "AXSecureTextField" || fields[0] as? String == "AXSecureTextField"
@@ -570,6 +581,7 @@ public actor LiveAXBackend: AXBackend {
         case .typeText, .pressKey, .typeTextAt, .pressKeyAt:
             try InputEvents.checkKeyboardSafety(action, secure: IsSecureEventInputEnabled())
             let control: (node: AXUIElement, prior: UIElementInfo)?
+            var remoteFocus: AXUIElement?
             if case .ref(let ref) = action.keyboardTarget {
                 control = try lookup(ref, pid: pid)
             } else if let row = snapshot.state.elements.first(where: \.focused) {
@@ -577,8 +589,15 @@ public actor LiveAXBackend: AXBackend {
             } else if let node = try focused(kAXFocusedUIElementAttribute, pid: pid) {
                 // The focused node can lie beyond the capped outline.
                 var owner: pid_t = 0
-                guard AXUIElementGetPid(node, &owner) == .success, owner == pid else { throw CUAError.stale("process") }
-                control = (node, try info(attributes(node, Self.fields), at: -1, actions: []))
+                guard AXUIElementGetPid(node, &owner) == .success, owner > 0 else { throw CUAError.stale("process") }
+                if owner == pid {
+                    control = (node, try info(attributes(node, Self.fields), at: -1, actions: []))
+                } else {
+                    // A remote save panel can receive keys via the host. Never
+                    // inspect or write its foreign node as a local text control.
+                    remoteFocus = node
+                    control = nil
+                }
             } else {
                 control = nil
             }
@@ -595,7 +614,7 @@ public actor LiveAXBackend: AXBackend {
                         if case .ref = action.keyboardTarget { try RowIdentity(prior).validate(now) }
                         try InputEvents.checkKeyboardFocus(now, prior: prior, target: action.keyboardTarget)
                     }
-                } else if try focused(kAXFocusedUIElementAttribute, pid: pid) != nil {
+                } else if try focused(kAXFocusedUIElementAttribute, pid: pid) != remoteFocus {
                     throw focusChanged
                 }
                 first = false
@@ -606,14 +625,9 @@ public actor LiveAXBackend: AXBackend {
                     secure: { IsSecureEventInputEnabled() }, writable: {
                         var writable = DarwinBoolean(false)
                         let status = AXUIElementIsAttributeSettable(control.node, kAXSelectedTextAttribute as CFString, &writable)
-                        if status == .attributeUnsupported || status == .noValue || status == .notImplemented {
-                            return false
-                        }
-                        try check(status, "检查 AXSelectedText")
-                        return writable.boolValue
-                    }, windowReady: windowReady, insert: { value in
-                        try check(AXUIElementSetAttributeValue(control.node, kAXSelectedTextAttribute as CFString, value as CFString),
-                                  "写入 AXSelectedText")
+                        return (status, writable.boolValue)
+                    }, windowReady: windowReady, read: { typingState(control.node) }, insert: { value in
+                        AXUIElementSetAttributeValue(control.node, kAXSelectedTextAttribute as CFString, value as CFString)
                     })
                 if inserted { return }
             }

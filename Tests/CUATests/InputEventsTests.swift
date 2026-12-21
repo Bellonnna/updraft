@@ -4,6 +4,35 @@ import UpdraftCore
 @testable import CUA
 
 final class InputEventsTests: XCTestCase {
+    func testTypedControlsUseRealPIDKeysAndPreserveTextOrder() throws {
+        let text = "查🌊\n\t行\r\nx\r"
+        for action in [CUAAction.typeText(text), .typeTextAt(.ref(.init(index: 0, stateVersion: 1)), text)] {
+            var codes: [Int64] = [], chunks: [String] = []
+            var checks = 0
+            try InputEvents.postKeyboard(action, pid: 42, windowReady: { checks += 1; return true },
+                secure: { false }, post: { event, pid in
+                    XCTAssertEqual(pid, 42)
+                    XCTAssertEqual(event.type, codes.count.isMultiple(of: 2) ? .keyDown : .keyUp)
+                    let code = event.getIntegerValueField(.keyboardEventKeycode)
+                    codes.append(code)
+                    if code == 0, event.type == .keyDown {
+                        var bytes = [UInt16](repeating: 0, count: 20), length = 0
+                        event.keyboardGetUnicodeString(maxStringLength: 20, actualStringLength: &length, unicodeString: &bytes)
+                        chunks.append(String(decoding: bytes.prefix(length), as: UTF16.self))
+                    }
+                })
+            XCTAssertEqual(checks, 7)
+            XCTAssertEqual(codes, [0, 0, 36, 36, 48, 48, 0, 0, 36, 36, 0, 0, 36, 36])
+            XCTAssertEqual(chunks, ["查🌊", "行", "x"])
+        }
+    }
+
+    func testInvalidTextAfterReturnRejectsEntireAction() {
+        let text = "query\n" + String(repeating: " ", count: 21)
+        XCTAssertThrowsError(try InputEvents.postKeyboard(.typeText(text), pid: 42, windowReady: { true },
+            secure: { false }, post: { _, _ in XCTFail("Partial input") }))
+    }
+
     func testPIDKeyboardDoesNotRequireFrontmostAndPairsKeys() throws {
         var sent: [pid_t] = [], types: [CGEventType] = []
         var checked = 0
@@ -92,33 +121,40 @@ final class InputEventsTests: XCTestCase {
         }
     }
 
+    private func assertRollback(_ events: [CGEvent], moves: Int) {
+        let expected: [CGEventType] = [.leftMouseDown] + Array(repeating: .leftMouseDragged, count: moves)
+            + [.keyDown, .keyUp, .leftMouseDragged, .leftMouseUp]
+        XCTAssertEqual(events.map(\.type), expected)
+        for key in events.dropFirst(moves + 1).prefix(2) {
+            XCTAssertEqual(key.getIntegerValueField(.keyboardEventKeycode), 53)
+            XCTAssertTrue(key.flags.isEmpty)
+        }
+        XCTAssertEqual(events.suffix(2).map(\.location), [.zero, .zero])
+    }
+
     func testDragReleasesButtonOnMoveFailure() async {
         enum MoveError: Error { case failed }
-        var events: [String] = []
+        var events: [CGEvent] = []
         do {
-            try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), down: {
-                events.append("down")
-            }, move: { _ in
-                events.append("move")
-                throw MoveError.failed
-            }, up: { events.append("up") })
+            try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), pid: 42, checkActive: {
+                if !events.isEmpty { throw MoveError.failed }
+            }, secure: { false }, post: { event, _ in events.append(event) })
             XCTFail("Drag ignored move failure")
         } catch {
             XCTAssertTrue(error is MoveError)
         }
-        XCTAssertEqual(events, ["down", "move", "up"])
+        assertRollback(events, moves: 0)
     }
 
     @MainActor
     func testDragReleasesButtonOnCancellation() async {
-        var events: [String] = []
+        var events: [CGEvent] = []
         let task = Task { @MainActor in
-            try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), down: {
-                events.append("down")
-            }, move: { _ in
-                events.append("move")
-                withUnsafeCurrentTask { $0?.cancel() }
-            }, up: { events.append("up") })
+            try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), pid: 42,
+                                       checkActive: {}, secure: { false }, post: { event, _ in
+                events.append(event)
+                if events.count == 2 { withUnsafeCurrentTask { $0?.cancel() } }
+            })
         }
         do {
             try await task.value
@@ -126,7 +162,7 @@ final class InputEventsTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is CancellationError)
         }
-        XCTAssertEqual(events, ["down", "move", "up"])
+        assertRollback(events, moves: 1)
     }
 
     func testDragReleasesButtonWhenLeaseRevokedBetweenMoves() async {
@@ -138,18 +174,47 @@ final class InputEventsTests: XCTestCase {
             }
         }
         let lease = Lease()
-        var events: [String] = []
+        var events: [CGEvent] = []
         do {
             try await InputEvents.$dragLeaseValid.withValue({ await lease.valid() }) {
-                try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), down: {
-                    events.append("down")
-                }, move: { _ in events.append("move") }, up: { events.append("up") })
+                try await InputEvents.drag(from: .zero, to: CGPoint(x: 24, y: 0), pid: 42,
+                                           checkActive: {}, secure: { false }, post: { event, pid in
+                    XCTAssertEqual(pid, 42)
+                    events.append(event)
+                })
             }
             XCTFail("Drag ignored lease revocation")
         } catch {
             XCTAssertTrue(String(describing: error).contains("输入租约已失效"))
         }
         XCTAssertNil(InputEvents.dragLeaseValid)
-        XCTAssertEqual(events, ["down", "move", "up"])
+        assertRollback(events, moves: 1)
+        XCTAssertEqual(events.dropFirst().first?.location, CGPoint(x: 8, y: 0))
+    }
+
+    func testCompletedDragReleasesOnlyAtDestination() async throws {
+        let from = CGPoint(x: 5, y: 6), to = CGPoint(x: 21, y: 6)
+        var events: [CGEvent] = []
+        try await InputEvents.drag(from: from, to: to, pid: 42, checkActive: {}, secure: { false },
+                                   post: { event, _ in events.append(event) })
+        XCTAssertEqual(events.map(\.type), [.leftMouseDown, .leftMouseDragged, .leftMouseDragged, .leftMouseUp])
+        XCTAssertEqual(events.map(\.location), [from, CGPoint(x: 13, y: 6), to, to])
+    }
+
+    func testDragRollbackDuringSecureInputReturnsWithoutKeyboardInjection() async {
+        let from = CGPoint(x: 5, y: 6)
+        var events: [CGEvent] = []
+        do {
+            try await InputEvents.$dragLeaseValid.withValue({ false }) {
+                try await InputEvents.drag(from: from, to: CGPoint(x: 21, y: 6), pid: 42,
+                                           checkActive: {}, secure: { true },
+                                           post: { event, _ in events.append(event) })
+            }
+            XCTFail("Drag ignored lease revocation")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("输入租约已失效"))
+        }
+        XCTAssertEqual(events.map(\.type), [.leftMouseDown, .leftMouseDragged, .leftMouseUp])
+        XCTAssertEqual(events.map(\.location), [from, from, from])
     }
 }

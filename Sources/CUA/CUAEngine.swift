@@ -554,6 +554,17 @@ public actor CUAEngine {
         func authorizedDispatch(_ action: CUAAction, _ descriptor: ActionDescriptor) async throws {
             try Task.checkCancellation()
             guard await preflight(descriptor) else { throw CUAError.failure("preflight 拒绝派发 \(descriptor.kind)") }
+            // An embedded Return can send a message. Approve all such keys
+            // before posting even the first character of this action.
+            if descriptor.kind == "type", let text = descriptor.text {
+                for character in text where InputEvents.controlKey(character) == "return" {
+                    var key = descriptor
+                    key.kind = "press_key"
+                    key.text = "return"
+                    try Task.checkCancellation()
+                    guard await preflight(key) else { throw CUAError.failure("preflight 拒绝派发 Return") }
+                }
+            }
             if let window = pendingWindow {
                 pendingWindow = nil
                 baseline = sampler?.start(pid: app.pid, window: window)

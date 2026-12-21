@@ -34,8 +34,15 @@ rollouts() { ls -t "$HOME"/.codex/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | h
 weekly_used() {
   local f v
   for f in ${(f)"$(rollouts)"}; do
-    v=$(tail -n 300 "$f" | grep -o '"secondary":{"used_percent":[0-9.]*' | tail -1 | grep -o '[0-9.]*$')
-    [[ -n "$v" ]] && { echo "$v"; return }
+    local rec r
+    rec=$(tail -n 300 "$f" | grep -o '"secondary":{"used_percent":[0-9.]*,"window_minutes":[0-9]*,"resets_at":[0-9]*' | tail -1)
+    [[ -z "$rec" ]] && rec=$(tail -n 300 "$f" | grep -o '"secondary":{"used_percent":[0-9.]*' | tail -1)
+    [[ -z "$rec" ]] && continue
+    v=$(echo "$rec" | grep -o '"used_percent":[0-9.]*' | grep -o '[0-9.]*$')
+    r=$(echo "$rec" | grep -o '"resets_at":[0-9]*' | grep -o '[0-9]*$')
+    # The window has reset since this reading (naturally or by a reset card): it says nothing about now.
+    [[ -n "$r" ]] && (( r < $(date +%s) )) && v=0
+    echo "$v"; return
   done
 }
 

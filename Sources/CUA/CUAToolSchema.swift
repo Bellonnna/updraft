@@ -30,6 +30,7 @@ public enum CUAToolSchema {
              在一个应用里按顺序执行一批动作，每步执行后在本地校验 expect，偏离即停止并返回已完成步数和界面差异。\
              尽量一次提交多步并写上 expect，这比逐步调用快得多。优先用 press/set_value（辅助功能直达，不动鼠标）。\
              定位元素：index+version（来自 get_app_state），或 selector；click 可以给元素，也可以给坐标 x/y。\
+             type_text 中的 \\n、\\r 或 \\r\\n 会按 Return（可能提交），\\t 会按 Tab。\
              select_text 默认在聚焦文本框内选中 value 并自动校验，可直接接 press_key cmd+b。\
              可用紧邻的 prefix/suffix 限定上下文，仍有多处匹配时须指定 occurrence，否则返回候选片段。\
              value_equals 和 selected_text_equals 省略 selector 时检查聚焦元素。\

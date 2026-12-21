@@ -167,6 +167,19 @@ private actor MockAX: AXBackend {
 
 @MainActor
 final class EngineTests: XCTestCase {
+    func testTypedReturnRequiresApprovalBeforeAnyDispatch() async {
+        let ax = MockAX(allowCount: 2)
+        let action = CUAAction.typeTextAt(.ref(.init(index: 0, stateVersion: 1)), "a\r\nb\t\n")
+        let report = await ax.engine().act([ActStep(action)], in: .pid(42))
+        XCTAssertEqual(report.completed, 0)
+        let approvals = await ax.approvals
+        XCTAssertEqual(approvals.map(\.kind), ["type", "press_key", "press_key"])
+        XCTAssertEqual(approvals.compactMap(\.text), ["a\r\nb\t\n", "return", "return"])
+        XCTAssertTrue(approvals.allSatisfy { $0.appBundleID == "test.editor" })
+        let writes = await ax.writes
+        XCTAssertTrue(writes.isEmpty)
+    }
+
     func testStepStreamPreservesRequestedCoordinatesAndDoesNotReadAX() async throws {
         let ax = MockAX(), engine = ax.engine()
         let point = CGPoint(x: 55, y: 15), end = CGPoint(x: -110, y: 50)
