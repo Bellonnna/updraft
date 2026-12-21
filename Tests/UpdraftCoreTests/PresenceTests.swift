@@ -4,8 +4,27 @@ import XCTest
 final class PresenceTests: XCTestCase {
     let now = Date(timeIntervalSince1970: 1_000_000)
 
-    func classify(_ s: PresenceSignals, active: Bool = false, talkedAgo: TimeInterval? = nil) -> Presence {
-        Presence.classify(s, conversationActive: active, lastConversation: talkedAgo.map { now.addingTimeInterval(-$0) }, now: now)
+    func classify(_ s: PresenceSignals, active: Bool = false, talkedAgo: TimeInterval? = nil, frontThen: String? = nil) -> Presence {
+        Presence.classify(s, conversationActive: active, lastConversation: talkedAgo.map { now.addingTimeInterval(-$0) },
+                          frontAtConversation: frontThen, now: now)
+    }
+
+    func testDelegatingAndStayingPutIsStillTogether() {
+        let xcode = PresenceSignals(idleSeconds: 3, frontBundleID: "com.apple.dt.Xcode")
+        XCTAssertEqual(classify(xcode, talkedAgo: 200, frontThen: "com.apple.dt.Xcode"), .engaged)
+        // Switched app, went full screen, walked away, or too long ago: no longer watching us.
+        XCTAssertEqual(classify(xcode, talkedAgo: 200, frontThen: "com.apple.Safari"), .busy(fullscreen: false))
+        var fs = xcode; fs.frontIsFullscreen = true
+        XCTAssertEqual(classify(fs, talkedAgo: 200, frontThen: "com.apple.dt.Xcode"), .busy(fullscreen: true))
+        var idle = xcode; idle.idleSeconds = 400
+        XCTAssertEqual(classify(idle, talkedAgo: 200, frontThen: "com.apple.dt.Xcode"), .away)
+        XCTAssertEqual(classify(xcode, talkedAgo: 700, frontThen: "com.apple.dt.Xcode"), .busy(fullscreen: false))
+    }
+
+    func testWatchingIsNotAway() {
+        XCTAssertEqual(classify(.init(idleSeconds: 900, frontIsFullscreen: true)), .busy(fullscreen: true))
+        XCTAssertEqual(classify(.init(idleSeconds: 900, frontKeepsDisplayAwake: true)), .busy(fullscreen: false))
+        XCTAssertEqual(classify(.init(idleSeconds: 900)), .away)
     }
 
     func testClassify() {

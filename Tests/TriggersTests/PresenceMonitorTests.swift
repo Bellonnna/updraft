@@ -12,6 +12,9 @@ private final class FakePresenceProbe: PresenceProbe, @unchecked Sendable {
         var windowsByPID: [pid_t: [CGRect]] = [:]
         var displays: [CGRect] = [CGRect(x: 0, y: 0, width: 1440, height: 900)]
         var capturingPIDs: [pid_t]? = []
+        var displayHolders: [pid_t]? = []
+        var paths: [pid_t: String] = [:]
+        var bundles: [pid_t: String] = [:]
     }
 
     private let lock = NSLock()
@@ -55,6 +58,10 @@ private final class FakePresenceProbe: PresenceProbe, @unchecked Sendable {
     func displayBounds() -> [CGRect] {
         lock.withLock { state.displays }
     }
+
+    func displayAwakeHolders() -> [pid_t]? { lock.withLock { state.displayHolders } }
+    func executablePath(pid: pid_t) -> String? { lock.withLock { state.paths[pid] } }
+    func bundlePath(pid: pid_t) -> String? { lock.withLock { state.bundles[pid] } }
 
     func processesCapturingInput() -> [pid_t]? {
         lock.withLock { state.capturingPIDs }
@@ -143,7 +150,7 @@ final class PresenceMonitorTests: XCTestCase {
             displays: [display],
             capturingPIDs: []
         ))
-        let monitor = PresenceMonitor(probe: probe, ownPIDs: { [100] })
+        let monitor = PresenceMonitor(probe: probe, ownPIDs: { [100] }, fullscreenTTL: 0)
         let collector = SignalCollector()
 
         let consumer = Task {
@@ -232,5 +239,55 @@ final class PresenceMonitorTests: XCTestCase {
         XCTAssertTrue(sampled.idleSeconds.isFinite)
         XCTAssertGreaterThanOrEqual(sampled.idleSeconds, 0)
         XCTAssertGreaterThanOrEqual(probe.displayBounds().count, 0)
+    }
+}
+
+
+final class PresenceMonitorReviewTests: XCTestCase {
+    func testOwnPostedInputDoesNotLookLikeTheUserComingBack() {
+        let probe = FakePresenceProbe(.init(idleSeconds: 400))
+        let windows = AgentInputWindows()
+        let monitor = PresenceMonitor(probe: probe, agentInput: windows)
+        let t0 = Date()
+        XCTAssertEqual(monitor.sample(now: t0).idleSeconds, 400, accuracy: 0.01)
+        // We drag a slider at t0+10…t0+11: the HID idle timer resets to ~0.
+        windows.add(t0.addingTimeInterval(10)...t0.addingTimeInterval(11))
+        probe.update { $0.idleSeconds = 1 }
+        let during = monitor.sample(now: t0.addingTimeInterval(12)).idleSeconds
+        XCTAssertGreaterThanOrEqual(during, 400, "still away: that input was ours")
+        // Then the user really touches the mouse.
+        probe.update { $0.idleSeconds = 0.5 }
+        XCTAssertEqual(monitor.sample(now: t0.addingTimeInterval(30)).idleSeconds, 0.5, accuracy: 0.01)
+    }
+
+    func testDisplayKeptAwakeByTheFrontAppOrItsHelper() {
+        let probe = FakePresenceProbe(.init(idleSeconds: 120))
+        probe.update {
+            $0.frontmost = (pid: 42, bundleID: "com.google.Chrome")
+            $0.bundles[42] = "/Applications/Google Chrome.app"
+            $0.paths[77] = "/Applications/Google Chrome.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper"
+            $0.paths[88] = "/usr/bin/caffeinate"
+            $0.displayHolders = [88]
+        }
+        XCTAssertFalse(PresenceMonitor(probe: probe).sample().frontKeepsDisplayAwake, "caffeinate is not the user watching")
+        probe.update { $0.displayHolders = [88, 77] }
+        XCTAssertTrue(PresenceMonitor(probe: probe).sample().frontKeepsDisplayAwake, "the browser's helper plays video")
+        probe.update { $0.idleSeconds = 5 }
+        XCTAssertFalse(PresenceMonitor(probe: probe).sample().frontKeepsDisplayAwake, "only checked once idle a while")
+    }
+
+    func testFullscreenWindowListIsCached() {
+        let probe = FakePresenceProbe(.init(idleSeconds: 1))
+        let monitor = PresenceMonitor(probe: probe)
+        let t0 = Date()
+        _ = monitor.sample(now: t0)
+        _ = monitor.sample(now: t0.addingTimeInterval(1))
+        _ = monitor.sample(now: t0.addingTimeInterval(2))
+        XCTAssertEqual(probe.windowCalls, 1)
+        _ = monitor.sample(now: t0.addingTimeInterval(6))
+        XCTAssertEqual(probe.windowCalls, 2, "refreshed after a few seconds")
+        probe.update { $0.frontmost = (pid: 7, bundleID: "com.apple.Keynote") }
+        _ = monitor.sample(now: t0.addingTimeInterval(6.5))
+        XCTAssertEqual(probe.windowCalls, 3, "and right away when the front app changes")
     }
 }

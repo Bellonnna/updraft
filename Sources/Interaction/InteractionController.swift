@@ -89,6 +89,15 @@ public actor InteractionController {
     /// Where the user's attention is (nil until the app feeds presence signals).
     public private(set) var presence: Presence?
     private var standbySince: Date?
+    /// A connect is in progress (its awaits let the idle tick run; it must not close what is being opened).
+    private var connecting = false
+    /// Front app when the user last talked with us (delegating and staying there ≠ busy elsewhere).
+    private var frontAtLastTurn: String?
+    /// Since when another app has held the microphone (debounced before it counts as a call).
+    private var micSince: Date?
+    /// How the app wants a wake done (recorder, listeners, menu state); defaults to `wake` itself.
+    private var wakeRequester: (@Sendable (WakeSource) async -> Void)?
+    public func setWakeRequester(_ f: (@Sendable (WakeSource) async -> Void)?) { wakeRequester = f }
     private var loops: [Task<Void, Never>] = []
     private var connected = false
     /// `.disconnected` events our own close() will still deliver; they describe a connection we already dropped.
@@ -215,12 +224,14 @@ public actor InteractionController {
     public func wake(_ source: WakeSource) async throws {
         lastActivity = Date()
         if mode == .active { return }
+        standbySince = nil   // before any await: the idle tick must not close the connection we are about to use
         let pack = await context?.snapshot(for: source)
         try await ensureConnected()
         prewarmedAt = nil
         mode = .active
         standbySince = nil
         heldNotices.removeAll()   // they are in pendingNotices too and get said now
+        await hud?.clearNotice()
         refreshPresence()
         await hud?.setState(.listening)
         if let pack {
@@ -237,6 +248,11 @@ public actor InteractionController {
     /// because the provider's own conversation memory died with the old connection.
     private func ensureConnected() async throws {
         guard !connected else { return }
+        connecting = true
+        defer {
+            connecting = false
+            if !connected, mode == .standby { standbySince = Date() }   // failed: the standby clock runs again
+        }
         if settings.autoAttachTurnFrame, vision != nil, !provider.wantsLiveVideo {
             provider.setTurnFrameSource { [weak self] in await self?.turnFrame() }
         } else {
@@ -317,7 +333,8 @@ public actor InteractionController {
     /// Speculative connect while still in standby (e.g. local VAD heard speech), to hide connection latency
     /// if a wake follows. Sends nothing; dropped after `prewarmTTL` if no wake comes.
     public func prewarm() async {
-        guard mode == .standby, !connected else { return }
+        guard mode == .standby, !connected, !connecting else { return }
+        prewarmedAt = Date()   // set before the connect's awaits, so the standby disconnect leaves it alone
         do {
             try await ensureConnected()
             prewarmedAt = Date()
@@ -391,7 +408,7 @@ public actor InteractionController {
             await closeOwnConnection()
             return
         }
-        if mode == .standby, connected, prewarmedAt == nil, toolsInFlight == 0, let since = standbySince,
+        if mode == .standby, connected, !connecting, prewarmedAt == nil, toolsInFlight == 0, let since = standbySince,
            Date().timeIntervalSince(since) > settings.standbyDisconnectAfter {
             await closeOwnConnection()   // nothing is billed or held open while nobody talks; wake reconnects
             return
@@ -418,7 +435,7 @@ public actor InteractionController {
             if settings.prewarmExecutorOnSpeech { await hub.prewarmDefault() }
             await boostVideo()
         case .userStoppedSpeaking:
-            userSpeaking = false; lastActivity = Date(); lastUserTurn = Date()
+            userSpeaking = false; lastActivity = Date(); lastUserTurn = Date(); frontAtLastTurn = signals?.frontBundleID
             sessionTurns += 1; awaitingReplySince = Date()
             flushTiming(interrupted: true)
             timing = TurnTiming(stoppedAt: Date())
@@ -813,7 +830,8 @@ public actor InteractionController {
             pendingNotices.append((text, pri))
             heldNotices.append(Self.noticeLine(e) ?? text)
         case .hudOnly:
-            await hud?.toast(text)
+            // Progress lines are for someone watching us work; don't flash them over a busy or absent user.
+            if presence == nil || presence == .engaged { await hud?.toast(text) }
             if pri >= .normal { pendingNotices.append((text, pri)) }   // say it next time the user wakes us
         case .speakWhenIdle:
             pendingNotices.append((text, pri))
@@ -821,7 +839,7 @@ public actor InteractionController {
             await provider.injectNotice(text, priority: pri)
         case .wakeAndSpeak:
             pendingNotices.append((text, pri))
-            try? await wake(.taskEvent)
+            await requestWake(.taskEvent)
         }
     }
 
@@ -845,15 +863,24 @@ public actor InteractionController {
     /// Feed the latest presence signals (from `PresenceMonitor`). Held news is shown once the user is back.
     public func updatePresence(_ s: PresenceSignals) async {
         signals = s
+        if s.micInUseByOthers { if micSince == nil { micSince = Date() } } else { micSince = nil }
         let before = presence
         refreshPresence()
         if before?.isAbsent == true, presence?.isAbsent == false { await deliverHeld() }
     }
 
     private func refreshPresence() {
-        guard let signals else { return }
+        guard var signals else { return }
+        // A microphone held for a moment (a dictation blip, a page probing devices) is not a call.
+        if signals.micInUseByOthers, let since = micSince, Date().timeIntervalSince(since) < settings.presenceThresholds.callAfter {
+            signals.micInUseByOthers = false
+        }
         presence = Presence.classify(signals, conversationActive: mode == .active, lastConversation: lastUserTurn,
-                                     thresholds: settings.presenceThresholds)
+                                     frontAtConversation: frontAtLastTurn, thresholds: settings.presenceThresholds)
+    }
+
+    private func requestWake(_ source: WakeSource) async {
+        if let wakeRequester { await wakeRequester(source) } else { try? await wake(source) }
     }
 
     private func deliverHeld() async {
@@ -865,7 +892,7 @@ public actor InteractionController {
 
     private func postNotice(_ text: String, sound: Bool) async {
         await hud?.notice(text, sound: sound) { [weak self] in
-            Task { try? await self?.wake(.click) }
+            Task { await self?.requestWake(.click) }
         }
     }
 

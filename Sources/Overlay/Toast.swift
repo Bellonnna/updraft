@@ -54,6 +54,12 @@ final class ToastCard: MaterialCard {
     /// Set for notices the user can click (e.g. "task done" → wake and hear it). Plain toasts ignore clicks.
     var onClick: (() -> Void)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { onClick != nil }
+    /// Clicks anywhere on a clickable card (label and icon included) land on the card itself.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard onClick != nil else { return super.hitTest(point) }
+        return frame.contains(point) ? self : nil
+    }
+    override func mouseDown(with event: NSEvent) { if onClick == nil { super.mouseDown(with: event) } }
     override func mouseUp(with event: NSEvent) {
         if let onClick { onClick() } else { super.mouseUp(with: event) }
     }

@@ -12,6 +12,9 @@ switch args.first {
 case "rt-smoke": await RealtimeSmoke.run()
 case "cua-bench":
     await DemoCommands.cuaBench(Array(args.dropFirst()))
+case "notice-demo":
+    await NoticeDemo.run(Array(args.dropFirst()))
+    exit(0)
 case "overlay":
     await OverlayDemo.run(Array(args.dropFirst()))
     exit(0)

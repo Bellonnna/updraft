@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let leases = InputLeaseManager()
     private var controller: InteractionController?
     private var presenceTask: Task<Void, Never>?
+    private let agentInputWindows = AgentInputWindows(listen: true)
     private var powerKeeper: PowerKeeper?
     private var hotkey: HotKey?
     private var toggleItem: NSMenuItem!
@@ -204,10 +205,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         await ic.setTurnTimingSink { timingLog.write($0.description) }
         await ic.start()
         // Where the user's attention is: decides how finished work is reported (voice / quiet card / later).
-        let monitor = PresenceMonitor()
+        // Our own real-pointer input (CUA hover/drag) must not look like the user coming back.
+        let monitor = PresenceMonitor(agentInput: agentInputWindows)
+        let awayAfter = InteractionController.Settings().presenceThresholds.awayAfter
         presenceTask?.cancel()
-        presenceTask = Task { for await s in monitor.changes() { await ic.updatePresence(s) } }
-        powerKeeper = PowerKeeper(hub: hub)
+        presenceTask = Task { for await s in monitor.changes(awayAfter: awayAfter) { await ic.updatePresence(s) } }
+        // Clicking a notice wakes us the same way the hotkey does (recorder, listeners, menu state).
+        await ic.setWakeRequester { [weak self] source in await self?.wake(source) }
+        if powerKeeper == nil { powerKeeper = PowerKeeper(hub: hub) }
         appLog.write("模型：\(Self.label(provider.id))")
         modelLabel = Self.label(provider.id)
         refreshStatus()

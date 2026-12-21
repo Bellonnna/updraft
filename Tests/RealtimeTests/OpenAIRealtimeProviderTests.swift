@@ -61,13 +61,20 @@ final class OpenAIRealtimeProviderTests: XCTestCase {
 
     /// A generous frame deadline keeps these tests independent of machine load; only the slow-frame test uses
     /// the real 300 ms.
+    /// Providers under test, kept alive until the test ends: the receive loop holds its provider weakly (a dropped
+    /// provider stops listening), so a test that discards the returned provider would race its own receive loop.
+    private var alive: [OpenAIRealtimeProvider] = []
+
     private func connected(_ ws: FakeWS, source: TurnFrameSource?, deadline: Duration = .seconds(5)) async throws -> OpenAIRealtimeProvider {
         var o = OpenAIRealtimeProvider.Options(apiKey: "sk"); o.turnFrameDeadline = deadline
         let p = OpenAIRealtimeProvider(options: o, connectionFactory: { _ in ws })
         p.setTurnFrameSource(source)
         try await p.connect(RealtimeSessionConfig(instructions: "hi", tools: []))
+        alive.append(p)
         return p
     }
+
+    override func tearDown() { alive.removeAll(); super.tearDown() }
 
     private static let frame = TurnFrame(frame: EncodedFrame(jpeg: Data([0xFF, 0xD8]), capturedAt: Date(), displayID: 1,
                                                              pixelWidth: 10, pixelHeight: 10, pointsPerPixel: 1),

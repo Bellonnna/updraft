@@ -53,6 +53,7 @@ private final class Windows {
     let hud: HUDPanel?
     let approvals = ApprovalQueue()
     var approvalPanel: CardPanel?
+    var noticePanel: CardPanel?
     var toastPanel: CardPanel?
     init(showHUD: Bool) { hud = showHUD ? HUDPanel() : nil }
     var canvases: [CanvasPanel] = []
@@ -61,6 +62,7 @@ private final class Windows {
     func close() {
         approvals.close()
         approvalPanel?.dismiss(animated: false)
+        noticePanel?.dismiss(animated: false)
         toastPanel?.dismiss(animated: false)
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
@@ -85,6 +87,8 @@ public final class OverlayController: NSObject {
     private var pointerID: UUID?
     private var previousPoint: CGPoint?
     private var currentToast: ToastCard?
+    /// A notice the user hasn't acted on yet. Separate from `currentToast`, so passing toasts never replace it.
+    private var currentNotice: ToastCard?
     private var approval: ApprovalCard?
     private var toastClock: ToastClock?
     private var toastTask: Task<Void, Never>?
@@ -248,22 +252,31 @@ public final class OverlayController: NSObject {
         await windows.approvals.request(r)
     }
 
-    /// A notice that stays until clicked (or `stickyFor` passes): for news the user may only see later,
-    /// e.g. a delegated task finishing while they work in a full-screen app. Clicking runs `onClick`.
-    public func notice(_ text: String, kind: ToastKind = .info, stickyFor: TimeInterval = 15 * 60,
-                       onClick: @escaping @MainActor () -> Void) {
-        toast(text, kind: kind, duration: stickyFor)
-        currentToast?.onClick = { [weak self] in
-            self?.dismissToast(animated: true)
+    /// A notice that stays until clicked or dismissed: news the user may only see later, e.g. a delegated task
+    /// finishing while they work in a full-screen app. Has its own slot (toasts never replace it); a newer notice
+    /// replaces an older one. Clicking dismisses it and runs `onClick`.
+    public func notice(_ text: String, kind: ToastKind = .info, onClick: @escaping @MainActor () -> Void) {
+        currentNotice?.onClick = nil
+        let card = ToastCard(text, kind: kind)
+        card.onClick = { [weak self] in
+            self?.dismissNotice()
             onClick()
         }
+        currentNotice = card
+        placeCards()
+    }
+
+    public func dismissNotice() {
+        currentNotice?.onClick = nil
+        currentNotice = nil
+        windows.noticePanel?.dismiss(animated: true)
+        placeCards()
     }
 
     public func toast(_ text: String, kind: ToastKind = .info) { toast(text, kind: kind, duration: nil) }
 
     private func toast(_ text: String, kind: ToastKind, duration: TimeInterval?) {
         currentToast?.onHover = nil
-        currentToast?.onClick = nil
         let card = ToastCard(text, kind: kind)
         currentToast = card
         var clock = ToastClock(text: text, now: CACurrentMediaTime())
@@ -293,20 +306,25 @@ public final class OverlayController: NSObject {
     private func dismissToast(animated: Bool) {
         toastTask?.cancel()
         currentToast?.onHover = nil
-        currentToast?.onClick = nil
         currentToast = nil
         toastClock = nil
         windows.toastPanel?.dismiss(animated: animated)
     }
 
     private func placeCards() {
-        guard approval != nil || currentToast != nil,
+        guard approval != nil || currentNotice != nil || currentToast != nil,
               let screen = (windows.hud?.screen ?? NSScreen.screens.first)?.visibleFrame else { return }
         var anchor = windows.hud?.frame ?? CGRect(x: screen.midX, y: screen.maxY, width: 0, height: 0)
         if let approval {
             let panel = windows.approvalPanel ?? CardPanel()
             windows.approvalPanel = panel
             panel.present(approval, size: approval.cardSize, below: anchor, within: screen)
+            anchor = panel.frame
+        }
+        if let currentNotice {
+            let panel = windows.noticePanel ?? CardPanel()
+            windows.noticePanel = panel
+            panel.present(currentNotice, size: currentNotice.cardSize, below: anchor, within: screen)
             anchor = panel.frame
         }
         if let currentToast {

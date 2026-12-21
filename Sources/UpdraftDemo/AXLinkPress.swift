@@ -1,5 +1,6 @@
 import ApplicationServices
 import Foundation
+import UpdraftCore
 
 /// `updraft-demo ax-link <pid> [press]` — find the first AXLink and the web area's URL (plain AXChildren walk);
 /// with `press`, AXPress the link and report the URL afterwards. Used to test background (Stage Manager) windows.
@@ -46,6 +47,87 @@ enum AXLinkPress {
         var b = 4000
         let link = find(app, role: "AXLink", budget: &b)
         print("url: \(url(app))  link found: \(link != nil)")
+        if args.count > 2, args[1] == "realscrub", let fraction = Double(args[2]) {
+            // Real-pointer probe (run only when the user is away): hover the window to reveal hover-only controls,
+            // then seek the first AXSlider to `fraction` — AX set first, real drag as fallback. Cursor is restored.
+            var w: CFTypeRef?
+            AXUIElementCopyAttributeValue(app, kAXMainWindowAttribute as CFString, &w)
+            guard let win = w else { print("no window"); return }
+            let wnd = win as! AXUIElement
+            func point(_ e: AXUIElement, _ a: String) -> CGPoint {
+                var v: CFTypeRef?; var p = CGPoint.zero
+                if AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success, let v { AXValueGetValue(v as! AXValue, .cgPoint, &p) }
+                return p
+            }
+            func size(_ e: AXUIElement) -> CGSize {
+                var v: CFTypeRef?; var z = CGSize.zero
+                if AXUIElementCopyAttributeValue(e, kAXSizeAttribute as CFString, &v) == .success, let v { AXValueGetValue(v as! AXValue, .cgSize, &z) }
+                return z
+            }
+            func num(_ e: AXUIElement, _ a: String) -> Double? {
+                var v: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(e, a as CFString, &v) == .success else { return nil }
+                return (v as? NSNumber)?.doubleValue
+            }
+            func findRole(_ e: AXUIElement, _ role: String, _ d: Int = 0) -> AXUIElement? {
+                guard d < 16 else { return nil }
+                var r: CFTypeRef?
+                AXUIElementCopyAttributeValue(e, kAXRoleAttribute as CFString, &r)
+                if (r as? String) == role { return e }
+                var kids: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(e, kAXChildrenAttribute as CFString, &kids) == .success,
+                      let list = kids as? [AXUIElement] else { return nil }
+                for k in list { if let h = findRole(k, role, d + 1) { return h } }
+                return nil
+            }
+            let origin = point(wnd, kAXPositionAttribute), wsize = size(wnd)
+            let saved = CGEvent(source: nil)?.location ?? .zero
+            // Our HID-level events reset the system idle timer; tell the presence sampler they were ours.
+            let began = Date()
+            defer { AgentInput.announce(start: began, end: Date()) }
+            func move(_ p: CGPoint) {
+                CGWarpMouseCursorPosition(p)
+                CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+            }
+            defer { move(saved); print("cursor restored to \(saved)") }
+            var slider: AXUIElement?
+            let t0 = Date()
+            for i in 0..<20 {
+                move(CGPoint(x: origin.x + wsize.width / 2 + CGFloat(i % 5) * 4, y: origin.y + wsize.height * 0.7))
+                Thread.sleep(forTimeInterval: 0.08)
+                if let sl = findRole(wnd, "AXSlider") { slider = sl; break }
+            }
+            guard let sl = slider else { print("no slider after real hover (\(Int(Date().timeIntervalSince(t0) * 1000)) ms)"); return }
+            let sp = point(sl, kAXPositionAttribute), ss = size(sl)
+            let mx = num(sl, kAXMaxValueAttribute) ?? 0, mn = num(sl, kAXMinValueAttribute) ?? 0
+            var settable = DarwinBoolean(false); AXUIElementIsAttributeSettable(sl, kAXValueAttribute as CFString, &settable)
+            print("slider after real hover in \(Int(Date().timeIntervalSince(t0) * 1000)) ms: frame=\(sp) \(ss) value=\(num(sl, kAXValueAttribute) ?? -1) min=\(mn) max=\(mx) settable=\(settable.boolValue)")
+            let target = mn + (mx - mn) * fraction
+            if args.count > 3, args[3] == "drag" || !settable.boolValue {
+                // Real drag from the current knob position to the target position along the track.
+                let cur = num(sl, kAXValueAttribute) ?? mn
+                let span = max(1e-9, mx - mn)
+                let y = sp.y + ss.height / 2
+                let from = CGPoint(x: sp.x + ss.width * CGFloat((cur - mn) / span), y: y)
+                let to = CGPoint(x: sp.x + ss.width * CGFloat(fraction), y: y)
+                move(from); Thread.sleep(forTimeInterval: 0.05)
+                CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: from, mouseButton: .left)?.post(tap: .cghidEventTap)
+                for k in 1...10 {
+                    let p = CGPoint(x: from.x + (to.x - from.x) * CGFloat(k) / 10, y: y)
+                    CGWarpMouseCursorPosition(p)
+                    CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left)?.post(tap: .cghidEventTap)
+                    Thread.sleep(forTimeInterval: 0.012)
+                }
+                CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: to, mouseButton: .left)?.post(tap: .cghidEventTap)
+                Thread.sleep(forTimeInterval: 0.3)
+                print("real drag \(from) → \(to); value now \(num(sl, kAXValueAttribute) ?? -1)")
+            } else {
+                let e = AXUIElementSetAttributeValue(sl, kAXValueAttribute as CFString, target as CFNumber)
+                Thread.sleep(forTimeInterval: 0.3)
+                print("AX set value \(target) → \(e.rawValue); value now \(num(sl, kAXValueAttribute) ?? -1)")
+            }
+            return
+        }
         if args.count > 1, args[1] == "hoverseek" {
             // Reveal hover-only controls with a pid-targeted mouseMoved (real cursor untouched), then seek via AX.
             var w: CFTypeRef?

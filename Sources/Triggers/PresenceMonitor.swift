@@ -3,6 +3,7 @@ import CoreAudio
 import CoreGraphics
 import Darwin
 import Foundation
+import IOKit.pwr_mgt
 import UpdraftCore
 
 /// Raw macOS reads used by `PresenceMonitor`, separated behind a protocol so tests can inject fakes.
@@ -13,6 +14,18 @@ public protocol PresenceProbe: Sendable {
     func windowBounds(pid: pid_t) -> [CGRect]
     func displayBounds() -> [CGRect]
     func processesCapturingInput() -> [pid_t]?
+    /// Processes holding a "keep the display awake" power assertion (video playback, presentations). nil if unknown.
+    func displayAwakeHolders() -> [pid_t]?
+    /// Executable path of a process (to attribute helper processes to their app bundle).
+    func executablePath(pid: pid_t) -> String?
+    /// Bundle path of an app process.
+    func bundlePath(pid: pid_t) -> String?
+}
+
+public extension PresenceProbe {
+    func displayAwakeHolders() -> [pid_t]? { nil }
+    func executablePath(pid: pid_t) -> String? { nil }
+    func bundlePath(pid: pid_t) -> String? { nil }
 }
 
 public struct LivePresenceProbe: PresenceProbe {
@@ -112,29 +125,68 @@ public struct LivePresenceProbe: PresenceProbe {
         }
         return capturing
     }
-}
 
-public final class PresenceMonitor: Sendable {
-    private let probe: any PresenceProbe
-    private let ownPIDs: @Sendable () -> Set<pid_t>
-
-    public init(probe: any PresenceProbe = LivePresenceProbe(),
-                ownPIDs: @escaping @Sendable () -> Set<pid_t> = { [getpid()] }) {
-        self.probe = probe
-        self.ownPIDs = ownPIDs
+    public func displayAwakeHolders() -> [pid_t]? {
+        var byProcess: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&byProcess) == kIOReturnSuccess,
+              let dict = byProcess?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else { return nil }
+        let displayTypes: Set<String> = ["PreventUserIdleDisplaySleep", "NoDisplaySleepAssertion"]
+        return dict.compactMap { pid, assertions in
+            assertions.contains { displayTypes.contains(($0["AssertType"] as? String) ?? "") } ? pid.int32Value : nil
+        }
     }
 
-    public func sample() -> PresenceSignals {
-        let idleSeconds = probe.hidIdleSeconds()
+    public func executablePath(pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let n = proc_pidpath(pid, &buf, UInt32(buf.count))
+        return n > 0 ? String(cString: buf) : nil
+    }
+
+    public func bundlePath(pid: pid_t) -> String? {
+        NSRunningApplication(processIdentifier: pid)?.bundleURL?.path
+    }
+}
+
+public final class PresenceMonitor: @unchecked Sendable {
+    private let probe: any PresenceProbe
+    private let ownPIDs: @Sendable () -> Set<pid_t>
+    private let agentInput: AgentInputWindows?
+    private let lock = NSLock()
+    /// Last input we attribute to the user (not to our own posted events).
+    private var lastUserInput: Date?
+    /// Full-screen check is a window-list call: redo it only when the front app changes or every few seconds.
+    private var fullscreenCache: (pid: pid_t, at: Date, value: Bool)?
+    /// Display-awake check (power assertions): only once the user has been idle a while, at most every few seconds.
+    private var displayAwakeCache: (pid: pid_t, at: Date, value: Bool)?
+
+    private let fullscreenTTL: TimeInterval
+
+    /// - Parameter fullscreenTTL: how long a full-screen answer is reused for the same front app.
+    public init(probe: any PresenceProbe = LivePresenceProbe(),
+                ownPIDs: @escaping @Sendable () -> Set<pid_t> = { [getpid()] },
+                agentInput: AgentInputWindows? = nil, fullscreenTTL: TimeInterval = 5) {
+        self.probe = probe
+        self.ownPIDs = ownPIDs
+        self.agentInput = agentInput
+        self.fullscreenTTL = fullscreenTTL
+    }
+
+    public func sample(now: Date = Date()) -> PresenceSignals {
+        let idleSeconds = userIdle(hid: probe.hidIdleSeconds(), now: now)
         let screenLocked = probe.screenLocked()
         let front = probe.frontmost()
-        let frontIsFullscreen: Bool
+        var frontIsFullscreen = false
+        var keepsAwake = false
         if let front {
-            let windows = probe.windowBounds(pid: front.pid)
-            let displays = windows.isEmpty ? [] : probe.displayBounds()
-            frontIsFullscreen = Self.isFullscreen(window: windows, displays: displays)
-        } else {
-            frontIsFullscreen = false
+            frontIsFullscreen = cached(\.fullscreenCache, pid: front.pid, now: now, ttl: fullscreenTTL) {
+                let windows = probe.windowBounds(pid: front.pid)
+                return Self.isFullscreen(window: windows, displays: windows.isEmpty ? [] : probe.displayBounds())
+            }
+            if idleSeconds >= 60 {
+                keepsAwake = cached(\.displayAwakeCache, pid: front.pid, now: now, ttl: 10) {
+                    frontKeepsDisplayAwake(frontPID: front.pid)
+                }
+            }
         }
         let micInUseByOthers: Bool
         if let capturing = probe.processesCapturingInput(), !capturing.isEmpty {
@@ -148,8 +200,40 @@ public final class PresenceMonitor: Sendable {
             screenLocked: screenLocked,
             frontBundleID: front?.bundleID,
             frontIsFullscreen: frontIsFullscreen,
-            micInUseByOthers: micInUseByOthers
+            micInUseByOthers: micInUseByOthers,
+            frontKeepsDisplayAwake: keepsAwake
         )
+    }
+
+    /// Hardware idle time, except that input we posted ourselves (announced via `AgentInput`) doesn't count.
+    private func userIdle(hid: Double, now: Date) -> Double {
+        let lastInput = now.addingTimeInterval(-hid)
+        return lock.withLock {
+            if let agentInput, agentInput.covers(lastInput) {
+                guard let user = lastUserInput else { return hid }   // no baseline yet: assume present
+                return max(hid, now.timeIntervalSince(user))
+            }
+            lastUserInput = lastInput
+            return hid
+        }
+    }
+
+    private func cached(_ key: ReferenceWritableKeyPath<PresenceMonitor, (pid: pid_t, at: Date, value: Bool)?>,
+                        pid: pid_t, now: Date, ttl: TimeInterval, compute: () -> Bool) -> Bool {
+        if let c = lock.withLock({ self[keyPath: key] }), c.pid == pid, now.timeIntervalSince(c.at) < ttl { return c.value }
+        let v = compute()
+        lock.withLock { self[keyPath: key] = (pid, now, v) }
+        return v
+    }
+
+    /// The front app (or one of its helper processes, e.g. a browser's GPU/utility process) keeps the display awake.
+    /// Tools like `caffeinate` or Amphetamine are separate apps and don't count.
+    private func frontKeepsDisplayAwake(frontPID: pid_t) -> Bool {
+        guard let holders = probe.displayAwakeHolders(), !holders.isEmpty else { return false }
+        if holders.contains(frontPID) { return true }
+        guard let bundle = probe.bundlePath(pid: frontPID) else { return false }
+        let prefix = bundle.hasSuffix("/") ? bundle : bundle + "/"
+        return holders.contains { probe.executablePath(pid: $0)?.hasPrefix(prefix) == true }
     }
 
     /// True if any window rect covers any display rect within 2 pt on every edge.
@@ -177,12 +261,13 @@ public final class PresenceMonitor: Sendable {
         return false
     }
 
-    public func changes(every interval: Duration = .seconds(1)) -> AsyncStream<PresenceSignals> {
+    /// - Parameter awayAfter: keep in sync with `Presence.Thresholds.awayAfter` so crossing it yields a sample.
+    public func changes(every interval: Duration = .seconds(1), awayAfter: Double = 300) -> AsyncStream<PresenceSignals> {
         AsyncStream { continuation in
             let task = Task { [self] in
                 let first = sample()
                 continuation.yield(first)
-                var lastKey = CoarseKey(first)
+                var lastKey = CoarseKey(first, awayAfter: awayAfter)
                 while !Task.isCancelled {
                     do {
                         try await Task.sleep(for: interval)
@@ -191,7 +276,7 @@ public final class PresenceMonitor: Sendable {
                     }
                     if Task.isCancelled { break }
                     let next = sample()
-                    let key = CoarseKey(next)
+                    let key = CoarseKey(next, awayAfter: awayAfter)
                     if key != lastKey {
                         lastKey = key
                         continuation.yield(next)
@@ -210,12 +295,12 @@ private enum IdleBucket: Equatable {
     case idle   // < 300 s
     case away   // >= 300 s
 
-    init(seconds: Double) {
+    init(seconds: Double, awayAfter: Double) {
         if seconds < 5 {
             self = .active
-        } else if seconds < 60 {
+        } else if seconds < min(60, awayAfter) {
             self = .brief
-        } else if seconds < 300 {
+        } else if seconds < awayAfter {
             self = .idle
         } else {
             self = .away
@@ -228,13 +313,15 @@ private struct CoarseKey: Equatable {
     let frontBundleID: String?
     let frontIsFullscreen: Bool
     let micInUseByOthers: Bool
+    let keepsAwake: Bool
     let idleBucket: IdleBucket
 
-    init(_ signals: PresenceSignals) {
+    init(_ signals: PresenceSignals, awayAfter: Double) {
         self.screenLocked = signals.screenLocked
         self.frontBundleID = signals.frontBundleID
         self.frontIsFullscreen = signals.frontIsFullscreen
         self.micInUseByOthers = signals.micInUseByOthers
-        self.idleBucket = IdleBucket(seconds: signals.idleSeconds)
+        self.keepsAwake = signals.frontKeepsDisplayAwake
+        self.idleBucket = IdleBucket(seconds: signals.idleSeconds, awayAfter: awayAfter)
     }
 }

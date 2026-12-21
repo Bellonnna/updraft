@@ -19,22 +19,38 @@ public enum Presence: Equatable, Sendable {
     public struct Thresholds: Sendable {
         /// Talked with Updraft within this window → still working together.
         public var engagedWindow: TimeInterval = 60
+        /// After delegating, the user who stays in the same app (not full screen) is still with us for this long:
+        /// they are likely watching or waiting, so results are said, not carded.
+        public var followWindow: TimeInterval = 600
         /// No hardware input for this long → away.
         public var awayAfter: TimeInterval = 300
+        /// Another app must hold the microphone this long before it counts as a call (debounce blips).
+        public var callAfter: TimeInterval = 5
         public init() {}
     }
 
     /// - Parameters:
     ///   - conversationActive: Updraft is in an active voice session right now.
     ///   - lastConversation: when the user last talked with Updraft.
+    ///   - frontAtConversation: the frontmost app when they last talked with Updraft.
     public static func classify(_ s: PresenceSignals, conversationActive: Bool, lastConversation: Date?,
+                                frontAtConversation: String? = nil,
                                 now: Date = Date(), thresholds t: Thresholds = Thresholds()) -> Presence {
         if s.screenLocked { return .locked }
         // A call outranks everything else that is on screen: never speak over it or move things it may be sharing.
         if s.micInUseByOthers { return .inCall }
         if conversationActive { return .engaged }
-        if let last = lastConversation, now.timeIntervalSince(last) < t.engagedWindow { return .engaged }
-        if s.idleSeconds >= t.awayAfter { return .away }
+        let idle = s.idleSeconds >= t.awayAfter
+        if let last = lastConversation {
+            let since = now.timeIntervalSince(last)
+            if since < t.engagedWindow { return .engaged }
+            // Delegated and still sitting in the same window: not "busy elsewhere".
+            if since < t.followWindow, !idle, !s.frontIsFullscreen, let f = frontAtConversation, f == s.frontBundleID {
+                return .engaged
+            }
+        }
+        // Watching a video or presenting without touching anything is not being away.
+        if idle, !(s.frontIsFullscreen || s.frontKeepsDisplayAwake) { return .away }
         return .busy(fullscreen: s.frontIsFullscreen)
     }
 

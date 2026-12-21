@@ -25,10 +25,13 @@ public protocol HUDSink: Sendable {
     /// One-sentence news that stays on screen (also over full-screen apps) until clicked; clicking calls `onClick`.
     /// `sound`: a soft chime, off during calls.
     func notice(_ text: String, sound: Bool, onClick: @escaping @Sendable () -> Void) async
+    /// Remove the notice (it was said or is out of date).
+    func clearNotice() async
 }
 
 public extension HUDSink {
     func notice(_ text: String, sound: Bool, onClick: @escaping @Sendable () -> Void) async { await toast(text) }
+    func clearNotice() async {}
 }
 
 /// Fast-path actions the realtime model may call directly (single, unambiguous steps).

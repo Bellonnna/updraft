@@ -6,9 +6,14 @@ final class RecordingHUD: HUDSink, @unchecked Sendable {
     private let lock = NSLock()
     private var _notices: [(String, Bool)] = []
     private var _clicks: [@Sendable () -> Void] = []
+    private var _toasts: [String] = []
+    private var _clears = 0
     var notices: [(text: String, sound: Bool)] { lock.withLock { _notices.map { ($0.0, $0.1) } } }
+    var toasts: [String] { lock.withLock { _toasts } }
+    var clears: Int { lock.withLock { _clears } }
     func setState(_ s: HUDState) async {}
-    func toast(_ text: String) async {}
+    func toast(_ text: String) async { lock.withLock { _toasts.append(text) } }
+    func clearNotice() async { lock.withLock { _clears += 1 } }
     func showTasks(_ tasks: [TaskSnapshot]) async {}
     func notice(_ text: String, sound: Bool, onClick: @escaping @Sendable () -> Void) async {
         lock.withLock { _notices.append((text, sound)); _clicks.append(onClick) }
@@ -19,10 +24,13 @@ final class RecordingHUD: HUDSink, @unchecked Sendable {
 /// Delegated work reaches the user the way their situation allows: a quiet card while they work in another app,
 /// held while they are away, silent during a call; clicking the card wakes us to say it.
 final class PresenceDeliveryTests: XCTestCase {
-    func make() async -> (FakeProvider, TaskHub, InteractionController, RecordingHUD) {
+    func make(_ tweak: (inout InteractionController.Settings) -> Void = { _ in })
+        async -> (FakeProvider, TaskHub, InteractionController, RecordingHUD) {
         let p = FakeProvider(); let hub = TaskHub(); let hud = RecordingHUD()
         await hub.register(OneShotExecutor())
-        let ic = InteractionController(provider: p, hub: hub, hud: hud)
+        var settings = InteractionController.Settings()
+        tweak(&settings)
+        let ic = InteractionController(provider: p, hub: hub, hud: hud, settings: settings)
         await ic.start()
         return (p, hub, ic, hud)
     }
@@ -41,6 +49,55 @@ final class PresenceDeliveryTests: XCTestCase {
         hud.click(0)
         shown = await eventually { p.log.contains { $0.hasPrefix("notice:") && $0.contains("表格已汇总") } }
         XCTAssertTrue(shown, "clicking the card wakes us and the result is said")
+        XCTAssertGreaterThanOrEqual(hud.clears, 1, "once said, the card goes away")
+    }
+
+    func testClickUsesTheAppsWakePath() async throws {
+        let (_, hub, ic, hud) = await make()
+        let woke = WakeLog()
+        await ic.setWakeRequester { woke.add($0) }
+        await ic.updatePresence(PresenceSignals(idleSeconds: 1, frontIsFullscreen: true))
+        _ = try await hub.delegate(TaskSpec(goal: "g"))
+        _ = await eventually { hud.notices.count == 1 }
+        hud.click(0)
+        let ok = await eventually { woke.sources == [.click] }
+        XCTAssertTrue(ok)
+    }
+
+    func testNoProgressToastsOverABusyUser() async throws {
+        let (_, _, ic, hud) = await make()
+        await ic.updatePresence(PresenceSignals(idleSeconds: 1, frontIsFullscreen: true))
+        await ic.onHub(.progress(TaskID("t9"), "调用工具：读文件"))
+        XCTAssertTrue(hud.toasts.isEmpty)
+        try await ic.wake(.hotkey)
+        await ic.onHub(.progress(TaskID("t9"), "调用工具：写文件"))
+        XCTAssertEqual(hud.toasts.count, 1, "while talking with us, progress may show")
+    }
+
+    func testStayingInTheSameAppAfterDelegatingIsStillTogether() async throws {
+        let (p, hub, ic, hud) = await make()
+        await ic.updatePresence(PresenceSignals(idleSeconds: 1, frontBundleID: "com.apple.dt.Xcode"))
+        try await ic.wake(.hotkey)
+        await ic.onProvider(.userStartedSpeaking)
+        await ic.onProvider(.userStoppedSpeaking)
+        await ic.goStandby()
+        _ = try await hub.delegate(TaskSpec(goal: "g"))
+        let spoken = await eventually { p.log.contains { $0.hasPrefix("notice:") && $0.contains("表格已汇总") } }
+        XCTAssertTrue(spoken, "they are still here waiting: say it")
+        XCTAssertTrue(hud.notices.isEmpty)
+    }
+
+    func testStandbyClosesTheConnectionButNotOneBeingUsed() async throws {
+        let (p, _, ic, _) = await make { $0.standbyDisconnectAfter = 0.3 }
+        try await ic.wake(.hotkey)
+        await ic.goStandby()
+        let closed = await eventually(4) { p.log.filter { $0 == "close" }.count == 1 }
+        XCTAssertTrue(closed, "idle standby drops the connection")
+        try await ic.wake(.hotkey)                  // reconnects
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertEqual(p.log.filter { $0 == "close" }.count, 1, "an active session is never closed by the standby timer")
+        let mode = await ic.mode
+        XCTAssertEqual(mode, .active)
     }
 
     func testAwayHoldsNewsUntilReturn() async throws {
@@ -63,8 +120,15 @@ final class PresenceDeliveryTests: XCTestCase {
         XCTAssertEqual(count, 0)
     }
 
+    func testShortMicBlipIsNotACall() async throws {
+        let (_, _, ic, _) = await make()
+        await ic.updatePresence(PresenceSignals(idleSeconds: 2, micInUseByOthers: true))
+        let p = await ic.presence
+        XCTAssertEqual(p, .busy(fullscreen: false), "a call needs the mic held for a few seconds")
+    }
+
     func testCallGetsSilentCard() async throws {
-        let (_, hub, ic, hud) = await make()
+        let (_, hub, ic, hud) = await make { $0.presenceThresholds.callAfter = 0 }
         await ic.updatePresence(PresenceSignals(idleSeconds: 2, micInUseByOthers: true))
         _ = try await hub.delegate(TaskSpec(goal: "g"))
         let shown = await eventually { hud.notices.count == 1 }
@@ -82,6 +146,12 @@ final class PresenceDeliveryTests: XCTestCase {
         let spoken = await eventually { p.log.contains { $0.hasPrefix("notice:") && $0.contains("表格已汇总") } }
         XCTAssertTrue(spoken)
         XCTAssertTrue(hud.notices.isEmpty)
+    }
+
+    final class WakeLog: @unchecked Sendable {
+        private let lock = NSLock(); private var s: [WakeSource] = []
+        func add(_ w: WakeSource) { lock.withLock { s.append(w) } }
+        var sources: [WakeSource] { lock.withLock { s } }
     }
 
     func testNoticeLineIsOneSentenceAboutTheResult() {
