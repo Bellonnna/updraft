@@ -25,18 +25,48 @@ struct WindowChoice {
         return number
     }
 
-    static func preferredIDs(pid: pid_t) -> [CGWindowID] {
+    private static func axWindows(pid: pid_t, includeAll: Bool) -> [AXUIElement] {
         guard AXIsProcessTrusted() else { return [] }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.15)
-        let keys = [kAXFocusedWindowAttribute, kAXMainWindowAttribute]
+        var keys = [kAXFocusedWindowAttribute, kAXMainWindowAttribute]
+        if includeAll { keys.append(kAXWindowsAttribute) }
         var result: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(app, keys as CFArray, [], &result) == .success,
               let windows = result as? [AnyObject] else { return [] }
-        return windows.compactMap { value in
+        var ordered = windows.prefix(2).compactMap { value -> AXUIElement? in
             guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-            return number(value as! AXUIElement)
+            return (value as! AXUIElement)
         }
+        if includeAll, let all = windows.last as? [AXUIElement] { ordered += all }
+        return ordered
+    }
+
+    static func preferredIDs(pid: pid_t) -> [CGWindowID] {
+        axWindows(pid: pid, includeAll: false).compactMap(number)
+    }
+
+    static func axSize(pid: pid_t, windowID: CGWindowID) -> CGSize? {
+        // The focus may have moved since selection. Only trust this exact window.
+        guard let window = axWindows(pid: pid, includeAll: true).first(where: { number($0) == windowID })
+        else { return nil }
+        AXUIElementSetMessagingTimeout(window, 0.15)
+        var value: CFTypeRef?
+        var size = CGSize.zero
+        guard AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID(),
+              AXValueGetValue(value as! AXValue, .cgSize, &size),
+              size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+        return size
+    }
+
+    // Compare points before applying the display scale or the JPEG size limit.
+    static func isThumbnail(scSize: CGSize?, axSize: CGSize?) -> Bool {
+        guard let scSize, let axSize, scSize.width > 0, scSize.height > 0,
+              axSize.width > 0, axSize.height > 0,
+              scSize.width.isFinite, scSize.height.isFinite, axSize.width.isFinite, axSize.height.isFinite
+        else { return false }
+        return scSize.width < axSize.width / 2 || scSize.height < axSize.height / 2
     }
 
     static func select<T>(_ windows: [T], preferred: [CGWindowID], displays: [CGRect],
@@ -64,10 +94,12 @@ struct WindowChoice {
 public protocol WindowCaptureSource: Sendable {
     func windows(pid: Int32) async throws -> [CaptureWindow]
     func preferredWindowIDs(pid: Int32) -> [CGWindowID]
+    func axSize(pid: Int32, windowID: CGWindowID) -> CGSize?
 }
 
 public extension WindowCaptureSource {
     func preferredWindowIDs(pid: Int32) -> [CGWindowID] { [] }
+    func axSize(pid: Int32, windowID: CGWindowID) -> CGSize? { nil }
 }
 
 public struct CaptureWindow: Sendable {
@@ -98,6 +130,9 @@ public struct CaptureWindow: Sendable {
 
 struct KitWindowSource: WindowCaptureSource {
     func preferredWindowIDs(pid: Int32) -> [CGWindowID] { WindowChoice.preferredIDs(pid: pid) }
+    func axSize(pid: Int32, windowID: CGWindowID) -> CGSize? {
+        WindowChoice.axSize(pid: pid, windowID: windowID)
+    }
 
     func windows(pid: Int32) async throws -> [CaptureWindow] {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
@@ -107,8 +142,8 @@ struct KitWindowSource: WindowCaptureSource {
                                  frame: window.frame, isOnScreen: window.isOnScreen,
                                  windowID: window.windowID, title: window.title) { limit in
                 let filter = SCContentFilter(desktopIndependentWindow: window)
-                // Stage Manager can shrink the desktop representation. Size the
-                // screenshot from the independent content, not the desktop frame.
+                // Even independent content can be a Stage Manager thumbnail.
+                // Keep its native scale as the upper bound, regardless of AX size.
                 let size = filter.contentRect.isEmpty ? window.frame.size : filter.contentRect.size
                 let scale = min(CGFloat(filter.pointPixelScale), CGFloat(limit) / max(size.width, size.height))
                 guard scale > 0, scale.isFinite else { throw VisionError.missingFrame }

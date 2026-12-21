@@ -46,6 +46,8 @@ private final class TestDisplays: Sendable {
 private struct FakeWindowSource: WindowCaptureSource {
     let candidates: [CaptureWindow]
     var preferred: [CGWindowID] = []
+    var axSizes: [CGWindowID: CGSize] = [:]
+    func axSize(pid: Int32, windowID: CGWindowID) -> CGSize? { axSizes[windowID] }
     func preferredWindowIDs(pid: Int32) -> [CGWindowID] { preferred }
     func windows(pid: Int32) async throws -> [CaptureWindow] { candidates }
 }
@@ -55,12 +57,49 @@ final class VisionShotTests: XCTestCase {
     private let displays = TestDisplays()
     private let screen = RecorderScreen()
 
-    private func windowRecorder(_ windows: [CaptureWindow], preferred: [CGWindowID] = []) async throws -> PreRollRecorder {
+    private func windowRecorder(_ windows: [CaptureWindow], preferred: [CGWindowID] = [],
+                                axSizes: [CGWindowID: CGSize] = [:]) async throws -> PreRollRecorder {
+        let source = FakeWindowSource(candidates: windows, preferred: preferred, axSizes: axSizes)
         let recorder = PreRollRecorder(excluding: ["private"], audio: RecorderAudio(), screen: screen,
-                                       monitor: RecorderTimeline(), windowSource: FakeWindowSource(candidates: windows, preferred: preferred),
+                                       monitor: RecorderTimeline(), windowSource: source,
                                        layout: { [displays] in try displays.layout() })
         try await recorder.start(mode: .standby)
         return recorder
+    }
+
+    func testThumbnailUsesSelectedWindowPointSizesAndKeepsNativePixels() async throws {
+        let pid: Int32 = 1_000_000
+        let sc = CGSize(width: 53, height: 108)
+        let ax = CGSize(width: 627, height: 877)
+        let windows = (1...5).map { n in
+            CaptureWindow(pid: pid, bundleID: "editor", layer: 0, frame: CGRect(origin: .zero, size: sc),
+                          isOnScreen: true, windowID: CGWindowID(n)) { _ in
+                let ctx = try XCTUnwrap(CGContext(data: nil, width: 106, height: 216, bitsPerComponent: 8,
+                                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+                return try XCTUnwrap(ctx.makeImage())
+            }
+        }
+        let sizes: [CGWindowID: CGSize] = [1: ax, 2: sc, 4: CGSize(width: 106, height: 216),
+                                           5: CGSize(width: 107, height: 108)]
+        let recorder = try await windowRecorder(windows, preferred: [1], axSizes: sizes)
+        defer { recorder.pause() }
+        for id: CGWindowID in 1...5 {
+            let shot = try await recorder.shot(.window(pid: pid, windowID: id))
+            XCTAssertEqual(shot.axSize, sizes[id])
+            XCTAssertEqual(shot.scSize, sc)
+            XCTAssertEqual(shot.pixelSize, CGSize(width: 106, height: 216))
+            _ = try decoded(shot)
+            if id == 1 || id == 5 {
+                XCTAssertTrue(shot.isThumbnail)
+                XCTAssertTrue(shot.note?.contains("缩略图") == true)
+                XCTAssertThrowsError(try shot.toGlobal(.zero)) { XCTAssertEqual($0 as? VisionError, .outsideImage) }
+            } else {
+                XCTAssertFalse(shot.isThumbnail)
+                XCTAssertNil(shot.note)
+                XCTAssertEqual(try shot.toGlobal(.zero), .zero)
+            }
+        }
     }
 
     func testWindowAXPriorityAndMetadataWithStageManagerAndMenuBars() async throws {

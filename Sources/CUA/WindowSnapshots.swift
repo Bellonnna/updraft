@@ -9,6 +9,18 @@ public struct WindowSnapshot: Sendable {
     public let jpeg: Data
     public let windowID: CGWindowID?
     public let windowTitle: String?
+    /// Window sizes in points, independent of JPEG resolution.
+    public let axSize: CGSize?
+    public let scSize: CGSize?
+    public var isThumbnail: Bool { WindowChoice.isThumbnail(scSize: scSize, axSize: axSize) }
+
+    init(jpeg: Data, windowID: CGWindowID?, windowTitle: String?, axSize: CGSize? = nil, scSize: CGSize? = nil) {
+        self.jpeg = jpeg
+        self.windowID = windowID
+        self.windowTitle = windowTitle
+        self.axSize = axSize
+        self.scSize = scSize
+    }
 }
 
 // CUA and Capture are independent targets. Keep their window selection rules in sync.
@@ -33,18 +45,48 @@ struct WindowChoice {
         return number
     }
 
-    static func preferredIDs(pid: pid_t) -> [CGWindowID] {
+    private static func axWindows(pid: pid_t, includeAll: Bool) -> [AXUIElement] {
         guard AXIsProcessTrusted() else { return [] }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.15)
-        let keys = [kAXFocusedWindowAttribute, kAXMainWindowAttribute]
+        var keys = [kAXFocusedWindowAttribute, kAXMainWindowAttribute]
+        if includeAll { keys.append(kAXWindowsAttribute) }
         var result: CFArray?
         guard AXUIElementCopyMultipleAttributeValues(app, keys as CFArray, [], &result) == .success,
               let windows = result as? [AnyObject] else { return [] }
-        return windows.compactMap { value in
+        var ordered = windows.prefix(2).compactMap { value -> AXUIElement? in
             guard CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-            return number(value as! AXUIElement)
+            return (value as! AXUIElement)
         }
+        if includeAll, let all = windows.last as? [AXUIElement] { ordered += all }
+        return ordered
+    }
+
+    static func preferredIDs(pid: pid_t) -> [CGWindowID] {
+        axWindows(pid: pid, includeAll: false).compactMap(number)
+    }
+
+    static func axSize(pid: pid_t, windowID: CGWindowID) -> CGSize? {
+        // The focus may have moved since selection. Only trust this exact window.
+        guard let window = axWindows(pid: pid, includeAll: true).first(where: { number($0) == windowID })
+        else { return nil }
+        AXUIElementSetMessagingTimeout(window, 0.15)
+        var value: CFTypeRef?
+        var size = CGSize.zero
+        guard AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXValueGetTypeID(),
+              AXValueGetValue(value as! AXValue, .cgSize, &size),
+              size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
+        return size
+    }
+
+    // Compare points before applying the display scale or the JPEG size limit.
+    static func isThumbnail(scSize: CGSize?, axSize: CGSize?) -> Bool {
+        guard let scSize, let axSize, scSize.width > 0, scSize.height > 0,
+              axSize.width > 0, axSize.height > 0,
+              scSize.width.isFinite, scSize.height.isFinite, axSize.width.isFinite, axSize.height.isFinite
+        else { return false }
+        return scSize.width < axSize.width / 2 || scSize.height < axSize.height / 2
     }
 
     static func select<T>(_ windows: [T], preferred: [CGWindowID], displays: [CGRect],
@@ -94,6 +136,8 @@ enum WindowSnapshots {
               target.owningApplication?.bundleIdentifier == owner.bundleIdentifier
         else { throw CUAError.failure("找不到目标应用的主窗口") }
 
+        let axSize = WindowChoice.axSize(pid: pid, windowID: target.windowID)
+        // AX is diagnostic only. Never request more pixels than SCK exposes.
         let filter = SCContentFilter(desktopIndependentWindow: target)
         let scale = CGFloat(filter.pointPixelScale)
         let contentSize = filter.contentRect.isEmpty ? target.frame.size : filter.contentRect.size
@@ -109,7 +153,8 @@ enum WindowSnapshots {
         try Task.checkCancellation()
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         try Task.checkCancellation()
-        return try WindowSnapshot(jpeg: jpeg(image), windowID: target.windowID, windowTitle: target.title)
+        return try WindowSnapshot(jpeg: jpeg(image), windowID: target.windowID, windowTitle: target.title,
+                                  axSize: axSize, scSize: target.frame.size)
     }
 
     static func jpeg(_ image: CGImage) throws -> Data {

@@ -35,6 +35,13 @@ public struct VisionShot: Sendable {
     public let pixelSize: CGSize
     public let windowID: CGWindowID?
     public let windowTitle: String?
+    /// Window sizes in points, independent of JPEG resolution.
+    public let axSize: CGSize?
+    public let scSize: CGSize?
+    public var isThumbnail: Bool { WindowChoice.isThumbnail(scSize: scSize, axSize: axSize) }
+    public var note: String? {
+        isThumbnail ? "窗口可能在台前调度侧栏，只有缩略图，请以元素树为准" : nil
+    }
     fileprivate let capturedAt: Date
     fileprivate let currentLayout: @Sendable () throws -> DisplayLayout
     fileprivate let coordinatesValid: Bool
@@ -43,7 +50,8 @@ public struct VisionShot: Sendable {
         guard let layout = try? currentLayout(), layout.generation == generation else {
             throw VisionError.staleDisplay
         }
-        guard coordinatesValid, let region = regions.first(where: { $0.imageRect.contains(imagePoint) }) else {
+        guard coordinatesValid, !isThumbnail,
+              let region = regions.first(where: { $0.imageRect.contains(imagePoint) }) else {
             throw VisionError.outsideImage
         }
         return CGPoint(x: region.quartzRegion.minX + (imagePoint.x - region.imageRect.minX) / region.scale.width,
@@ -149,6 +157,7 @@ actor VisionRenderer {
                                                    describe: { .init(id: $0.windowID, title: $0.title, frame: $0.frame) })
             else { throw VisionError.missingFrame }
             try Task.checkCancellation()
+            let axSize = window.windowID.flatMap { windowSource.axSize(pid: pid, windowID: $0) }
             let original = try await window.capture(maxLongEdge)
             try Task.checkCancellation()
             let image = try Self.resized(original, maxLongEdge: maxLongEdge)
@@ -163,6 +172,7 @@ actor VisionRenderer {
             let valid = window.isOnScreen && overlap(display) > 0
             return VisionShot(jpeg: try Self.jpeg(image, quality: quality), generation: layout.generation,
                               regions: [region], pixelSize: size, windowID: window.windowID, windowTitle: window.title,
+                              axSize: axSize, scSize: window.frame.size,
                               capturedAt: Date(), currentLayout: currentLayout,
                               coordinatesValid: valid)
         case .composite, .display(nil):
@@ -246,7 +256,7 @@ actor VisionRenderer {
         guard let image = canvas.makeImage() else { throw VisionError.encodingFailed }
         return VisionShot(jpeg: try Self.jpeg(image, quality: quality), generation: layout.generation,
                           regions: tiles.map(\.region), pixelSize: bounds.size, windowID: nil, windowTitle: nil,
-                          capturedAt: main.raw.capturedAt,
+                          axSize: nil, scSize: nil, capturedAt: main.raw.capturedAt,
                           currentLayout: currentLayout, coordinatesValid: true)
     }
 

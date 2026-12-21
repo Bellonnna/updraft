@@ -4,6 +4,21 @@ import ImageIO
 
 @MainActor
 final class WindowSnapshotTests: XCTestCase {
+    func testThumbnailUsesEitherDimensionAndRequiresKnownAXSize() {
+        let ax = CGSize(width: 627, height: 877)
+        func snapshot(_ sc: CGSize, _ actual: CGSize?) -> WindowSnapshot {
+            WindowSnapshot(jpeg: Data(), windowID: 1, windowTitle: "Draft", axSize: actual, scSize: sc)
+        }
+        let sidebar = CGSize(width: 53, height: 108)
+        XCTAssertTrue(snapshot(sidebar, ax).isThumbnail)
+        XCTAssertTrue(snapshot(CGSize(width: 313, height: 877), ax).isThumbnail)
+        XCTAssertTrue(snapshot(CGSize(width: 627, height: 438), ax).isThumbnail)
+        XCTAssertFalse(snapshot(CGSize(width: 313.5, height: 438.5), ax).isThumbnail)
+        XCTAssertFalse(snapshot(ax, ax).isThumbnail)
+        XCTAssertFalse(snapshot(sidebar, nil).isThumbnail)
+        XCTAssertFalse(snapshot(sidebar, .zero).isThumbnail)
+    }
+
     func testFocusedThenMainThenLargestDocumentExcludingMenuBars() {
         let display = CGRect(x: -1440, y: -120, width: 1440, height: 900)
         let windows = [
@@ -25,7 +40,8 @@ final class WindowSnapshotTests: XCTestCase {
     }
 
     func testInjectedWindowReturnsProportionalJPEGWithoutUpscaling() async throws {
-        for (w, h, outW, outH) in [(2000, 1000, 1280, 640), (800, 1600, 640, 1280), (120, 75, 120, 75)] {
+        for (w, h, outW, outH) in [(2000, 1000, 1280, 640), (800, 1600, 640, 1280),
+                                  (120, 75, 120, 75), (106, 216, 106, 216)] {
             let context = try XCTUnwrap(CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
                                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                                                   bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
