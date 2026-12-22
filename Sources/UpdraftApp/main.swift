@@ -41,7 +41,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `--selftest`: scripted synthetic speech through the real controller, muted, logged to selftest.log.
     private let selftest = CommandLine.arguments.contains("--selftest")
     /// Boot steps and failures that otherwise only show as a toast (~/Library/Logs/Updraft/app.log).
-    private let appLog = AppLog(name: "app", truncate: true)
+    // Helper launches (CUA relay, --exec) must not wipe the running app's log.
+    private let appLog = AppLog(name: "app", truncate: !CommandLine.arguments.contains { $0 == "--serve-cua" || $0 == "--exec" })
     /// Local context ledger; long-term notes persist next to waiting tasks (0600). The self-test uses a temp file.
     private let ledger = ContextLedger(notesURL: CommandLine.arguments.contains("--selftest")
         ? FileManager.default.temporaryDirectory.appendingPathComponent("updraft-selftest-notes.json")
