@@ -19,7 +19,17 @@ final class MCPServer: @unchecked Sendable {
     private let gate = SafetyGate()
     // Keep an idle baseline across separate act calls (including hover → screenshot → drag).
     private let monitor = PresenceMonitor(probe: LivePresenceProbe(frontPID: { MCPServer.focusedPID() }),
+                                          ownPIDs: { MCPServer.updraftPIDs() },
                                           agentInput: CUAPointerInput.windows)
+
+    /// Updraft itself keeps the microphone open in standby (wake word, pre-roll). That is not
+    /// the user being on a call, so its processes don't count as "someone else is using the mic".
+    static func updraftPIDs() -> Set<pid_t> {
+        let ids = Set([Bundle.main.bundleIdentifier, "dev.updraft.app"].compactMap { $0 })
+        var pids: Set<pid_t> = [getpid(), getppid()]
+        for id in ids { for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) { pids.insert(app.processIdentifier) } }
+        return pids
+    }
     /// Refuse to act if the user touched mouse/keyboard this recently (user always wins).
     var userGraceSeconds: Double = 1.5
     // Between drag segments: a real mouse/keyboard event in the last 250 ms means the user took over;

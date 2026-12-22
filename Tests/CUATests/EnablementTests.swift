@@ -240,6 +240,27 @@ final class EnablementTests: XCTestCase {
         await backend.close()
     }
 
+    func testForegroundPageStillBuildingIsReportedAsLoading() async throws {
+        let full = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        for active in [true, false] {
+            let writer = FakeWriter("com.google.Chrome")
+            let backend = LiveAXBackend(attributeWriter: writer, warmupTimeout: .zero,
+                                        foregroundReadTimeout: .milliseconds(30),
+                                        webWindow: { _, _ in WebWindow(onScreen: true, bounds: full) },
+                                        isActive: { _ in active }) { app, _ in
+                AppState(app: app, windowTitle: "count 0", stateVersion: 1,
+                         elements: [.init(index: 0, role: "AXWebArea")],
+                         windowNumber: 77, windowFrame: full, windowVisible: true, displayFrames: [full])
+            }
+            let state = try await backend.read(app, maxElements: 300)
+            XCTAssertEqual(state.webContentUnavailable == "loading", active)
+            if active {
+                XCTAssertTrue(Outline.describe(state, since: nil).contains("1–2 秒后再读一次"))
+            }
+            await backend.close()
+        }
+    }
+
     func testOtherSpaceAndStaleActivityDoNotSuppressFlags() async throws {
         let full = CGRect(x: 0, y: 0, width: 1200, height: 800)
         let small = CGRect(x: 0, y: 0, width: 160, height: 140)

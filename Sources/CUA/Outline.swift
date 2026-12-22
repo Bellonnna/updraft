@@ -7,6 +7,10 @@ enum Outline {
             lines.append("web_content_unavailable: \"background_window\"")
             lines.append("后台窗口（可能在台前调度侧栏或已最小化）未提供网页内容。请用户切到前台再读取。")
         }
+        if s.webContentUnavailable == "loading" {
+            lines.append("web_content_unavailable: \"loading\"")
+            lines.append("网页内容的辅助功能树还在生成（浏览器刚启动或刚开启辅助功能），1–2 秒后再读一次。")
+        }
         if s.isWindowThumbnail {
             lines.append("窗口可能在台前调度侧栏，系统只提供缩略图。无法提供完整截图，请勿用缩略图定位。")
             if s.isBackgroundWebProcess {

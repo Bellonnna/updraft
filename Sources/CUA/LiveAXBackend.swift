@@ -32,7 +32,7 @@ public actor LiveAXBackend: AXBackend {
         writer = attributeWriter ?? SystemAXAttributeWriter()
         idleTimeout = .seconds(60)
         warmupTimeout = .milliseconds(600)
-        foregroundReadTimeout = .milliseconds(2500)
+        foregroundReadTimeout = .milliseconds(4000)
         injectedTree = nil
         webWindow = WebWindow.live
         isActive = { NSRunningApplication(processIdentifier: $0)?.isActive }
@@ -339,6 +339,12 @@ public actor LiveAXBackend: AXBackend {
                 guard assertions[pid]?.warmupDeadline != nil else { break }
             }
             result = try walk()
+        }
+        // A freshly enabled Chromium can take several seconds to build the page tree. Say so
+        // rather than return what looks like an empty page.
+        if webProcess, result.populated == false, result.state.webContentUnavailable == nil,
+           result.state.windowVisible != false, !result.state.isWebWindowHidden, isActive(pid) == true {
+            result.state.webContentUnavailable = "loading"
         }
         return result.state
     }
