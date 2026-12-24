@@ -190,7 +190,9 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
     private let box = LeaseBox()
     let tools: [ToolSpec]
 
-    init(leases: InputLeaseManager, gate: SafetyGate = SafetyGate()) {
+    /// `confirm(step, reason)`: a sensitive step (send, delete, pay…) runs only if the user clicks 允许 on the overlay.
+    init(leases: InputLeaseManager, gate: SafetyGate = SafetyGate(),
+         confirm: (@Sendable (ActionDescriptor, String) async -> Bool)? = nil) {
         self.leases = leases
         self.gate = gate
         let box = self.box
@@ -200,7 +202,19 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
             return await leases.isValid(lease)
         }
         engine = CUAEngine(options: CUAOptions(pointerLeaseValid: pointerValid), preflight: { d in
-            guard case .allow = gate.check(d), let lease = box.get() else { return false }
+            switch gate.check(d) {
+            case .deny: return false
+            case .allow: break
+            case .confirm(let reason):
+                // Never the model's call: only a physical click on the local card approves (Skydive pauses a few
+                // seconds before sending; here an irreversible step waits for the user).
+                guard let confirm, await confirm(d, reason) else { return false }
+                if let lease = box.get(), await leases.isValid(lease) { return true }
+                guard let fresh = await leases.acquireAfterGrace(.quickPath) else { return false }
+                box.set(fresh)
+                return true
+            }
+            guard let lease = box.get() else { return false }
             return await leases.isValid(lease)
         })
         func schema(_ name: String) -> String {
@@ -212,7 +226,7 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
         tools = [
             ToolSpec(name: "quick_state", description: "读取某个应用前台窗口的可交互元素（带 index 和 version）。用于快速定位要点击或指向的元素。要看这个应用的画面用 look_screen 并传 app。",
                      parametersJSON: schema("get_app_state")),
-            ToolSpec(name: "quick_act", description: "在一个应用里立即执行 1–5 步操作并本地校验（press/set_value 优先），可以连续调用完成十步以内的简单任务。发送、删除、付款等需要确认的操作不要用这个，改用 delegate_task。",
+            ToolSpec(name: "quick_act", description: "在一个应用里立即执行 1–5 步操作并本地校验（press/set_value 优先），可以连续调用完成十步以内的简单任务。点发送、删除、付款这类按钮（或在聊天应用里按回车）时，屏幕上会弹出确认卡片，用户亲手点「允许」才会执行：先告诉用户去点，用户拒绝就停下。",
                      parametersJSON: schema("act")),
             ToolSpec(name: "quick_open", description: "打开一个应用，或在浏览器里打开网址/直接搜索。比点 Dock 或在地址栏打字快得多：要打开网页、搜索东西时先用这个。返回打开后那个应用的元素列表，接着用 quick_act 操作。",
                      parametersJSON: #"{"type":"object","properties":{"app":{"type":"string","description":"应用名或 bundle id，如 Google Chrome、Safari、备忘录；只给 app 就是打开这个应用"},"url":{"type":"string","description":"http/https 网址"},"search":{"type":"string","description":"要搜索的内容，会用 engine 打开搜索结果页"},"engine":{"type":"string","enum":["google","bing","baidu"]}}}"#),
@@ -295,7 +309,12 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
                     return out("用户正在使用鼠标键盘（或输入被占用），已让出控制权，稍后再试", true)
                 }
                 box.set(lease)
-                defer { box.set(nil); Task { await leases.release(lease) } }
+                defer {
+                    // An approved sensitive step may have swapped in a fresh lease: release whichever is current.
+                    let held = box.get() ?? lease
+                    box.set(nil)
+                    Task { await leases.release(held) }
+                }
                 let r = await engine.act(Array(steps.prefix(5)), in: target)
                 var text = CUAToolSchema.reportText(r, total: min(5, steps.count))
                 if CUAToolSchema.returnState(a), let s = try? await engine.state(of: target, maxElements: 200) {
@@ -335,6 +354,21 @@ final class OverlayConfirmationUI: ConfirmationUI {
         case .once: return .once
         case .always: return allowAlways ? .always : .once
         }
+    }
+
+    /// A sensitive step the realtime model wants to take in an app (quick_act): what, where, why it asks.
+    func confirmStep(_ step: ActionDescriptor, reason: String) async -> Bool {
+        let app = step.appBundleID.flatMap { id in
+            NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.localizedName ?? id
+        } ?? "前台应用"
+        let what: String
+        if let label = step.targetLabel, !label.isEmpty { what = "点「\(label)」" }
+        else if step.kind == "press_key", let key = step.text { what = "按 \(key)" }
+        else { what = step.kind }
+        let detail = "要在 \(app) 里\(what)。\(reason)。"
+        return await controller.requestApproval(ApprovalRequest(
+            title: "确认这一步", detail: detail, source: "实时操作",
+            targets: [step.targetLabel].compactMap { $0 }, risk: Self.risk(of: detail)))
     }
 
     /// Irreversible or outward-facing steps need press-and-hold.

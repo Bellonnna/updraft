@@ -54,3 +54,23 @@ final class HistoryBoardTests: XCTestCase {
         XCTAssertTrue(cut.contains("第 0 句"))
     }
 }
+
+final class LeaseAfterApprovalTests: XCTestCase {
+    func testTheApprovingClickRevokesAndAFreshLeaseFollowsTheGrace() async {
+        let m = InputLeaseManager(userGrace: 0.2)
+        let first = await m.acquire(.quickPath)
+        XCTAssertNotNil(first)
+        await m.userActivity()   // the click on 允许
+        let stale = await m.isValid(first!)
+        XCTAssertFalse(stale)
+        let immediate = await m.acquire(.quickPath)
+        XCTAssertNil(immediate, "inside the grace period")
+        let started = Date()
+        let fresh = await m.acquireAfterGrace(.quickPath, within: 2)
+        XCTAssertNotNil(fresh)
+        XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(started), 0.15)
+        await m.userActivity()
+        let gaveUp = await m.acquireAfterGrace(.quickPath, within: 0.05)
+        XCTAssertNil(gaveUp, "a short budget gives up instead of waiting out the grace")
+    }
+}

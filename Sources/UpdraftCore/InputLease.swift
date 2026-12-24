@@ -53,6 +53,19 @@ public actor InputLeaseManager {
 
     public func isValid(_ lease: Lease) -> Bool { current?.token == lease.token }
 
+    /// Acquire as soon as the user grace period allows, waiting at most `within` seconds. For a step the user just
+    /// approved on the overlay: that click was user input, so it revoked the old lease.
+    public func acquireAfterGrace(_ holder: LeaseHolder, within: TimeInterval = 3) async -> Lease? {
+        let deadline = Date().addingTimeInterval(within)
+        while true {
+            if let lease = acquire(holder) { return lease }
+            let wait = min(max(0.05, blockedUntil.timeIntervalSinceNow), deadline.timeIntervalSinceNow)
+            guard wait > 0 else { return nil }
+            try? await Task.sleep(for: .seconds(wait))
+            if Date() >= deadline { return acquire(holder) }
+        }
+    }
+
     public func release(_ lease: Lease) {
         guard current?.token == lease.token else { return }
         revoke(reason: .released)

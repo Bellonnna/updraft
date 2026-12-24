@@ -220,13 +220,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             overlay.toast("还没有可用的模型。登录 ChatGPT 桌面版，或在设置里填写模型 API", kind: .warning)
             return
         }
-        let quick = CUAQuickActions(leases: leases)
+        let confirmUI = OverlayConfirmationUI(controller: overlay)
+        let quick = CUAQuickActions(leases: leases) { step, reason in await confirmUI.confirmStep(step, reason: reason) }
         cursorFollow = AgentCursorBridge.follow(quick.steps, overlay: overlay)
         let ic = InteractionController(provider: provider, hub: hub, overlay: adapter, hud: adapter,
                                        quick: quick,
                                        context: RecorderContext(recorder: recorder),
                                        audio: selfTestMic ?? SpeakerAndMic(recorder: recorder) { [overlay] in overlay.setAudioLevel($0) },
-                                       confirmUI: OverlayConfirmationUI(controller: overlay),
+                                       confirmUI: confirmUI,
                                        ledger: ledger,
                                        vision: RecorderVision(recorder: recorder, includeH264: ((provider as? LoggingProvider)?.base ?? provider) is MossLiveProvider),
                                        grounder: makeGrounder(), settings: interactionSettings())
