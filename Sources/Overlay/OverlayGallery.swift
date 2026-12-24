@@ -58,7 +58,8 @@ public enum OverlayGallery {
         hovered.hover(true)   // the pointer over the dot: the pill with the keyboard button
         let composerEmpty = ComposerCard(speaks: false)
         let composerDraft = ComposerCard(speaks: true)
-        composerDraft.text = "会议里不方便说话：帮我看一下这个报错是什么意思？\n截图里第二行那个"
+        composerDraft.attachment = "附带 终端 里选中的 186 字"
+        composerDraft.text = "会议里不方便说话：帮我看一下这个报错是什么意思？\n第二行那个"
         let examples: [(ToastKind, String)] = [
             (.info, "已切换到本地待机"),
             (.success, "会议纪要已保存到备忘录"),

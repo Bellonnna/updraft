@@ -13,7 +13,7 @@ final class ComposerTests: XCTestCase {
 
         let card = ComposerCard(speaks: false)
         var sent: [(String, Bool)] = []
-        card.onSubmit = { sent.append(($0, $1)) }
+        card.onSubmit = { text, speaks, _ in sent.append((text, speaks)) }
         card.text = "   "
         card.submit()
         XCTAssertTrue(sent.isEmpty, "blank input sends nothing")
@@ -40,6 +40,25 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(card.cardSize.height, capped, "past maxLines it scrolls instead of growing")
         card.text = String(repeating: "字", count: DS.Composer.maxCharacters + 50)
         XCTAssertEqual(card.text.count, DS.Composer.maxCharacters)
+    }
+
+    func testSelectionChipCanBeDroppedBeforeSending() {
+        let card = ComposerCard(speaks: false)
+        let plain = card.cardSize.height
+        card.attachment = "附带 备忘录 里选中的 42 字"
+        XCTAssertGreaterThan(card.cardSize.height, plain, "the chip takes a row")
+        var attached: [Bool] = []
+        card.onSubmit = { _, _, a in attached.append(a) }
+        card.text = "这段什么意思"
+        card.submit()
+        XCTAssertEqual(attached, [true])
+        XCTAssertNil(card.attachment, "an attachment goes with one question only")
+        XCTAssertEqual(card.cardSize.height, plain)
+        card.attachment = "附带 备忘录 里选中的 42 字"
+        card.chipClose.performClick(nil)
+        card.text = "算了，换个问题"
+        card.submit()
+        XCTAssertEqual(attached, [true, false])
     }
 
     func testKeyboardButtonShowsWheneverThePillIsOpen() {

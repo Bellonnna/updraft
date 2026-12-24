@@ -8,6 +8,7 @@ import Capture
 import Executors
 import Realtime
 import Speech
+import CUA
 import Triggers
 
 @MainActor
@@ -500,10 +501,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func compose() {
         guard controller != nil else { overlay.toast("还没有可用的模型。在设置里选一个", kind: .warning); return }
         if overlay.isComposing { overlay.hideComposer(); return }
-        overlay.showComposer(speaks: Self.storedTypedReplyStyle != .text) { [weak self] text, speaks in
+        // Read the selection before the box takes the keyboard: "这段什么意思" needs no copy and paste.
+        let selection = SelectedText.current()
+        let label = selection.map { "附带 \($0.app) 里选中的 \($0.text.count)\($0.truncated ? "+" : "") 字" }
+        overlay.showComposer(speaks: Self.storedTypedReplyStyle != .text, attachment: label) { [weak self] text, speaks, attached in
             let style: ReplyStyle = speaks ? .captions : .text
             UserDefaults.standard.set(style.rawValue, forKey: Self.typedReplyStyleKey)
-            Task { await self?.sendTyped(text, style: style) }
+            let message = Self.typedMessage(text, selection: attached ? selection : nil)
+            Task { await self?.sendTyped(message, style: style) }
         }
     }
 
@@ -519,6 +524,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do { try await c.sendTyped(text, replyStyle: style) }
         catch { appLog.write("打字唤醒失败：\(error)"); overlay.toast(ConnectionUsage.describe(error), kind: .error) }
         active = await c.mode == .active
+    }
+
+    /// The question, with the selected text quoted ahead of it when the user kept the attachment.
+    static func typedMessage(_ question: String, selection: SelectedText.Selection?) -> String {
+        guard let selection else { return question }
+        let cut = selection.truncated ? "（太长，只附了前一部分）" : ""
+        return "【用户在 \(selection.app) 里选中的文字\(cut)】\n\(selection.text)\n【问题】\(question)"
     }
 
     static let typedReplyStyleKey = "typedReplyStyle"

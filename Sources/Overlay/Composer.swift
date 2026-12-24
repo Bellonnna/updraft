@@ -5,7 +5,8 @@ import DesignSystem
 /// Esc closes; the draft survives closing. The switch says whether the answer is also spoken.
 @MainActor
 final class ComposerCard: MaterialCard, NSTextViewDelegate {
-    var onSubmit: ((String, Bool) -> Void)?
+    /// text, speaks, and whether the attachment (if any) is still attached.
+    var onSubmit: ((String, Bool, Bool) -> Void)?
     var onCancel: (() -> Void)?
     var onResize: (() -> Void)?
     private(set) var cardSize: CGSize = .zero
@@ -14,6 +15,12 @@ final class ComposerCard: MaterialCard, NSTextViewDelegate {
     private let placeholder = NSTextField(labelWithString: "打字问 Updraft…")
     let speakSwitch = NSButton()
     private let hint = NSTextField(labelWithString: "↩ 发送　⇧↩ 换行　esc 关闭")
+    private let chip = NSTextField(labelWithString: "")
+    let chipClose = NSButton()
+    private var topToChip: NSLayoutConstraint?
+    private var topToContent: NSLayoutConstraint?
+    /// e.g. "附带 Safari 里选中的 120 字"; nil hides the chip. The user can remove it before sending.
+    var attachment: String? { didSet { refreshChip() } }
     private let inset = DS.Space.m
     private var editorHeight: NSLayoutConstraint?
     override var entranceRows: [NSView] { [scroll, speakSwitch] }
@@ -63,7 +70,18 @@ final class ComposerCard: MaterialCard, NSTextViewDelegate {
         speakSwitch.contentTintColor = DS.Color.textSecondary
         speakSwitch.target = self
         speakSwitch.action = #selector(toggleSpeaks)
-        for view in [scroll, placeholder, speakSwitch, hint] as [NSView] {
+        chip.font = DS.Font.caption
+        chip.textColor = DS.Color.textSecondary
+        chip.lineBreakMode = .byTruncatingMiddle
+        chipClose.isBordered = false
+        chipClose.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "不附带")?
+            .withSymbolConfiguration(.init(pointSize: DS.Font.caption.pointSize, weight: .medium))
+        chipClose.contentTintColor = DS.Color.textSecondary
+        chipClose.toolTip = "不附带这段文字"
+        chipClose.setAccessibilityLabel("不附带选中的文字")
+        chipClose.target = self
+        chipClose.action = #selector(dropAttachment)
+        for view in [scroll, placeholder, speakSwitch, hint, chip, chipClose] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
@@ -72,8 +90,12 @@ final class ComposerCard: MaterialCard, NSTextViewDelegate {
         NSLayoutConstraint.activate([
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset + DS.Space.xs),
             scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
-            scroll.topAnchor.constraint(equalTo: content.topAnchor, constant: inset),
             height,
+            chip.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset + DS.Space.xs),
+            chip.topAnchor.constraint(equalTo: content.topAnchor, constant: inset),
+            chipClose.leadingAnchor.constraint(equalTo: chip.trailingAnchor, constant: DS.Space.xs),
+            chipClose.centerYAnchor.constraint(equalTo: chip.centerYAnchor),
+            chipClose.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -inset),
             placeholder.leadingAnchor.constraint(equalTo: scroll.leadingAnchor),
             placeholder.topAnchor.constraint(equalTo: scroll.topAnchor),
             speakSwitch.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: inset),
@@ -81,9 +103,24 @@ final class ComposerCard: MaterialCard, NSTextViewDelegate {
             hint.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -inset),
             hint.centerYAnchor.constraint(equalTo: speakSwitch.centerYAnchor),
         ])
+        topToContent = scroll.topAnchor.constraint(equalTo: content.topAnchor, constant: inset)
+        topToChip = scroll.topAnchor.constraint(equalTo: chip.bottomAnchor, constant: DS.Space.s)
         refreshSwitch()
+        refreshChip()
+    }
+
+    private var chipHeight: CGFloat { attachment == nil ? 0 : ceil(chip.intrinsicContentSize.height) + DS.Space.s }
+
+    private func refreshChip() {
+        chip.stringValue = attachment.map { "📎 " + $0 } ?? ""
+        chip.isHidden = attachment == nil
+        chipClose.isHidden = attachment == nil
+        topToContent?.isActive = attachment == nil
+        topToChip?.isActive = attachment != nil
         layoutEditor()
     }
+
+    @objc private func dropAttachment() { attachment = nil }
 
     required init?(coder: NSCoder) { fatalError("Programmatic card") }
 
@@ -108,7 +145,7 @@ final class ComposerCard: MaterialCard, NSTextViewDelegate {
         editorHeight?.constant = shown
         editor.frame.size = NSSize(width: width, height: max(shown, used))
         let footer = max(speakSwitch.intrinsicContentSize.height, hint.intrinsicContentSize.height)
-        let size = CGSize(width: DS.Composer.width, height: ceil(inset + shown + DS.Space.s + footer + inset))
+        let size = CGSize(width: DS.Composer.width, height: ceil(inset + chipHeight + shown + DS.Space.s + footer + inset))
         guard size != cardSize else { return }
         cardSize = size
         onResize?()
@@ -129,9 +166,11 @@ final class ComposerCard: MaterialCard, NSTextViewDelegate {
     func submit() {
         let message = editor.string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else { return }
+        let attached = attachment != nil
         editor.string = ""
+        attachment = nil
         textDidChange(Notification(name: NSText.didChangeNotification))
-        onSubmit?(message, speaks)
+        onSubmit?(message, speaks, attached)
     }
 }
 

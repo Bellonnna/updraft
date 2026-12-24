@@ -476,13 +476,16 @@ public final class OverlayController: NSObject {
 
     /// Open the typing box under the HUD and give it the keyboard. `speaks` sets the reply switch (the stored
     /// choice; the draft is kept across openings). `onSubmit(text, speaks)` runs after the box has closed.
-    public func showComposer(speaks: Bool, onSubmit: @escaping (String, Bool) -> Void) {
+    /// `attachment`: a line describing context that goes with the question (selected text); the user can drop it.
+    /// `onSubmit(text, speaks, attached)`.
+    public func showComposer(speaks: Bool, attachment: String? = nil, onSubmit: @escaping (String, Bool, Bool) -> Void) {
         let card = composer ?? ComposerCard(speaks: speaks)
         card.speaks = speaks
+        card.attachment = attachment
         composer = card
-        card.onSubmit = { [weak self] text, speaks in
+        card.onSubmit = { [weak self] text, speaks, attached in
             self?.hideComposer()
-            onSubmit(text, speaks)
+            onSubmit(text, speaks, attached)
         }
         card.onCancel = { [weak self] in self?.hideComposer() }
         card.onResize = { [weak self] in self?.placeCards() }
