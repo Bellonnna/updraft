@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var replyMenu = NSMenu()
     static let replyStyleChanged = Notification.Name("dev.updraft.replyStyleChanged")
     private var modelLabel = "未连接模型"
+    private var providerID: String?
     private var paused = false
     private var onboarding: OnboardingWindowController?
     private var active = false { didSet { refreshStatus() } }
@@ -130,6 +131,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlay.onEmergencyStop = { [weak self] in self?.emergencyStop() }
         overlay.onToggle = { [weak self] in self?.toggle() }
         overlay.onCompose = { [weak self] in self?.compose() }
+        // Each realtime connection: update the menu's count, and warn when a daily limit is close.
+        NotificationCenter.default.addObserver(forName: ConnectionUsage.changed, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.refreshStatus()
+                if let id = self.providerID, let limit = ConnectionUsage.limit(id) {
+                    let left = limit - ConnectionUsage.count(id)
+                    if left <= 3 { self.overlay.toast(left > 0 ? "\(Self.label(id)) 今天还剩 \(left) 次连接" : "\(Self.label(id)) 今天的连接次数用完了", kind: .warning) }
+                }
+            }
+        }
         overlay.setTextOnly(Self.storedReplyStyle == .text)
 
         hotkey = HotKey(keyCode: kVK_Space, modifiers: controlKey | optionKey, id: 1) { [weak self] in self?.hotkeyPressed() }
@@ -248,6 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if powerKeeper == nil { powerKeeper = PowerKeeper(hub: hub) }
         appLog.write("模型：\(Self.label(provider.id))")
         modelLabel = Self.label(provider.id)
+        providerID = provider.id
         refreshStatus()
         overlay.toast("Updraft 已就绪 · \(modelLabel)", kind: .success)
         controller = ic
@@ -464,7 +477,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do { try await recorder.start(mode: .active) } catch { appLog.write("录制切到 active 失败：\(error)") }
         appLog.write("唤醒(\(source))：recorder.mode=\(recorder.mode) 最新帧=\(recorder.latestRaw() != nil)")
         do { try await c.wake(source) }
-        catch { appLog.write("唤醒失败：\(error)"); overlay.toast("连不上模型：\(error.localizedDescription)", kind: .error) }
+        catch { appLog.write("唤醒失败：\(error)"); overlay.toast(ConnectionUsage.describe(error), kind: .error) }
         active = await c.mode == .active
     }
 
@@ -504,7 +517,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         appLog.write("打字输入：\(text.count) 字，回答=\(style.label)")
         do { try await c.sendTyped(text, replyStyle: style) }
-        catch { appLog.write("打字唤醒失败：\(error)"); overlay.toast("连不上模型：\(error.localizedDescription)", kind: .error) }
+        catch { appLog.write("打字唤醒失败：\(error)"); overlay.toast(ConnectionUsage.describe(error), kind: .error) }
         active = await c.mode == .active
     }
 
@@ -726,7 +739,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.image = UpdraftGlyph.image(size: 16, style: paused ? .paused : active ? .active : .standby)
         statusItem.button?.title = ""
         let state = paused ? "已暂停聆听" : active ? "对话中" : "待机中"
-        statusLine.title = "\(state) · \(modelLabel)"
+        let usage = providerID.flatMap(ConnectionUsage.summary).map { " · \($0)" } ?? ""
+        statusLine.title = "\(state) · \(modelLabel)\(usage)"
         toggleItem.title = active ? "结束对话" : "唤醒"
         pauseItem.state = paused ? .on : .off
     }

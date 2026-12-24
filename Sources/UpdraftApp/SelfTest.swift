@@ -95,7 +95,12 @@ final class LoggingProvider: RealtimeProvider, @unchecked Sendable {
 
     func connect(_ config: RealtimeSessionConfig) async throws {
         log.write("connect：\(config.tools.count) 个工具 [\(config.tools.map(\.name).joined(separator: ", "))]")
-        do { try await base.connect(config); log.write("connect 成功") } catch { log.write("connect 失败：\(error)"); throw error }
+        do {
+            try await base.connect(config)
+            let n = ConnectionUsage.record(base.id)
+            let limit = ConnectionUsage.limit(base.id).map { "/\($0)" } ?? ""
+            log.write("connect 成功（今天第 \(n)\(limit) 次）")
+        } catch { log.write("connect 失败：\(error)"); throw error }
     }
     func sendAudio(_ pcm16k: Data) {
         uplink.withLock { $0 += pcm16k.count }

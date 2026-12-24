@@ -99,3 +99,4 @@ final class HotKey {
 
     deinit { if let ref { UnregisterEventHotKey(ref) } }
 }
+
