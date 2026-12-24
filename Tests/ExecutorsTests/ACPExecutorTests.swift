@@ -61,7 +61,7 @@ final class ACPExecutorTests: XCTestCase {
         var events: [ExecEvent] = []
         for try await e in exec.start(id, TaskSpec(goal: "改笔记")) {
             events.append(e)
-            if case .needsConfirmation(let p) = e {
+            if case .needsConfirmation(let p, _) = e {
                 XCTAssertTrue(p.contains("编辑 ~/notes.md"))
                 try await exec.resolveConfirmation(id, approved: true)
             }

@@ -115,4 +115,25 @@ final class ApprovalTests: XCTestCase {
         let denied = await first.value
         XCTAssertFalse(denied)
     }
+
+    func testAlwaysIsReturnedOnlyFromTheDisplayedCard() async {
+        _ = NSApplication.shared
+        let queue = ApprovalQueue()
+        var shown: ApprovalCard?
+        queue.present = { shown = $0 }
+        let r = ApprovalRequest(title: "Chrome", detail: "Allow ChatGPT to use Chrome?", source: "Codex",
+                                timeout: 2, offersAlways: true)
+        let pending = Task { await queue.decide(r) }
+        await wait(queue, count: 1)
+        XCTAssertNotNil(shown)
+        shown?.answer?(.always)
+        let decision = await pending.value
+        XCTAssertEqual(decision, .always)
+
+        let denied = Task { await queue.decide(r) }
+        await wait(queue, count: 1)
+        queue.close()
+        let closed = await denied.value
+        XCTAssertEqual(closed, .deny)
+    }
 }

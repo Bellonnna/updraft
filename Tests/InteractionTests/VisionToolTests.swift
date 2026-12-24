@@ -7,6 +7,7 @@ final class FakeVision: VisionSource, @unchecked Sendable {
     private var _looks: [LookTarget] = []
     var looks: [LookTarget] { lock.withLock { _looks } }
     var stale = false
+    var signature: [UInt8]?
     let changes: AsyncStream<Void>
     let fire: AsyncStream<Void>.Continuation
     init() { (changes, fire) = AsyncStream.makeStream(of: Void.self) }
@@ -15,7 +16,7 @@ final class FakeVision: VisionSource, @unchecked Sendable {
         lock.withLock { _looks.append(target) }
         let f = EncodedFrame(jpeg: Data([1, 2, 3]), capturedAt: Date(), displayID: 1, pixelWidth: 640, pixelHeight: 400,
                              pointsPerPixel: 1)
-        return LookShot(id: "s\(looks.count)", frame: f, note: "\(target.rawValue) 区域")
+        return LookShot(id: "s\(looks.count)", frame: f, note: "\(target.rawValue) 区域", signature: lock.withLock { signature })
     }
     func toGlobal(shotID: String, x: Double, y: Double) async throws -> (x: Double, y: Double) {
         if stale { throw CancellationError() }

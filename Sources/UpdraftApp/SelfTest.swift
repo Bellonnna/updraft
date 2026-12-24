@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Interaction
 import Realtime
 import UpdraftCore
@@ -44,6 +45,8 @@ final class LoggingProvider: RealtimeProvider, @unchecked Sendable {
     var id: String { base.id }
     var acceptsFasterThanRealtimeAudio: Bool { base.acceptsFasterThanRealtimeAudio }
     var wantsLiveVideo: Bool { base.wantsLiveVideo }
+    var maxVideoFPS: Int { base.maxVideoFPS }
+    var allowsSpeculativeConnect: Bool { base.allowsSpeculativeConnect }
 
     init(base: any RealtimeProvider, log: AppLog, verbose: Bool = true) {
         self.base = base; self.log = log; self.verbose = verbose
@@ -94,7 +97,16 @@ final class LoggingProvider: RealtimeProvider, @unchecked Sendable {
         log.write("connect：\(config.tools.count) 个工具 [\(config.tools.map(\.name).joined(separator: ", "))]")
         do { try await base.connect(config); log.write("connect 成功") } catch { log.write("connect 失败：\(error)"); throw error }
     }
-    func sendAudio(_ pcm16k: Data) { base.sendAudio(pcm16k) }
+    func sendAudio(_ pcm16k: Data) {
+        uplink.withLock { $0 += pcm16k.count }
+        base.sendAudio(pcm16k)
+    }
+    /// Microphone bytes sent to the model (the typed self-test checks that it stays 0).
+    let uplink = Mutex(0)
+    func sendUserText(_ text: String) async {
+        log.write(verbose ? "sendUserText \(text.prefix(200))" : "打字输入 \(text.count) 字")
+        await base.sendUserText(text)
+    }
     func sendFrame(_ frame: EncodedFrame) {
         if verbose { log.write("sendFrame \(frame.pixelWidth)×\(frame.pixelHeight) jpeg=\(frame.jpeg.count / 1000)KB")
         }
@@ -177,7 +189,9 @@ final class SyntheticMic: AudioIO, @unchecked Sendable {
         }
     }
 
-    func play(_ pcm: Data, sampleRate: Int) {}
+    /// Reply audio chunks the controller chose to play (muted: counted only).
+    let playedChunks = Mutex(0)
+    func play(_ pcm: Data, sampleRate: Int) { playedChunks.withLock { $0 += 1 } }
     func flushPlayback() { log.write("flushPlayback") }
 
     static func render(_ text: String, _ tts: AppleTextToSpeech) async -> Data {

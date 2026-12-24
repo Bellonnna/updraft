@@ -129,6 +129,25 @@ final class InputEventsTests: XCTestCase {
         }
     }
 
+    func testOtherHarnessKeySpellingsNormalize() throws {
+        let cases = [
+            "⌘c": "cmd+c", "⌘⇧z": "cmd+shift+z", "⌘+c": "cmd+c", "super+c": "cmd+c", "meta+c": "cmd+c",
+            "cmd-c": "cmd+c", "ctrl-shift-tab": "ctrl+shift+tab", "cmd--": "cmd+-", "cmd+-": "cmd+-", "-": "-",
+            "Escape": "esc", "enter": "return", "BackSpace": "delete", "ArrowUp": "up", "Page_Down": "pagedown",
+            "F5": "f5", "alt+f4": "option+f4", "Control+Alt+Delete": "ctrl+option+delete",
+        ]
+        for (input, expected) in cases {
+            XCTAssertEqual(try InputEvents.canonicalCombo(input), expected, input)
+        }
+        for input in ["⌘", "⌘+", "cmd-", "cmd+-+a", "super", "f13"] {
+            XCTAssertThrowsError(try InputEvents.canonicalCombo(input), input)
+        }
+        // Aliases must not let a risky shortcut slip past the safety gate.
+        let canonical = try InputEvents.canonicalCombo("⌘q")
+        guard case .confirm = SafetyGate().check(ActionDescriptor(kind: "press_key", appBundleID: "com.apple.MobileSMS",
+                                                                  text: canonical)) else { return XCTFail("⌘q passed") }
+    }
+
     func testSecureInputRejectsOnlyKeyboardActions() {
         for action in [CUAAction.typeText("x"), .pressKey("cmd+a")] {
             XCTAssertNoThrow(try InputEvents.checkKeyboardSafety(action, secure: false))

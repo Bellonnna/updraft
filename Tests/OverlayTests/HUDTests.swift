@@ -34,6 +34,21 @@ final class HUDTests: XCTestCase {
                           quiet.height(index: 1, phase: 0, reduced: false))
     }
 
+    func testHoverEndsOnlyWhenPointerLeavesTheSettledPill() {
+        let area = CGRect(x: 0, y: 0, width: 1000, height: 800)
+        let anchor = CGPoint(x: 500, y: 790)
+        var state = HUDState()
+        let dot = HUDState.frame(size: state.size(contentWidth: 80), anchor: anchor, in: area)
+        state.hovering = true
+        let pill = HUDState.frame(size: state.size(contentWidth: 80), anchor: anchor, in: area)
+        XCTAssertTrue(pill.contains(CGPoint(x: dot.midX, y: dot.midY)), "the pill must cover the dot it grew from")
+        // A spurious exit mid-spring: the pointer is still on the dot, so hover stays.
+        XCTAssertTrue(HUDState.pointerStillOver(CGPoint(x: dot.midX, y: dot.midY), settled: pill))
+        XCTAssertTrue(HUDState.pointerStillOver(CGPoint(x: pill.minX + 2, y: pill.midY), settled: pill))
+        XCTAssertFalse(HUDState.pointerStillOver(CGPoint(x: pill.maxX + 10, y: pill.midY), settled: pill))
+        XCTAssertFalse(HUDState.pointerStillOver(CGPoint(x: pill.midX, y: pill.minY - 10), settled: pill))
+    }
+
     func testStandbyHoverAndActiveTransitions() {
         var state = HUDState()
         XCTAssertTrue(state.collapsed)
@@ -55,7 +70,7 @@ final class HUDTests: XCTestCase {
 
     func testExpandedWidthIsBoundedAndGridAligned() {
         let state = HUDState(status: .acting)
-        XCTAssertEqual(state.title(detail: " TextEdit "), "正在操作 TextEdit")
+        XCTAssertEqual(state.title(detail: " 操作 TextEdit "), "操作 TextEdit")
         XCTAssertEqual(state.size(contentWidth: 0).width, DS.HUD.minWidth)
         XCTAssertEqual(state.size(contentWidth: DS.HUD.maxWidth * 2).width, DS.HUD.maxWidth)
         let measured = state.size(contentWidth: DS.HUD.minWidth + DS.Space.xxs)

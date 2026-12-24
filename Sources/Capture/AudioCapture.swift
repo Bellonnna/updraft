@@ -14,6 +14,8 @@ public protocol AudioPlayback: Sendable {
 
 public protocol AudioCapturing: AudioPlayback {
     var voiceProcessingError: Error? { get }
+    /// Echo cancellation for the next start (the output route can change while running).
+    func setVoiceProcessing(_ on: Bool)
     func start(active: Bool, onAudio: @escaping @Sendable (Data) -> Void,
                onVoice: @escaping @Sendable (VoiceEvent) -> Void) throws
     func setActive(_ active: Bool)
@@ -24,6 +26,7 @@ public protocol AudioCapturing: AudioPlayback {
 // Existing capture-only adapters can opt into playback independently.
 public extension AudioCapturing {
     var voiceProcessingError: Error? { nil }
+    func setVoiceProcessing(_ on: Bool) {}
     func play(_ pcm16: Data, sampleRate: Int) {}
     func flush() {}
 }
@@ -299,7 +302,8 @@ public final class AudioCapture: AudioCapturing, WakeSegmentSource, @unchecked S
     private var graph: AudioGraph?
     // Bound abandoned HAL threads while still permitting an independent retry.
     private let startupSlots = DispatchSemaphore(value: 2)
-    private let voiceProcessing: Bool
+    private var voiceProcessing: Bool
+    public func setVoiceProcessing(_ on: Bool) { serialized { voiceProcessing = on } }
     private var processingError: Error?
     public private(set) var voiceProcessingError: Error? {
         get { serialized { processingError } }
@@ -355,6 +359,7 @@ public final class AudioCapture: AudioCapturing, WakeSegmentSource, @unchecked S
                       onVoice: @escaping @Sendable (VoiceEvent) -> Void = { _ in }) throws {
         let deadline = DispatchTime.now() + deviceTimeout
         let attempt = AudioStartup()
+        let processing = serialized { voiceProcessing }
         try serialized {
             guard fifo == nil, opening == nil else { throw AudioCaptureError.alreadyStarted }
             processingError = nil
@@ -363,10 +368,10 @@ public final class AudioCapture: AudioCapturing, WakeSegmentSource, @unchecked S
             graph?.reset(stopInput: false)
             graph = nil
         }
-        Thread.detachNewThread { [makeGraph, voiceProcessing, isScreenLocked, startupSlots] in
+        Thread.detachNewThread { [makeGraph, isScreenLocked, startupSlots] in
             defer { startupSlots.signal() }
             Thread.current.name = "updraft.audio.start"
-            attempt.run(makeGraph(), processed: voiceProcessing && !isScreenLocked())
+            attempt.run(makeGraph(), processed: processing && !isScreenLocked())
         }
         let status = attempt.ready.wait(timeout: deadline)
         try serialized {

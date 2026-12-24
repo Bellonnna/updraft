@@ -1,6 +1,11 @@
 import Foundation
 import UpdraftCore
 
+struct InteractionError: Error, CustomStringConvertible {
+    let description: String
+    init(_ description: String) { self.description = description }
+}
+
 /// Glue for the realtime interaction layer:
 /// standby/active state machine, tool dispatch from the realtime model, task-news routing.
 public actor InteractionController {
@@ -39,6 +44,10 @@ public actor InteractionController {
         public var standbyDisconnectAfter: TimeInterval = 120
         /// Chime with on-screen notices (never during calls).
         public var noticeSound = true
+        /// Voice, voice + captions, or captions only. The model can switch it (set_reply_style) when asked.
+        public var replyStyle: ReplyStyle = .captions
+        /// How typed turns are answered: on screen only (default: whoever types can't listen either), or spoken too.
+        public var typedReplyStyle: ReplyStyle = .text
         public var presenceThresholds = Presence.Thresholds()
         public var instructions = InteractionController.defaultInstructions
         public init() {}
@@ -47,9 +56,12 @@ public actor InteractionController {
     public static let defaultInstructions = """
     你是 Updraft，一个住在用户 Mac 上的实时助手。你能持续听到用户说话，能看到屏幕。
     分工规则：
-    - 用户问屏幕上的东西、要你指出位置：直接回答，用 overlay_* 工具圈出或指向。
-    - 只有一步、目标明确的操作（点某个按钮、滚动）：用 quick_* 工具立即执行。
-    - 多步任务、需要写代码、需要查资料、或者会跑很久的事：调用 delegate_task 交给后台执行器，然后告诉用户"已经交给后台在做"，可以继续陪用户聊天。
+    - 用户问屏幕上的东西、要你指出位置：直接回答，用 overlay_point / overlay_circle / overlay_box / overlay_arrow 指出来。
+    - 屏幕上的文字比说话快：用户要看的内容（步骤、命令、数字、名称、链接、对比、清单）用 overlay_text 写在屏幕上，嘴上只说一句结论，不要把写出来的内容再念一遍。同一件事继续补充时用同一个 id 更新。一句话就能答完的不用 overlay_text（你说的话本身会显示成字幕）。
+    - 用户打字给你时（消息以【打字输入】开头），说明周围不方便说话：照常回答。会不会出声由系统决定，不要为此调用 set_reply_style。
+    - 用户说"别出声""打字给我看""只显示文字"时调用 set_reply_style(text)；说"可以说话了"时调用 set_reply_style(captions)。
+    - 简单的界面操作你自己做，不要交给后台：打开应用或网页、搜索、点按钮、填一个输入框、切标签页、滚动、读出屏幕上的信息。打开网页或搜索先用 quick_open（会直接返回元素列表），然后用 quick_act 操作，十步以内都算简单。做完用 overlay_text 把结果写给用户。
+    - 只有这些才调用 delegate_task 交给后台执行器：要写代码、改文件、跑命令；要翻好几个网页整理资料；要跨好几个应用或会跑一分钟以上；或者你自己试了两次都没做成。交出去后告诉用户"已经交给后台在做"，可以继续陪用户聊天。
     - 用户说"等……之后/到……时候再……"（等下载完、等某个 App 关掉、等另一个任务做完、几点提醒）：调用 schedule_task，任务会挂起等待，条件满足再自动执行；告诉用户"条件到了我再做"。
     - 后台任务的进展会以系统消息出现，用一两句话转述就行，不要念细节。
     - 后台任务需要确认时，屏幕上会弹出本地确认框，只有用户亲手点"允许"才会执行。你只需提醒用户去点；用户明确说不要时可以调用 confirm_task(approved: false) 拒绝。
@@ -157,7 +169,16 @@ public actor InteractionController {
                  parametersJSON: #"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"label":{"type":"string"},"shot_id":{"type":"string","description":"可选：给了就表示 x/y 是该截图里的像素坐标"}},"required":["x","y"]}"#),
         ToolSpec(name: "overlay_circle", description: "在屏幕上圈出一个区域。",
                  parametersJSON: #"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"radius":{"type":"number"},"label":{"type":"string"},"shot_id":{"type":"string","description":"可选：给了就表示 x/y 是该截图里的像素坐标"}},"required":["x","y"]}"#),
-        ToolSpec(name: "overlay_clear", description: "清除屏幕上的所有标注。", parametersJSON: #"{"type":"object","properties":{}}"#),
+        ToolSpec(name: "overlay_arrow", description: "在屏幕上画一个箭头，从 from 指向 to，可带标签。",
+                 parametersJSON: #"{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"label":{"type":"string"},"shot_id":{"type":"string","description":"可选：给了就表示坐标是该截图里的像素坐标"}},"required":["from_x","from_y","to_x","to_y"]}"#),
+        ToolSpec(name: "overlay_box", description: "用高亮框框出一个矩形区域（x/y 为左上角），可带标签。适合框住按钮、段落、表格的一块。",
+                 parametersJSON: #"{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"width":{"type":"number"},"height":{"type":"number"},"label":{"type":"string"},"shot_id":{"type":"string","description":"可选：给了就表示坐标是该截图里的像素坐标"}},"required":["x","y","width","height"]}"#),
+        ToolSpec(name: "overlay_text", description: "在屏幕上写一张文字卡片给用户看，比说话快。text 支持换行、「- 」列表、「1. 」编号、`代码` 和 ``` 代码块。用同一个 id 再调用会原地更新。给了 x/y 时卡片出现在该点下方，否则在屏幕右上角。用户可以拷贝或关掉它。",
+                 parametersJSON: #"{"type":"object","properties":{"text":{"type":"string"},"title":{"type":"string"},"id":{"type":"string","description":"可选：要更新的卡片 id"},"x":{"type":"number"},"y":{"type":"number"},"shot_id":{"type":"string","description":"可选：给了就表示 x/y 是该截图里的像素坐标"},"seconds":{"type":"number","description":"显示多久，默认 90 秒"}},"required":["text"]}"#),
+        ToolSpec(name: "overlay_clear", description: "清除屏幕上的标注和文字卡片。给 board_id 时只关掉那一张卡片。",
+                 parametersJSON: #"{"type":"object","properties":{"board_id":{"type":"string"}}}"#),
+        ToolSpec(name: "set_reply_style", description: "切换回答方式：voice 只说话，captions 说话并显示字幕，text 只显示文字不出声。",
+                 parametersJSON: #"{"type":"object","properties":{"style":{"type":"string","enum":["voice","captions","text"]}},"required":["style"]}"#),
         ToolSpec(name: "go_standby", description: "用户不再需要你时进入待机。", parametersJSON: #"{"type":"object","properties":{}}"#),
     ]
 
@@ -223,7 +244,12 @@ public actor InteractionController {
     /// Standby → Active. Connects (if needed), injects the pre-roll context pack, starts streaming.
     public func wake(_ source: WakeSource) async throws {
         lastActivity = Date()
-        if mode == .active { return }
+        if mode == .active {
+            // Hotkey or wake word mid typed session: the user can talk now.
+            if typing, source != .typed, source != .taskEvent, source != .providerStandby { await setTyping(false) }
+            return
+        }
+        if source == .typed { await setTyping(true) }
         standbySince = nil   // before any await: the idle tick must not close the connection we are about to use
         let pack = await context?.snapshot(for: source)
         try await ensureConnected()
@@ -233,8 +259,10 @@ public actor InteractionController {
         heldNotices.removeAll()   // they are in pendingNotices too and get said now
         await hud?.clearNotice()
         refreshPresence()
-        await hud?.setState(.listening)
-        if let pack {
+        await hud?.setState(listening)
+        if var pack {
+            // Typed: what the microphone heard before is the room (a meeting), not the user.
+            if source == .typed { pack.preRollAudio = nil; pack.preRollTranscript = nil }
             if provider.acceptsFasterThanRealtimeAudio, let pre = pack.preRollAudio { provider.sendAudio(pre) }
             await provider.injectContext(pack)
         }
@@ -333,7 +361,7 @@ public actor InteractionController {
     /// Speculative connect while still in standby (e.g. local VAD heard speech), to hide connection latency
     /// if a wake follows. Sends nothing; dropped after `prewarmTTL` if no wake comes.
     public func prewarm() async {
-        guard mode == .standby, !connected, !connecting else { return }
+        guard mode == .standby, !connected, !connecting, provider.allowsSpeculativeConnect else { return }
         prewarmedAt = Date()   // set before the connect's awaits, so the standby disconnect leaves it alone
         do {
             try await ensureConnected()
@@ -343,11 +371,27 @@ public actor InteractionController {
         }
     }
 
+    /// 停止: cut speech, drop every sentinel, then stand by. Returns how many sentinels were cancelled.
+    @discardableResult
+    public func emergencyStop() async -> Int {
+        let n = watches.count
+        for w in watches.values { w.cancel() }
+        watches.removeAll()
+        if connected, assistantSpeaking { provider.interrupt() }
+        assistantSpeaking = false
+        audio?.flushPlayback()
+        await goStandby()
+        return n
+    }
+
     public func goStandby() async {
         guard mode == .active else { return }
         // Sentinels keep running in standby (they are local); their notices queue for the next wake.
         mode = .standby
         standbySince = Date()
+        captionText = ""
+        typing = false
+        micGate.mute(false)
         refreshPresence()
         flushTiming()
         videoIdleCheck?.cancel(); videoBusy = false
@@ -369,7 +413,7 @@ public actor InteractionController {
     private func boostVideo() async {
         guard provider.wantsLiveVideo, mode == .active, let context else { return }
         videoBoostUntil = max(videoBoostUntil, Date().addingTimeInterval(settings.liveVideoBoost))
-        if !videoBusy { videoBusy = true; await context.setLiveFPS(settings.liveVideoBusyFPS) }
+        if !videoBusy { videoBusy = true; await context.setLiveFPS(min(settings.liveVideoBusyFPS, provider.maxVideoFPS)) }
         videoIdleCheck?.cancel()
         let wait = videoBoostUntil.timeIntervalSinceNow
         videoIdleCheck = Task { [weak self] in
@@ -383,7 +427,7 @@ public actor InteractionController {
         guard videoBusy, mode == .active, let context else { return }
         if userSpeaking || Date() < videoBoostUntil { await boostVideo(); return }
         videoBusy = false
-        await context.setLiveFPS(settings.liveVideoIdleFPS)
+        await context.setLiveFPS(min(settings.liveVideoIdleFPS, provider.maxVideoFPS))
     }
 
     private func startStreaming() {
@@ -428,8 +472,9 @@ public actor InteractionController {
         switch e {
         case .userStartedSpeaking:
             userSpeaking = true; lastActivity = Date()
+            await endCaption()
             flushTiming(interrupted: true)
-            await hud?.setState(.listening)
+            await hud?.setState(.listening)   // only speech gets here: never while typing (no uplink)
             // Any utterance may end in "交给后台去做": start the default executor's process and session now,
             // so delegate_task doesn't pay for the spawn and handshake. No tokens; rate-limited by the hub.
             if settings.prewarmExecutorOnSpeech { await hub.prewarmDefault() }
@@ -443,16 +488,18 @@ public actor InteractionController {
             await boostVideo()
             await flushNotices()
         case .audioOut(let pcm, let sr):
+            guard mode == .active else { return }   // after 停止 / standby a late stream must stay silent
             assistantSpeaking = true; lastActivity = Date()
             if let t = timing, t.firstAudioMs == nil { timing?.firstAudioMs = t.since(Date()) }
-            audio?.play(pcm, sampleRate: sr)
+            if style != .text { audio?.play(pcm, sampleRate: sr) }   // text: captions only
             await hud?.setState(.speaking)
         case .stopPlayback:
             audio?.flushPlayback()
         case .assistantTurnDone:
             assistantSpeaking = false; lastActivity = Date(); awaitingReplySince = nil
+            await endCaption()
             if let t = timing { timing?.lastDoneMs = t.since(Date()) }
-            await hud?.setState(.listening)
+            await hud?.setState(listening)
             await flushNotices()
         case .toolCall(let callID, let name, let args):
             // Late events after going to standby must not touch the computer.
@@ -480,6 +527,9 @@ public actor InteractionController {
             }
         case .assistantTranscript(let text, true):
             await ledger?.record(role: "assistant", text: text)
+            await caption(text, final: true)
+        case .assistantTranscript(let text, false):
+            await caption(text, final: false)
         case .disconnected:
             if ownDisconnects > 0 { ownDisconnects -= 1; return }   // echo of a close we asked for
             connected = false
@@ -491,6 +541,147 @@ public actor InteractionController {
             break
         }
     }
+
+    // MARK: Reply style + captions
+
+    /// Installed by the app to persist a style the model switched to.
+    public var onReplyStyle: (@Sendable (ReplyStyle) -> Void)?
+    public func setOnReplyStyle(_ f: (@Sendable (ReplyStyle) -> Void)?) { onReplyStyle = f }
+    public var replyStyle: ReplyStyle { settings.replyStyle }
+    /// The style in effect right now: typed turns have their own.
+    public var style: ReplyStyle { typing ? settings.typedReplyStyle : settings.replyStyle }
+
+    public func setReplyStyle(_ style: ReplyStyle) {
+        let before = self.style
+        settings.replyStyle = style
+        styleChanged(from: before)
+    }
+
+    public func setTypedReplyStyle(_ style: ReplyStyle) {
+        let before = self.style
+        settings.typedReplyStyle = style
+        styleChanged(from: before)
+    }
+
+    private func styleChanged(from before: ReplyStyle) {
+        guard style != before else { return }
+        if style == .text { audio?.flushPlayback() }
+        if style == .voice { captionText = ""; Task { await overlay?.caption("", final: true) } }
+        onStyle?(style)
+    }
+
+    /// Installed by the app: the effective style changed (the HUD shows a mark for text-only).
+    public var onStyle: (@Sendable (ReplyStyle) -> Void)?
+    public func setOnStyle(_ f: (@Sendable (ReplyStyle) -> Void)?) { onStyle = f }
+
+    // MARK: Typed input
+
+    /// Typing instead of talking: the microphone isn't sent (the room may be a meeting) and replies use
+    /// `typedReplyStyle`. Ends with standby, or when the user wakes us by voice or hotkey.
+    public private(set) var typing = false
+
+    private var listening: HUDState { typing ? .typing : .listening }
+
+    private func setTyping(_ on: Bool) async {
+        guard typing != on else { return }
+        let before = style
+        typing = on
+        micGate.mute(on)
+        if !on, mode == .active { await hud?.setState(.listening) }
+        styleChanged(from: before)
+    }
+
+    /// One typed turn. Wakes into a typed session if needed; `replyStyle` (from the composer) applies to it.
+    public func sendTyped(_ text: String, replyStyle: ReplyStyle? = nil) async throws {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        if let replyStyle { setTypedReplyStyle(replyStyle) }
+        if mode == .active { await setTyping(true) } else { try await wake(.typed) }
+        lastActivity = Date(); lastUserTurn = Date(); frontAtLastTurn = signals?.frontBundleID
+        sessionTurns += 1; awaitingReplySince = Date()
+        flushTiming(interrupted: true)
+        timing = TurnTiming(stoppedAt: Date())
+        await endCaption()
+        audio?.flushPlayback()   // a new question cuts the old answer short, as speaking would
+        await ledger?.record(role: "user", text: text)
+        await hud?.setState(.thinking)
+        await boostVideo()
+        let note = style == .text ? "回答会显示成文字，不会出声" : "回答会念出来，同时显示文字"
+        await provider.sendUserText("【打字输入，\(note)】\(text)")
+        await flushNotices()
+    }
+
+    private var captionText = ""
+
+    /// Close a caption cut short (barge-in, turn ended without a final transcript).
+    private func endCaption() async {
+        guard !captionText.isEmpty else { return }
+        await caption("", final: true)
+    }
+
+    /// Providers send either increments or the whole text so far; both end up as the full line.
+    static func mergeCaption(_ current: String, _ piece: String) -> String {
+        if !current.isEmpty, piece.hasPrefix(current) { return piece }
+        return current + piece
+    }
+
+    private func caption(_ text: String, final: Bool) async {
+        guard style != .voice, mode == .active else { captionText = ""; return }
+        if final {
+            let line = text.isEmpty ? captionText : text
+            captionText = ""
+            await overlay?.caption(line, final: true)
+        } else {
+            captionText = Self.mergeCaption(captionText, text)
+            await overlay?.caption(captionText, final: false)
+        }
+    }
+
+    /// overlay_arrow / overlay_box / overlay_text: shot pixels → screen points, then draw.
+    private func drawTool(_ name: String, _ a: [String: Any]) async -> [String: Any] {
+        func num(_ k: String) -> Double? { (a[k] as? NSNumber)?.doubleValue }
+        let shot = (a["shot_id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        func global(_ x: Double, _ y: Double) async throws -> (x: Double, y: Double) {
+            guard let shot else { return (x, y) }
+            guard let vision else { throw InteractionError("没有可用的截图来源") }
+            do { return try await vision.toGlobal(shotID: shot, x: x, y: y) }
+            catch { throw InteractionError("截图坐标已失效（屏幕布局变了），请重新 look_screen：\(error)") }
+        }
+        do {
+            switch name {
+            case "overlay_arrow":
+                guard let fx = num("from_x"), let fy = num("from_y"), let tx = num("to_x"), let ty = num("to_y") else {
+                    return ["error": "缺少坐标"]
+                }
+                let from = try await global(fx, fy), to = try await global(tx, ty)
+                await overlay?.show(.arrow(fromX: from.x, fromY: from.y, toX: to.x, toY: to.y, label: a["label"] as? String))
+                return ["status": "shown"]
+            case "overlay_box":
+                guard let x = num("x"), let y = num("y"), let w = num("width"), let h = num("height"), w > 0, h > 0 else {
+                    return ["error": "缺少坐标或尺寸"]
+                }
+                let tl = try await global(x, y), br = try await global(x + w, y + h)
+                await overlay?.show(.box(x: tl.x, y: tl.y, width: br.x - tl.x, height: br.y - tl.y, label: a["label"] as? String))
+                return ["status": "shown"]
+            default:
+                guard let text = a["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    return ["error": "缺少 text"]
+                }
+                var anchor: (x: Double, y: Double)?
+                if let x = num("x"), let y = num("y") { anchor = try await global(x, y) }
+                boardCount += 1
+                let id = (a["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "b\(boardCount)"
+                await overlay?.board(id: id, title: a["title"] as? String, text: text, anchor: anchor,
+                                     seconds: num("seconds") ?? 90)
+                await ledger?.record(role: "assistant", text: "（屏幕卡片）\(text.prefix(400))")
+                return ["status": "shown", "id": id]
+            }
+        } catch {
+            return ["error": "\(error)"]
+        }
+    }
+
+    private var boardCount = 0
 
     // MARK: Tool dispatch
 
@@ -582,21 +773,57 @@ public actor InteractionController {
             let ids = id == "all" ? Array(watches.keys) : [id]
             for w in ids { watches.removeValue(forKey: w)?.cancel() }
             return ok(["status": "cancelled", "count": ids.count])
+        case "overlay_arrow", "overlay_box", "overlay_text":
+            return ok(await drawTool(name, a))
         case "overlay_clear":
-            await overlay?.clear(); return ok(["status": "cleared"])
+            if let id = a["board_id"] as? String, !id.isEmpty {
+                await overlay?.removeBoards(id: id); return ok(["status": "cleared", "board_id": id])
+            }
+            await overlay?.clear(); await overlay?.removeBoards(id: nil); return ok(["status": "cleared"])
+        case "set_reply_style":
+            guard let style = ReplyStyle(rawValue: a["style"] as? String ?? "") else { return ok(["error": "style 只能是 voice / captions / text"]) }
+            let unchanged = style == self.style
+            if typing {
+                setTypedReplyStyle(style)   // for this typed session; the composer's switch is what's remembered
+            } else {
+                setReplyStyle(style)
+                onReplyStyle?(style)
+            }
+            if !unchanged { await hud?.toast("回答方式：\(style.label)") }   // a no-op call says nothing
+            return ok(["status": "ok", "style": style.rawValue,
+                       "note": style == .text ? "用户现在只看文字、听不到声音。回答照常，但要更短。" : ""])
         case "go_standby":
             Task { await self.goStandby() }
             return ok(["status": "standby"])
         default:
             if let quick, quick.tools.contains(where: { $0.name == name }) {
+                await hud?.setActivity(Self.activity(name, a))
                 await hud?.setState(.acting)
                 await boostVideo()
                 let r = await quick.perform(name: name, argumentsJSON: argumentsJSON)
-                await hud?.setState(.listening)
+                await hud?.setActivity(nil)
+                await hud?.setState(listening)
                 await boostVideo()   // watch the reaction to the action at full rate
                 return r
             }
             return ok(["error": "未知工具 \(name)"])
+        }
+    }
+
+    /// One short line for the HUD: who is touching the computer and what for.
+    static func activity(_ tool: String, _ a: [String: Any]) -> String {
+        func clip(_ s: String, _ n: Int = 14) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }
+        let app = (a["app"] as? String).map { $0.components(separatedBy: ".").last ?? $0 }.map { clip($0) }
+        switch tool {
+        case "quick_open":
+            if let q = a["search"] as? String, !q.isEmpty { return "搜索「\(clip(q, 12))」" }
+            if let u = a["url"] as? String, !u.isEmpty {
+                let host = URL(string: u.contains("://") ? u : "https://" + u)?.host ?? u
+                return "打开 \(clip(host, 20))"
+            }
+            return "打开 \(app ?? "应用")"
+        case "quick_state": return "查看 \(app ?? "窗口")"
+        default: return "操作 \(app ?? "界面")"
         }
     }
 
@@ -651,7 +878,7 @@ public actor InteractionController {
             let shot = try await vision.look(target)
             lastLookAt = Date()
             sessionImages += 1
-            if target == .screen || target == .all || target == .focus { seenSignature = await vision.screenSignature() }
+            if target == .screen || target == .all || target == .focus { seenSignature = shot.signature ?? seenSignature }
             provider.sendFrame(shot.frame)
             if reason == "deixis" {
                 await provider.injectNotice("（用户在指代屏幕上的东西，已附上鼠标附近的截图 shot_id=\(shot.id)：\(shot.note)）", priority: .ambient)
@@ -671,9 +898,10 @@ public actor InteractionController {
             timing?.frameMs = Date().timeIntervalSince(started) * 1000
             timing?.frameAttached = attached
         }
-        let sig = await vision.screenSignature()
-        if let sig, let seen = seenSignature, !Self.visiblyChanged(seen, sig) { note(false); return nil }
+        // No standing screen stream any more: the shot itself carries the change signature.
         guard let shot = try? await vision.look(.focus) else { note(false); return nil }
+        let sig = shot.signature
+        if let sig, let seen = seenSignature, !Self.visiblyChanged(seen, sig) { note(false); return nil }
         note(true)
         // No side effects here: the frame may still be dropped. lastLookAt stays untouched so a deixis crop or
         // the model's own look_screen right after isn't rate-limited by a frame it may not have.
@@ -809,11 +1037,11 @@ public actor InteractionController {
     func onHub(_ e: HubEvent) async {
         if case .taskChanged(let snap) = e { await ledger?.recordTask(snap) }
         if case .taskChanged = e { await hud?.showTasks(await hub.list(includeFinished: false)) }
-        if case .needsConfirmation(let id, let prompt) = e, let confirmUI {
+        if case .needsConfirmation(let id, let prompt, let allowAlways) = e, let confirmUI {
             let hub = self.hub
             Task {
-                let ok = await confirmUI.requestApproval(taskID: id, prompt: prompt)
-                try? await hub.confirm(id, approved: ok)
+                let decision = await confirmUI.requestDecision(taskID: id, prompt: prompt, allowAlways: allowAlways)
+                try? await hub.confirm(id, decision: decision)
             }
         }
         let pri = NoticePolicy.priority(of: e)
@@ -848,7 +1076,7 @@ public actor InteractionController {
         func cap(_ t: String) -> String { t.count > 120 ? String(t.prefix(119)) + "…" : t }
         switch e {
         case .progress: return nil
-        case .needsConfirmation(_, let p): return cap("需要你确认：\(p)")
+        case .needsConfirmation(_, let p, _): return cap("需要你确认：\(p)")
         case .taskChanged(let s):
             switch s.state {
             case .succeeded(let sum): return cap(sum.isEmpty ? "「\(s.spec.goal)」做好了" : sum)
@@ -901,7 +1129,7 @@ public actor InteractionController {
     static func noticeText(_ e: HubEvent) -> String? {
         switch e {
         case .progress(let id, let t): return "任务 \(id)：\(t)"
-        case .needsConfirmation(let id, let p): return "任务 \(id) 需要用户确认：\(p)。屏幕上已弹出确认框，请提醒用户亲手点「允许」或「拒绝」。"
+        case .needsConfirmation(let id, let p, _): return "任务 \(id) 需要用户确认：\(p)。屏幕上已弹出确认框，请提醒用户亲手点「允许」或「拒绝」。"
         case .taskChanged(let s):
             switch s.state {
             case .succeeded(let sum): return "任务 \(s.id)（\(s.spec.goal)）完成：\(sum)"
@@ -931,10 +1159,15 @@ final class MicGate: @unchecked Sendable {
     private var bytes = 0
     private static let maxBytes = 16_000 * 2 * 8   // ~8 s of 16 kHz PCM16
 
+    private var muted = false
+
     func hold() { lock.withLock { holding = true } }
-    /// True if the chunk should be sent now; false if it was buffered.
+    /// Typed sessions: nothing from the microphone goes out (and nothing is buffered for later).
+    func mute(_ on: Bool) { lock.withLock { muted = on } }
+    /// True if the chunk should be sent now; false if it was buffered or dropped.
     func pass(_ chunk: Data) -> Bool {
         lock.withLock {
+            if muted { return false }
             guard holding else { return true }
             if bytes + chunk.count <= Self.maxBytes { buffered.append(chunk); bytes += chunk.count }
             return false

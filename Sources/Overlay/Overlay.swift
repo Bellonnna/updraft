@@ -55,6 +55,8 @@ private final class Windows {
     var approvalPanel: CardPanel?
     var noticePanel: CardPanel?
     var toastPanel: CardPanel?
+    var captionPanel: PassivePanel?
+    var composerPanel: ComposerPanel?
     init(showHUD: Bool) { hud = showHUD ? HUDPanel() : nil }
     var canvases: [CanvasPanel] = []
     var monitor: Any?
@@ -64,6 +66,8 @@ private final class Windows {
         approvalPanel?.dismiss(animated: false)
         noticePanel?.dismiss(animated: false)
         toastPanel?.dismiss(animated: false)
+        captionPanel?.dismiss(animated: false)
+        composerPanel?.dismiss(animated: false)
         if let monitor { NSEvent.removeMonitor(monitor) }
         monitor = nil
         for canvas in canvases { canvas.orderOut(nil) }
@@ -76,6 +80,10 @@ private final class Windows {
 public final class OverlayController: NSObject {
     public var onStop: (() -> Void)?
     public var onEmergencyStop: (() -> Void)?
+    /// A click on the HUD pill (not a drag): wake, or end the conversation.
+    public var onToggle: (() -> Void)?
+    /// The HUD's keyboard button: the app opens the composer (`showComposer`).
+    public var onCompose: (() -> Void)?
 
     private let windows: Windows
     private var agent = AgentCursor()
@@ -94,6 +102,24 @@ public final class OverlayController: NSObject {
     private var toastTask: Task<Void, Never>?
     private var expiry: [UUID: Task<Void, Never>] = [:]
     private var escapes = EscapePair()
+    @MainActor private final class Board {
+        let id: String
+        let card: BoardCard
+        let panel = CardPanel()
+        var anchor: CGPoint?
+        var clock: ToastClock
+        var timer: Task<Void, Never>?
+        init(id: String, card: BoardCard, anchor: CGPoint?, clock: ToastClock) {
+            self.id = id; self.card = card; self.anchor = anchor; self.clock = clock
+        }
+    }
+    /// Oldest first.
+    private var boards: [Board] = []
+    private var caption: CaptionCard?
+    /// Kept while closed, so a draft survives Esc or a click elsewhere.
+    private var composer: ComposerCard?
+    private var composerOpen = false
+    private var captionHide: Task<Void, Never>?
 
     public override convenience init() { self.init(showHUD: true) }
 
@@ -101,6 +127,8 @@ public final class OverlayController: NSObject {
         windows = Windows(showHUD: showHUD)
         super.init()
         windows.hud?.stop = { [weak self] in self?.onStop?() }
+        windows.hud?.onClick = { [weak self] in self?.onToggle?() }
+        windows.hud?.onCompose = { [weak self] in self?.onCompose?() }
         windows.hud?.onMove = { [weak self] in self?.placeCards() }
         windows.approvals.present = { [weak self] card in
             guard let self else { return }
@@ -144,7 +172,7 @@ public final class OverlayController: NSObject {
             canvas.setGlow(glow)
             return canvas
         }
-        defer { placeCards() }
+        defer { placeCards(); placeBoards(); placeCaption() }
         guard let hud = windows.hud else { return }
         let primary = layout.quartzToAppKit(layout.primary.frame)
         let visible = NSScreen.screens.first { $0.frame == primary }?.visibleFrame ?? primary
@@ -232,7 +260,125 @@ public final class OverlayController: NSObject {
         agentStep = nil
         ripples.removeAll()
         dismissToast(animated: false)
+        clearCaption()
         for canvas in windows.canvases { canvas.clearMarks() }
+    }
+
+    // MARK: Text board
+
+    public var boardIDs: [String] { boards.map(\.id) }
+
+    /// Write on screen. The same `id` updates that board in place; `anchor` (Quartz) puts it under a point,
+    /// otherwise boards stack at the top right of the screen. Hovering pauses the timer.
+    public func showBoard(id: String, title: String?, text: String, anchor: CGPoint? = nil,
+                          duration: TimeInterval = DS.Board.duration) {
+        let seconds = min(DS.Board.maxDuration, max(DS.Board.minDuration, duration.isFinite ? duration : DS.Board.duration))
+        let clock = ToastClock(duration: seconds, now: CACurrentMediaTime())
+        if let board = boards.first(where: { $0.id == id }) {
+            board.card.update(title: title, text: text)
+            board.anchor = anchor
+            board.clock = clock
+            schedule(board)
+        } else {
+            let board = Board(id: id, card: BoardCard(title: title, text: text), anchor: anchor, clock: clock)
+            board.card.onClose = { [weak self] in self?.removeBoard(id) }
+            board.card.onHover = { [weak self, weak board] inside in
+                guard let self, let board else { return }
+                if inside {
+                    board.timer?.cancel()
+                    board.clock.pause(at: CACurrentMediaTime())
+                } else if board.clock.resume(at: CACurrentMediaTime()) != nil {
+                    schedule(board)
+                }
+            }
+            boards.append(board)
+            while boards.count > DS.Board.maxBoards { removeBoard(boards[0].id) }
+            schedule(board)
+        }
+        placeBoards()
+    }
+
+    public func removeBoard(_ id: String) {
+        guard let index = boards.firstIndex(where: { $0.id == id }) else { return }
+        let board = boards.remove(at: index)
+        board.timer?.cancel()
+        board.card.onHover = nil
+        board.panel.dismiss(animated: true)
+        placeBoards()
+    }
+
+    public func clearBoards() {
+        for board in boards { board.timer?.cancel(); board.card.onHover = nil; board.panel.dismiss(animated: false) }
+        boards.removeAll()
+    }
+
+    private func schedule(_ board: Board) {
+        board.timer?.cancel()
+        let seconds = board.clock.remaining
+        board.timer = Task { [weak self, id = board.id] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            self?.removeBoard(id)
+        }
+    }
+
+    private func placeBoards() {
+        guard !boards.isEmpty else { return }
+        let layout = try? DisplayLayout.current()
+        let home = (windows.hud?.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? .zero
+        let margin = DS.Board.margin
+        // Stack free boards down the right edge; `present` puts each one below the previous.
+        var stack = CGRect(x: home.maxX - margin - DS.Board.width, y: home.maxY - margin + DS.Space.s,
+                           width: DS.Board.width, height: 0)
+        for board in boards {
+            let size = board.card.cardSize
+            if let anchor = board.anchor, let layout {
+                let p = layout.quartzToAppKit(anchor)
+                let screen = NSScreen.screens.first { $0.frame.contains(p) }?.visibleFrame ?? home
+                let below = CGRect(x: p.x - 1, y: p.y - DS.Space.xl, width: 2, height: 0)
+                board.panel.present(board.card, size: size, below: below, within: screen.insetBy(dx: margin, dy: margin))
+            } else {
+                board.panel.present(board.card, size: size, below: stack, within: home.insetBy(dx: margin, dy: margin))
+                stack = board.panel.frame
+            }
+        }
+    }
+
+    // MARK: Captions
+
+    /// Show what the assistant is saying. `final` keeps it a moment longer, then fades it.
+    public func showCaption(_ text: String, final: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { if final { clearCaption() }; return }
+        captionHide?.cancel()
+        let card = caption ?? CaptionCard()
+        caption = card
+        card.update(trimmed)
+        placeCaption()
+        guard final else { return }
+        let linger = DS.Caption.linger(for: trimmed)
+        captionHide = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(linger)) } catch { return }
+            self?.clearCaption()
+        }
+    }
+
+    public func clearCaption() {
+        captionHide?.cancel()
+        captionHide = nil
+        guard caption != nil else { return }
+        caption = nil
+        windows.captionPanel?.dismiss(animated: true)
+    }
+
+    private func placeCaption() {
+        guard let caption else { return }
+        let screen = (windows.hud?.screen ?? NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? .zero
+        let size = caption.cardSize
+        let panel = windows.captionPanel ?? PassivePanel()
+        windows.captionPanel = panel
+        let anchor = CGRect(x: screen.midX - 1, y: screen.minY + DS.Caption.bottomInset + size.height + DS.Space.s,
+                            width: 2, height: 0)
+        panel.present(caption, size: size, below: anchor, within: screen)
     }
 
     public func setActiveGlow(_ on: Bool) {
@@ -248,8 +394,21 @@ public final class OverlayController: NSObject {
 
     public func setAudioLevel(_ level: Float) { windows.hud?.setAudioLevel(level) }
 
+    /// Let screenshots and screen recordings include the overlays (default), or hide them (screen sharing in a meeting).
+    public static var visibleInScreenshots: Bool {
+        get { FloatingPanel.capturable }
+        set { FloatingPanel.capturable = newValue }
+    }
+
+    /// Shows a small captions mark in the pill while the assistant answers in text only.
+    public func setTextOnly(_ on: Bool) { windows.hud?.isTextOnly = on }
+
     public func requestApproval(_ r: ApprovalRequest) async -> Bool {
         await windows.approvals.request(r)
+    }
+
+    public func requestDecision(_ r: ApprovalRequest) async -> ApprovalDecision {
+        await windows.approvals.decide(r)
     }
 
     /// A notice that stays until clicked or dismissed: news the user may only see later, e.g. a delegated task
@@ -311,10 +470,46 @@ public final class OverlayController: NSObject {
         windows.toastPanel?.dismiss(animated: animated)
     }
 
+    // MARK: Composer
+
+    public var isComposing: Bool { composerOpen }
+
+    /// Open the typing box under the HUD and give it the keyboard. `speaks` sets the reply switch (the stored
+    /// choice; the draft is kept across openings). `onSubmit(text, speaks)` runs after the box has closed.
+    public func showComposer(speaks: Bool, onSubmit: @escaping (String, Bool) -> Void) {
+        let card = composer ?? ComposerCard(speaks: speaks)
+        card.speaks = speaks
+        composer = card
+        card.onSubmit = { [weak self] text, speaks in
+            self?.hideComposer()
+            onSubmit(text, speaks)
+        }
+        card.onCancel = { [weak self] in self?.hideComposer() }
+        card.onResize = { [weak self] in self?.placeCards() }
+        let panel = windows.composerPanel ?? ComposerPanel()
+        windows.composerPanel = panel
+        panel.onResignKey = { [weak self] in self?.hideComposer() }
+        composerOpen = true
+        placeCards()
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(card.editor)
+    }
+
+    public func hideComposer() {
+        guard composerOpen else { return }
+        composerOpen = false
+        windows.composerPanel?.dismiss(animated: true)
+        placeCards()
+    }
+
     private func placeCards() {
-        guard approval != nil || currentNotice != nil || currentToast != nil,
+        guard approval != nil || currentNotice != nil || currentToast != nil || composerOpen,
               let screen = (windows.hud?.screen ?? NSScreen.screens.first)?.visibleFrame else { return }
         var anchor = windows.hud?.frame ?? CGRect(x: screen.midX, y: screen.maxY, width: 0, height: 0)
+        if composerOpen, let composer, let panel = windows.composerPanel {
+            panel.present(composer, size: composer.cardSize, below: anchor, within: screen)
+            anchor = panel.frame
+        }
         if let approval {
             let panel = windows.approvalPanel ?? CardPanel()
             windows.approvalPanel = panel
@@ -354,6 +549,7 @@ public final class OverlayController: NSObject {
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         clear()
+        clearBoards()
         windows.close()
     }
 

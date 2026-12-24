@@ -80,9 +80,37 @@ final class RecorderScreen: ScreenCapturing {
         }
     }
     func stop() async { state.withLock { $0.stopped = true } }
-    func wipe() { state.withLock { $0.callback = nil; $0.frames.removeAll() } }
+    let feed = MediaStream<RawFrame>(capacity: 4)
+    func rawFrames() -> AsyncStream<RawFrame> { feed.stream() }
+    func wipe() {
+        state.withLock { $0.callback = nil; $0.frames.removeAll() }
+        feed.finish()
+    }
     func latestRaw() -> RawFrame? { state.withLock { $0.frames.values.first } }
     func latestRawFrames() -> [UInt32: RawFrame] { state.withLock { $0.frames } }
+}
+
+private final class RecorderWindows: WindowCaptureSource {
+    let requests = Mutex([pid_t]())
+    let level = Mutex<CGFloat?>(nil)
+    let frame = CGRect(x: 15, y: 20, width: 96, height: 80)
+    let gate = Mutex<(@Sendable () async -> Void)?>(nil)
+
+    func windows(pid: Int32) async throws -> [CaptureWindow] {
+        requests.withLock { $0.append(pid) }
+        guard let value = level.withLock({ $0 }) else { return [] }
+        return [CaptureWindow(pid: pid, bundleID: "editor", layer: 0, frame: frame, isOnScreen: true) {
+            [self] _ in
+            let wait = gate.withLock { $0 }
+            await wait?()
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: 96, height: 80, bitsPerComponent: 8,
+                                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                              bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            ctx.setFillColor(gray: value, alpha: 1)
+            ctx.fill(CGRect(origin: .zero, size: frame.size))
+            return try XCTUnwrap(ctx.makeImage())
+        }]
+    }
 }
 
 @MainActor
@@ -107,11 +135,26 @@ final class PreRollRecorderTests: XCTestCase {
     private let timeline = RecorderTimeline()
     private let workspace = NotificationCenter()
     private let displays = NotificationCenter()
+    private let shots = TestDisplays()
+    private let windows = RecorderWindows()
+    private var pid: pid_t? = 1_000_000
+    private let region = CGRect(x: 0, y: 0, width: 20, height: 20)
 
-    private func recorder(interval: Duration = .seconds(30)) -> PreRollRecorder {
-        let recorder = PreRollRecorder(excluding: ["private"], audio: mic, screen: screen, monitor: timeline)
+    private func recorder(interval: Duration = .seconds(30), audioRetry: Duration = .seconds(30)) -> PreRollRecorder {
+        let recorder = PreRollRecorder(excluding: ["private"], audio: mic, screen: screen, monitor: timeline,
+                                       audioRetryInterval: audioRetry, windowSource: windows, displaySource: shots,
+                                       frontmostPID: { self.pid },
+                                       layout: { [shots] in try shots.layout() })
         recorder.screenRecovery = ScreenRecoveryMonitor(workspace: workspace, displays: displays, interval: interval)
         return recorder
+    }
+
+    private func watch(_ recorder: PreRollRecorder) async throws -> Task<Void, Never> {
+        let stream = recorder.watchRegion(region)
+        let task = Task { for await _ in stream {} }
+        try await waitUntil { self.screen.state.withLock { !$0.starts.isEmpty } }
+        try await waitUntil { self.screen.state.withLock { !$0.fail } || recorder.screenError != nil }
+        return task
     }
 
     private func waitUntil(_ condition: () -> Bool) async throws {
@@ -131,6 +174,7 @@ final class PreRollRecorderTests: XCTestCase {
 
     func testWakePackAndActiveStreams() async throws {
         let recorder = recorder()
+        windows.level.withLock { $0 = 0 }
         try await recorder.start(mode: .standby)
         let timeout = Task {
             try await Task.sleep(for: .seconds(2))
@@ -141,30 +185,131 @@ final class PreRollRecorderTests: XCTestCase {
         var video = recorder.liveFrames().makeAsyncIterator()
         var voice = recorder.voiceEvents().makeAsyncIterator()
         XCTAssertEqual(timeline.denied, ["private"])
-        XCTAssertEqual(screen.state.withLock { $0.denied }, timeline.denied)
-        let send = try XCTUnwrap(screen.state.withLock { $0.callback })
-        send(try frame(5, age: 3))
-        send(try frame(70, age: 2))
-        send(try frame(71, age: 1))
+        await recorder.setLiveFPS(5)
+        XCTAssertTrue(windows.requests.withLock { $0.isEmpty })
+        XCTAssertTrue(screen.state.withLock { $0.starts.isEmpty })
+        pid = getpid()
         mic.send(1)
         mic.state.withLock { $0.voice }?(.speechStart)
         let speech = await voice.next()
         XCTAssertEqual(speech, .speechStart)
         let pack = await recorder.contextPack(wakeSource: .hotkey)
-        XCTAssertEqual(pack.frames.compactMap { $0.jpeg.first }, [71, 70, 5])
+        XCTAssertEqual(pack.frames.map(\.pixelWidth), [96])
+        XCTAssertEqual(windows.requests.withLock { $0 }, [1_000_000])
+        XCTAssertTrue(shots.requests.withLock { $0.isEmpty })
         XCTAssertEqual(pack.timeline.first?.detail, "speechStart")
         XCTAssertEqual(pack.preRollAudio?.count, 640)
         try await recorder.start(mode: .active)
         mic.send(2)
-        send(try frame(100))
+        windows.level.withLock { $0 = 1 }
+        await recorder.setLiveFPS(5)
         let chunk = await audio.next()
         let live = await video.next()
         XCTAssertEqual(chunk?.first, 2)
-        XCTAssertEqual(live?.frame.jpeg.first, 100)
-        XCTAssertEqual(live?.meta.layoutVersion, 22)
+        XCTAssertEqual(live?.gray, [UInt8](repeating: 255, count: 1024))
+        XCTAssertEqual(live?.meta.layoutVersion, try shots.layout().layoutVersion)
+        XCTAssertEqual(live?.meta.quartzRegion, windows.frame)
+        XCTAssertTrue(screen.state.withLock { $0.starts.isEmpty })
+        XCTAssertNil(recorder.latestRaw())
+        windows.level.withLock { $0 = 0 }
+        let fresh = await recorder.contextPack(wakeSource: .click)
+        XCTAssertEqual(fresh.frames.map(\.jpeg), pack.frames.map(\.jpeg))
         try await recorder.start(mode: .standby)
         XCTAssertEqual(mic.state.withLock { $0.modes }, [false, true, false])
-        XCTAssertEqual(recorder.recentFrames().count, 4)
+        XCTAssertTrue(recorder.recentFrames().isEmpty)
+        await recorder.stop()
+    }
+
+    func testLiveSuppressesUnchangedFramesAndStopsOnZeroOrStandby() async throws {
+        let recorder = recorder()
+        windows.level.withLock { $0 = 0 }
+        try await recorder.start(mode: .active)
+        let timeout = Task { try await Task.sleep(for: .seconds(4)); recorder.pause() }
+        defer { timeout.cancel(); recorder.pause() }
+        var video = recorder.liveFrames().makeAsyncIterator()
+        for standby in [false, true] {
+            windows.level.withLock { $0 = 0 }
+            await recorder.setLiveFPS(100)
+            let first = await video.next()
+            XCTAssertEqual(first?.gray.first, 0)
+            let count = windows.requests.withLock { $0.count }
+            try await waitUntil { self.windows.requests.withLock { $0.count >= count + 2 } }
+            XCTAssertEqual(recorder.recentFrames().count, 1)
+            windows.level.withLock { $0 = 1 }
+            let changed = await video.next()
+            XCTAssertEqual(changed?.gray.first, 255)
+            if standby {
+                try await recorder.start(mode: .standby)
+                await recorder.setLiveFPS(10)
+                try await recorder.start(mode: .active)
+            } else {
+                await recorder.setLiveFPS(0)
+            }
+            let stopped = windows.requests.withLock { $0.count }
+            try await Task.sleep(for: .milliseconds(160))
+            XCTAssertEqual(windows.requests.withLock { $0.count }, stopped)
+            XCTAssertTrue(recorder.recentFrames().isEmpty)
+        }
+        XCTAssertTrue(screen.state.withLock { $0.starts.isEmpty })
+    }
+
+    func testLockDuringWakeScreenshotDropsOldAudioAndImage() async throws {
+        let recorder = recorder()
+        windows.level.withLock { $0 = 1 }
+        let gate = AsyncStream<Void>.makeStream()
+        defer { gate.continuation.finish() }
+        windows.gate.withLock { $0 = { for await _ in gate.stream { break } } }
+        try await recorder.start(mode: .standby)
+        mic.send(1)
+        let pending = Task { await recorder.contextPack(wakeSource: .hotkey) }
+        try await waitUntil { !self.windows.requests.withLock { $0.isEmpty } }
+        timeline.pause?()
+        try await recorder.start(mode: .active)
+        gate.continuation.finish()
+        let pack = await pending.value
+        XCTAssertTrue(pack.frames.isEmpty)
+        XCTAssertNil(pack.preRollAudio)
+        XCTAssertTrue(shots.requests.withLock { $0.isEmpty })
+        await recorder.stop()
+    }
+
+    func testWatchersShareStreamUntilLastCancellation() async throws {
+        let recorder = recorder()
+        try await recorder.start(mode: .standby)
+        try await recorder.start(mode: .active)
+        var invalid = recorder.watchRegion(.zero).makeAsyncIterator()
+        let end = await invalid.next()
+        XCTAssertNil(end)
+        XCTAssertTrue(screen.state.withLock { $0.starts.isEmpty })
+        let first = try await watch(recorder)
+        let second = try await watch(recorder)
+        first.cancel()
+        await first.value
+        try await recorder.start(mode: .standby)
+        XCTAssertEqual(screen.state.withLock { $0.starts }, [true])
+        XCTAssertFalse(screen.state.withLock { $0.stopped })
+        XCTAssertEqual(screen.state.withLock { $0.denied }, ["private"])
+        second.cancel()
+        await second.value
+        try await waitUntil { self.screen.state.withLock { $0.stopped } }
+        workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        await recorder.stop()
+        XCTAssertEqual(screen.state.withLock { $0.starts }, [true])
+    }
+
+    func testWakeAndLiveUsePointerDisplayWhenWindowUnavailable() async throws {
+        let recorder = recorder()
+        shots.pointer.withLock { $0 = CGPoint(x: -50, y: 0) }
+        let raw = try shots.frames()
+        shots.snapshots.withLock { $0 = raw }
+        try await recorder.start(mode: .active)
+        let pack = await recorder.contextPack(wakeSource: .hotkey)
+        XCTAssertEqual(pack.frames.map(\.displayID), [2])
+        await recorder.setLiveFPS(1)
+        try await waitUntil { !recorder.recentFrames().isEmpty }
+        XCTAssertEqual(recorder.recentFrames().first?.meta.quartzRegion, shots.left)
+        XCTAssertEqual(shots.requests.withLock { $0 }, [[2], [2]])
+        XCTAssertTrue(screen.state.withLock { $0.starts.isEmpty })
         await recorder.stop()
     }
 
@@ -173,12 +318,13 @@ final class PreRollRecorderTests: XCTestCase {
         try await recorder.start(mode: .active)
         var audio = recorder.micStream().makeAsyncIterator()
         var video = recorder.liveFrames().makeAsyncIterator()
-        let oldScreen = try XCTUnwrap(screen.state.withLock { $0.callback })
+        windows.level.withLock { $0 = 0 }
+        await recorder.setLiveFPS(1)
+        try await waitUntil { !recorder.recentFrames().isEmpty }
         let oldVoice = try XCTUnwrap(mic.state.withLock { $0.voice })
         let oldEvent = try XCTUnwrap(timeline.event)
         let lock = try XCTUnwrap(timeline.pause)
         mic.send(3)
-        oldScreen(try frame(1))
         oldVoice(.speechStart)
         lock()
         XCTAssertEqual(recorder.mode, .off)
@@ -189,7 +335,7 @@ final class PreRollRecorderTests: XCTestCase {
         XCTAssertNil(a)
         XCTAssertNil(v)
         try await recorder.start(mode: .standby)
-        oldScreen(try frame(2))
+        windows.level.withLock { $0 = nil }
         oldVoice(.speechEnd)
         oldEvent(.init(kind: .windowTitle, at: Date(), detail: "stale"))
         lock()
@@ -205,6 +351,8 @@ final class PreRollRecorderTests: XCTestCase {
         let recorder = recorder()
         screen.state.withLock { $0.fail = true }
         try await recorder.start(mode: .standby)
+        let listener = try await watch(recorder)
+        defer { listener.cancel() }
         XCTAssertEqual(recorder.mode, .standby)
         XCTAssertNotNil(recorder.screenError)
         XCTAssertNotNil(timeline.event)
@@ -218,16 +366,6 @@ final class PreRollRecorderTests: XCTestCase {
         XCTAssertEqual(before.preRollAudio?.first, 3)
         XCTAssertTrue(before.frames.isEmpty)
         XCTAssertEqual(before.timeline.first?.detail, "speechStart")
-        for request in [VisionRequest.display(), .window(pid: 42)] {
-            do {
-                _ = try await recorder.shot(request)
-                XCTFail("Expected screenUnavailable")
-            } catch VisionError.screenUnavailable {}
-        }
-        var region = recorder.watchRegion(CGRect(x: 0, y: 0, width: 20, height: 20)).makeAsyncIterator()
-        let end = await region.next()
-        XCTAssertNil(end)
-
         try await recorder.start(mode: .active)
         XCTAssertEqual(recorder.mode, .active)
         XCTAssertNotNil(recorder.screenError)
@@ -235,19 +373,15 @@ final class PreRollRecorderTests: XCTestCase {
         mic.send(7)
         let chunk = await audio.next()
         XCTAssertEqual(chunk?.first, 7)
-        var video = recorder.liveFrames().makeAsyncIterator()
         screen.state.withLock { $0.fail = false }
         workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
         displays.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
         try await waitUntil { recorder.screenError == nil }
         XCTAssertEqual(screen.state.withLock { $0.starts }, [false, true])
         XCTAssertEqual(screen.state.withLock { $0.denied }, ["private"])
-        let send = try XCTUnwrap(screen.state.withLock { $0.callback })
-        send(try frame(8))
-        let live = await video.next()
-        XCTAssertEqual(live?.frame.jpeg.first, 8)
+        windows.level.withLock { $0 = 1 }
         let after = await recorder.contextPack(wakeSource: .hotkey)
-        XCTAssertEqual(after.frames.first?.jpeg.first, 8)
+        XCTAssertEqual(after.frames.first?.pixelWidth, 96)
         XCTAssertEqual(after.preRollAudio?.count, 1280)
         XCTAssertEqual(mic.state.withLock { $0.modes }, [false, true])
         await recorder.stop()
@@ -256,6 +390,8 @@ final class PreRollRecorderTests: XCTestCase {
     func testDisplaySleepAndRuntimeFailureDiscardOnlyVideoAndFenceLateCallbacks() async throws {
         let recorder = recorder()
         try await recorder.start(mode: .standby)
+        let listener = try await watch(recorder)
+        defer { listener.cancel() }
         let old = try XCTUnwrap(screen.state.withLock { $0.callback })
         let failure = try XCTUnwrap(screen.state.withLock { $0.failure })
         old(try frame(1))
@@ -286,6 +422,8 @@ final class PreRollRecorderTests: XCTestCase {
     func testFPSFailureRecoversOnTimerWithoutRestartingAudio() async throws {
         let recorder = recorder(interval: .milliseconds(30))
         try await recorder.start(mode: .standby)
+        let listener = try await watch(recorder)
+        defer { listener.cancel() }
         screen.state.withLock { $0.failModeChange = true }
         try await recorder.start(mode: .active)
         XCTAssertEqual(recorder.mode, .active)
@@ -301,6 +439,8 @@ final class PreRollRecorderTests: XCTestCase {
         screen.state.withLock { $0.fail = true }
         for pause in [true, false] {
             try await recorder.start(mode: .standby)
+            let listener = try await watch(recorder)
+            defer { listener.cancel() }
             XCTAssertNotNil(recorder.screenError)
             if pause { recorder.pause() } else { try await recorder.start(mode: .off) }
             let count = screen.state.withLock { $0.starts.count }
@@ -316,6 +456,8 @@ final class PreRollRecorderTests: XCTestCase {
         let recorder = recorder()
         screen.state.withLock { $0.fail = true }
         try await recorder.start(mode: .standby)
+        let listener = try await watch(recorder)
+        defer { listener.cancel() }
         let gate = AsyncStream<Void>.makeStream()
         defer { gate.continuation.finish() }
         screen.state.withLock {
@@ -336,6 +478,8 @@ final class PreRollRecorderTests: XCTestCase {
         let recorder = recorder()
         screen.state.withLock { $0.fail = true }
         try await recorder.start(mode: .standby)
+        let listener = try await watch(recorder)
+        defer { listener.cancel() }
         let gate = AsyncStream<Void>.makeStream()
         defer { gate.continuation.finish() }
         screen.state.withLock {
@@ -358,7 +502,7 @@ final class PreRollRecorderTests: XCTestCase {
         await Task.yield()
         XCTAssertNil(recorder.screenError)
         XCTAssertTrue(recorder.recentFrames().isEmpty)
-        XCTAssertEqual(screen.state.withLock { $0.starts }, [false, false, true])
+        XCTAssertEqual(screen.state.withLock { $0.starts }, [false, false])
         await recorder.stop()
     }
 
@@ -370,7 +514,7 @@ final class PreRollRecorderTests: XCTestCase {
             _ = try await recorder.shot(.display())
             XCTFail("Expected screenUnavailable")
         } catch VisionError.screenUnavailable {}
-        XCTAssertTrue(recorder.screenError is GeometryError)
+        XCTAssertNil(recorder.screenError)
         XCTAssertEqual(recorder.mode, .standby)
         mic.send(5)
         let pack = await recorder.contextPack(wakeSource: .hotkey)
@@ -380,16 +524,14 @@ final class PreRollRecorderTests: XCTestCase {
     }
 
     func testAudioFailureKeepsFramesAndPauseOrOffCancelsRetry() async throws {
-        let recorder = PreRollRecorder(audio: mic, screen: screen, monitor: timeline,
-                                       audioRetryInterval: .milliseconds(40))
+        let recorder = recorder(audioRetry: .milliseconds(40))
+        windows.level.withLock { $0 = 1 }
         for pause in [true, false] {
             mic.state.withLock { $0.fail = true }
             try await recorder.start(mode: .standby)
             XCTAssertTrue(recorder.audioError is RecorderAudio.Failure)
-            let send = try XCTUnwrap(screen.state.withLock { $0.callback })
-            send(try frame(3))
             let pack = await recorder.contextPack(wakeSource: .hotkey)
-            XCTAssertEqual(pack.frames.first?.jpeg.first, 3)
+            XCTAssertEqual(pack.frames.first?.pixelWidth, 96)
             XCTAssertNil(pack.preRollAudio)
             if pause { recorder.pause() } else { try await recorder.start(mode: .off) }
             try await Task.sleep(for: .milliseconds(100))
@@ -398,18 +540,17 @@ final class PreRollRecorderTests: XCTestCase {
         }
     }
 
-    func testFailureOfBothSourcesRollsBackMonitorAndDoesNotRetry() async throws {
-        let recorder = recorder()
-        mic.state.withLock { $0.fail = true }
+    func testLastWatchCancelledDuringOutageCancelsRetries() async throws {
+        let recorder = recorder(interval: .milliseconds(50))
         screen.state.withLock { $0.fail = true }
-        do {
-            try await recorder.start(mode: .active)
-            XCTFail("Expected startup failure")
-        } catch RecorderAudio.Failure.missingMicrophone {}
-        XCTAssertEqual(recorder.mode, .off)
-        XCTAssertNil(timeline.event)
-        XCTAssertNil(mic.state.withLock { $0.data })
-        XCTAssertTrue(screen.state.withLock { $0.stopped })
+        try await recorder.start(mode: .active)
+        let listener = try await watch(recorder)
+        listener.cancel()
+        await listener.value
+        try await waitUntil { recorder.screenError == nil }
+        workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        try await Task.sleep(for: .milliseconds(110))
         XCTAssertEqual(screen.state.withLock { $0.starts }, [true])
+        await recorder.stop()
     }
 }

@@ -35,7 +35,7 @@ public actor TaskHub {
     private var executorOrder: [String] = []
     private var tasks: [TaskID: TaskSnapshot] = [:]
     private var runners: [TaskID: Task<Void, Never>] = [:]
-    private var confirmations: [TaskID: CheckedContinuation<Bool, Never>] = [:]
+    private var confirmations: [TaskID: CheckedContinuation<ConfirmDecision, Never>] = [:]
     private let watcher: (any TriggerWatcher)?
     private let store: (any WaitingTaskStore)?
     private var restored = false
@@ -249,12 +249,13 @@ public actor TaskHub {
                 case .progress(let text):
                     update(id) { $0.lastProgress = text }
                     events.yield(.progress(id, text))
-                case .needsConfirmation(let prompt):
+                case .needsConfirmation(let prompt, let allowAlways):
                     update(id) { $0.state = .waitingConfirmation(prompt: prompt) }
-                    events.yield(.needsConfirmation(id, prompt: prompt))
-                    let ok = await withCheckedContinuation { cont in confirmations[id] = cont }
-                    try await executor.resolveConfirmation(id, approved: ok)
-                    if !ok {
+                    events.yield(.needsConfirmation(id, prompt: prompt, allowAlways: allowAlways))
+                    var decision = await withCheckedContinuation { cont in confirmations[id] = cont }
+                    if decision == .always, !allowAlways { decision = .once }
+                    try await executor.resolveConfirmation(id, decision: decision)
+                    if decision == .deny {
                         update(id) { $0.state = .cancelled }
                         return
                     }
@@ -290,7 +291,7 @@ public actor TaskHub {
             persistRemoval(id)
         }
         runners[id]?.cancel()
-        if let cont = confirmations.removeValue(forKey: id) { cont.resume(returning: false) }
+        if let cont = confirmations.removeValue(forKey: id) { cont.resume(returning: .deny) }
         update(id) { $0.state = .cancelled }
         switch snap.state {
         case .running, .waitingConfirmation: return executors[snap.executorID]
@@ -316,8 +317,12 @@ public actor TaskHub {
     }
 
     public func confirm(_ id: TaskID, approved: Bool) throws {
+        try confirm(id, decision: approved ? .once : .deny)
+    }
+
+    public func confirm(_ id: TaskID, decision: ConfirmDecision) throws {
         guard let cont = confirmations.removeValue(forKey: id) else { throw TaskHubError.notAwaitingConfirmation(id) }
-        cont.resume(returning: approved)
+        cont.resume(returning: decision)
     }
 
     // MARK: Queries

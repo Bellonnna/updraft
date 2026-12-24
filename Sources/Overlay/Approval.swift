@@ -2,6 +2,10 @@ import AppKit
 import DesignSystem
 import QuartzCore
 
+/// What the user chose. `always` exists only when the requester offers to remember the answer itself
+/// (Codex per-app approvals); Updraft never turns a one-time answer into a standing one on its own.
+public enum ApprovalDecision: Sendable, Equatable { case deny, once, always }
+
 public struct ApprovalRequest: Sendable {
     public enum Risk: Sendable { case normal, high }
     public let title: String
@@ -10,9 +14,12 @@ public struct ApprovalRequest: Sendable {
     public let targets: [String]
     public let risk: Risk
     public let timeout: TimeInterval
+    /// Show a third button, 始终允许, for requesters that can remember the approval themselves.
+    public let offersAlways: Bool
 
     public init(title: String, detail: String, source: String, targets: [String] = [],
-                risk: Risk = .normal, timeout: TimeInterval = DS.Approval.timeout) {
+                risk: Risk = .normal, timeout: TimeInterval = DS.Approval.timeout, offersAlways: Bool = false) {
+        self.offersAlways = offersAlways
         self.title = title
         self.detail = detail
         self.source = source
@@ -55,11 +62,12 @@ final class ApprovalButton: HoverButton {
     private var feedback: Task<Void, Never>?
     var clicked: (() -> Void)?
 
-    init(allow: Bool, high: Bool) {
-        primary = allow
+    /// `label` overrides the title for the secondary 始终允许 button (styled like 拒绝, held like 允许 when high).
+    init(allow: Bool, high: Bool, label: String? = nil) {
+        primary = allow && label == nil
         hold = allow && high
         super.init(frame: .zero)
-        title = allow ? "允许" : "拒绝"
+        title = label ?? (allow ? "允许" : "拒绝")
         bezelStyle = .rounded
         font = DS.Font.headline
         setButtonType(.momentaryPushIn)
@@ -71,14 +79,14 @@ final class ApprovalButton: HoverButton {
         wantsLayer = true
         layer?.cornerRadius = DS.Radius.control
         layer?.cornerCurve = .continuous
-        let textColor = allow ? (high ? DS.Color.white : DS.Color.onInk) : DS.Color.textPrimary
+        let textColor = primary ? (high ? DS.Color.white : DS.Color.onInk) : DS.Color.textPrimary
         attributedTitle = NSAttributedString(string: title,
             attributes: [.font: DS.Font.headline, .foregroundColor: textColor])
         heightAnchor.constraint(equalToConstant: DS.Space.xxl).isActive = true
         updateHover(false)
         widthAnchor.constraint(equalToConstant: DS.Space.xxxl * 2 + DS.Space.s).isActive = true
         if hold {
-            ring.strokeColor = DS.Color.white.cgColor
+            ring.strokeColor = (primary ? DS.Color.white : DS.Color.textPrimary).cgColor
             ring.fillColor = DS.Color.clear.cgColor
             ring.lineWidth = DS.Space.xxs
             ring.lineCap = .round
@@ -185,7 +193,7 @@ final class ApprovalButton: HoverButton {
 
 @MainActor
 final class ApprovalCard: MaterialCard {
-    fileprivate var answer: ((Bool) -> Void)?
+    var answer: ((ApprovalDecision) -> Void)?
     var onResize: (() -> Void)?
     private let column = NSStackView()
     private let counter = NSTextField(labelWithString: "")
@@ -296,8 +304,17 @@ final class ApprovalCard: MaterialCard {
 
         let deny = ApprovalButton(allow: false, high: high)
         let allow = ApprovalButton(allow: true, high: high)
-        deny.clicked = { [weak self] in self?.answer?(false) }
-        allow.clicked = { [weak self] in self?.answer?(true) }
+        deny.clicked = { [weak self] in self?.answer?(.deny) }
+        allow.clicked = { [weak self] in self?.answer?(.once) }
+        var buttons: [NSView] = [deny, allow]
+        if r.offersAlways {
+            let always = ApprovalButton(allow: true, high: high, label: "始终允许")
+            always.clicked = { [weak self] in self?.answer?(.always) }
+            buttons = [deny, always, allow]
+            allow.title = "仅这次"
+            allow.attributedTitle = NSAttributedString(string: "仅这次", attributes: [.font: DS.Font.headline,
+                .foregroundColor: high ? DS.Color.white : DS.Color.onInk])
+        }
         let hint = NSTextField(labelWithString: "按住 \(Int(DS.Approval.hold)) 秒允许")
         hint.font = DS.Font.caption
         hint.textColor = DS.Color.textSecondary
@@ -305,7 +322,8 @@ final class ApprovalCard: MaterialCard {
         counter.font = DS.Font.mono
         counter.textColor = DS.Color.textSecondary
         counter.isHidden = true
-        _ = row([hint, counter, NSView(), deny, allow])
+        if r.offersAlways { hint.stringValue = "按住允许" }   // three buttons need the row's width
+        _ = row([hint, counter, NSView()] + buttons)
     }
 
     required init?(coder: NSCoder) { fatalError("Programmatic approval") }
@@ -330,7 +348,7 @@ final class ApprovalQueue {
         let id: UUID
         let request: ApprovalRequest
         let deadline: ContinuousClock.Instant
-        let reply: CheckedContinuation<Bool, Never>
+        let reply: CheckedContinuation<ApprovalDecision, Never>
     }
     private var tickets: [Ticket] = []
     private var displayed: UUID?
@@ -341,25 +359,29 @@ final class ApprovalQueue {
     var current: ApprovalRequest? { tickets.first?.request }
     var count: Int { tickets.count }
 
-    func request(_ request: ApprovalRequest) async -> Bool {
+    func request(_ request: ApprovalRequest) async -> Bool { await decide(request) != .deny }
+
+    func decide(_ request: ApprovalRequest) async -> ApprovalDecision {
         guard !closed, !Task.isCancelled, request.timeout.isFinite,
-              request.timeout > 0, request.timeout < Double(Int64.max) else { return false }
+              request.timeout > 0, request.timeout < Double(Int64.max) else { return .deny }
         let id = UUID()
-        let allowed = await withTaskCancellationHandler {
+        let decision = await withTaskCancellationHandler {
             await withCheckedContinuation { reply in
                 tickets.append(Ticket(id: id, request: request, deadline: .now + .seconds(request.timeout), reply: reply))
                 refresh()
             }
         } onCancel: {
-            Task { @MainActor [weak self] in self?.remove(id, allow: false) }
+            Task { @MainActor [weak self] in self?.remove(id, decision: .deny) }
         }
-        return allowed && !Task.isCancelled
+        return Task.isCancelled ? .deny : decision
     }
 
-    private func remove(_ id: UUID, allow: Bool) {
+    private func remove(_ id: UUID, decision: ApprovalDecision) {
         guard let index = tickets.firstIndex(where: { $0.id == id }) else { return }
         let ticket = tickets.remove(at: index)
-        ticket.reply.resume(returning: allow && index == 0 && displayed == id && .now < ticket.deadline)
+        // Only the card on screen, answered in time, counts; anything else is a refusal.
+        let valid = index == 0 && displayed == id && .now < ticket.deadline
+        ticket.reply.resume(returning: valid ? decision : .deny)
         refresh()
     }
 
@@ -369,7 +391,7 @@ final class ApprovalQueue {
         let now = ContinuousClock.now
         tickets.removeAll { ticket in
             guard ticket.deadline <= now else { return false }
-            ticket.reply.resume(returning: false)
+            ticket.reply.resume(returning: .deny)
             return true
         }
         if displayed != tickets.first?.id {
@@ -378,7 +400,7 @@ final class ApprovalQueue {
             if let first = tickets.first, present != nil {
                 let id = first.id
                 card = ApprovalCard(first.request)
-                card?.answer = { [weak self] allowed in self?.remove(id, allow: allowed) }
+                card?.answer = { [weak self] decision in self?.remove(id, decision: decision) }
             } else {
                 card = nil
             }
@@ -404,7 +426,7 @@ final class ApprovalQueue {
     func close() {
         closed = true
         timer?.cancel()
-        for ticket in tickets { ticket.reply.resume(returning: false) }
+        for ticket in tickets { ticket.reply.resume(returning: .deny) }
         tickets.removeAll()
         displayed = nil
         card?.answer = nil

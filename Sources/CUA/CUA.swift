@@ -133,7 +133,7 @@ public struct AppState: Codable, Sendable {
     public let truncated: Bool
     public internal(set) var webContentUnavailable: String?
     // Live observations for this read only, not durable window properties.
-    var isWindowThumbnail = false
+    public internal(set) var isWindowThumbnail = false
     var isBackgroundWebProcess = false
     var isWebProcess = false
     var isWebWindowHidden = false

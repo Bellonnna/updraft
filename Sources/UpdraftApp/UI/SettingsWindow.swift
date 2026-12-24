@@ -1,5 +1,7 @@
 import AppKit
 import AVFoundation
+import Capture
+import Overlay
 import DesignSystem
 import Executors
 import ServiceManagement
@@ -101,6 +103,8 @@ final class SettingsModel {
 
     // Voice
     var echoMode: EchoMode { didSet { EchoMode.current = echoMode; markRestart() } }
+    /// Bluetooth headset: record with the Mac's mic so the headset keeps full-quality playback.
+    var avoidBluetoothMic: Bool { didSet { MicrophoneChoice.avoidsBluetooth = avoidBluetoothMic; markRestart() } }
     var voiceID: String { didSet { d.set(voiceID, forKey: "voiceIdentifier"); markRestart() } }
     private(set) var outputRoute = ""
 
@@ -115,6 +119,18 @@ final class SettingsModel {
     var loginError: String?
     /// Soft chime when a delegated task's result card appears (never during calls).
     var noticeSound: Bool { didSet { d.set(noticeSound, forKey: "noticeSound"); markRestart() } }
+    /// Applies at once: the overlay windows switch their sharing type.
+    var overlayInScreenshots: Bool { didSet { OverlayController.visibleInScreenshots = overlayInScreenshots } }
+    /// voice / captions / text. Applies at once (the app listens for the notification).
+    var replyStyle: String {
+        didSet {
+            d.set(replyStyle, forKey: "replyStyle")
+            NotificationCenter.default.post(name: Notification.Name("dev.updraft.replyStyleChanged"), object: nil)
+        }
+    }
+
+    /// text / captions: how typed questions are answered (the typing box's switch writes the same key).
+    var typedReplyStyle: String { didSet { d.set(typedReplyStyle, forKey: "typedReplyStyle") } }
 
     // Permissions
     private(set) var permissions: [Permissions.Item] = []
@@ -139,9 +155,13 @@ final class SettingsModel {
         customACPCommand = d.string(forKey: "customACPCommand") ?? ""
         subscriptionModel = d.string(forKey: "subscriptionModel") ?? "gpt-6-luna"
         echoMode = EchoMode.current
+        avoidBluetoothMic = MicrophoneChoice.avoidsBluetooth
         voiceID = d.string(forKey: "voiceIdentifier") ?? ""
         launchAtLogin = SMAppService.mainApp.status == .enabled
         noticeSound = d.object(forKey: "noticeSound") as? Bool ?? true
+        replyStyle = d.string(forKey: "replyStyle") ?? "captions"
+        typedReplyStyle = d.string(forKey: "typedReplyStyle") ?? "text"
+        overlayInScreenshots = d.object(forKey: "overlayInScreenshots") as? Bool ?? true
         // Nothing chosen yet: show what the app will actually use (first ready, full duplex first).
         if provider.isEmpty { provider = providerChoices.first(where: \.ready)?.id ?? "subscription" }
         refresh()
@@ -204,18 +224,21 @@ final class SettingsModel {
         let id: String, title: String, subtitle: String, symbol: String, ready: Bool, status: String
         /// Full duplex: the model hears and speaks itself (interruptible, natural voice). Otherwise a cascade through
         /// Apple's on-device recognition and speech, which is noticeably weaker.
-        var duplex: Bool { ["gptlive", "moss", "openai"].contains(id) }
+        var duplex: Bool { ["gptlive", "gemini", "moss", "openai"].contains(id) }
     }
 
     var providerChoices: [ProviderChoice] {
         let codex = CodexAppServerExecutor.resolvePath() != nil
         let apiReady = URL(string: baseURL)?.scheme != nil && !modelName.isEmpty
         let moss = Keychain.secret("moss-live", env: "MOSS_API_KEY") != nil
+        let gemini = Keychain.secret("gemini", env: "GEMINI_API_KEY") != nil
         let openai = Keychain.secret("openai", env: "OPENAI_API_KEY") != nil
         let realtime = openai || Keychain.secret("realtime", env: "REALTIME_API_KEY") != nil
         return [
             .init(id: "gptlive", title: "GPT-Live", subtitle: "OpenAI 全双工语音，后台模型替它看屏幕和动手",
                   symbol: "waveform.badge.mic", ready: openai, status: openai ? "已配置" : "需要 OpenAI Key"),
+            .init(id: "gemini", title: "Gemini Live", subtitle: "Google 全双工语音，自己看屏幕（每秒 1 帧）",
+                  symbol: "sparkles", ready: gemini, status: gemini ? "已配置" : "需要 Gemini Key"),
             .init(id: "moss", title: "MOSS-Live", subtitle: "全双工语音，自带看屏幕，价格最低",
                   symbol: "waveform.circle", ready: moss, status: moss ? "已配置" : "需要 Key"),
             .init(id: "openai", title: "OpenAI Realtime", subtitle: "gpt-realtime，也可以走 OpenRouter",
@@ -328,10 +351,35 @@ private struct GeneralPane: View {
                         KeyCap("⌃"); KeyCap("⌥"); KeyCap("Space")
                     }
                 }
+                LabeledContent("打字提问") {
+                    HStack(spacing: DS.Space.xs) {
+                        KeyCap("⌃"); KeyCap("⌥"); KeyCap("↩")
+                    }
+                }
                 LabeledContent("唤醒词") { Text("updraft、小伞、伞兵").foregroundStyle(.secondary) }
                 LabeledContent("紧急停止") {
                     HStack(spacing: DS.Space.xs) { KeyCap("esc"); Text("连按两次").font(.dsCaption).foregroundStyle(.secondary) }
                 }
+            }
+            Section {
+                Picker("回答方式", selection: $model.replyStyle) {
+                    Text("只说话").tag("voice")
+                    Text("说话＋字幕").tag("captions")
+                    Text("只显示文字").tag("text")
+                }
+                Text("字幕显示在屏幕底部。「只显示文字」时助手不出声，适合开会或在公共场合；也可以直接跟它说「别出声」。")
+                    .font(.dsCaption).foregroundStyle(.secondary)
+                Picker("打字提问时", selection: $model.typedReplyStyle) {
+                    Text("只显示文字").tag("text")
+                    Text("说话＋文字").tag("captions")
+                }
+                Text("不方便说话时按 ⌃⌥↩ 或点悬浮条上的键盘打字。打字期间不会把麦克风发给模型；想改回说话，按 ⌃⌥Space。")
+                    .font(.dsCaption).foregroundStyle(.secondary)
+                Toggle("截图和录屏时显示浮层", isOn: $model.overlayInScreenshots)
+                Text("关掉后，状态球、标注、卡片和字幕不会出现在截图、录屏和屏幕共享里。Updraft 自己看屏幕时始终看不到它们。")
+                    .font(.dsCaption).foregroundStyle(.secondary)
+            } header: {
+                Text("回答")
             }
             Section {
                 Toggle("完成时轻声提示", isOn: $model.noticeSound)
@@ -447,6 +495,7 @@ private struct ModelPane: View {
     @Environment(SettingsModel.self) private var model
     @State private var apiKey = ""
     @State private var mossKey = ""
+    @State private var geminiKey = ""
     @State private var openAIKey = ""
     @State private var realtimeKey = ""
 
@@ -492,6 +541,14 @@ private struct ModelPane: View {
                 }
             case "moss":
                 Section("MOSS-Live") { KeyField(title: "API Key", account: "moss-live", text: $mossKey) }
+            case "gemini":
+                Section {
+                    KeyField(title: "Gemini API Key", account: "gemini", text: $geminiKey)
+                } header: {
+                    Text("Gemini Live")
+                } footer: {
+                    FooterNote("模型 gemini-live-1；屏幕以每秒 1 帧发给模型。免费额度每天约 20 个会话")
+                }
             case "gptlive":
                 Section {
                     KeyField(title: "OpenAI Key", account: "openai", text: $openAIKey)
@@ -618,6 +675,13 @@ private struct VoicePane: View {
                 Text("外放")
             } footer: {
                 FooterNote("外放时，回声消除能把 Updraft 自己的声音压低约 25 dB，避免它被自己打断。戴耳机时不需要")
+            }
+            Section {
+                Toggle("戴蓝牙耳机时用 Mac 的麦克风", isOn: $model.avoidBluetoothMic)
+            } header: {
+                Text("耳机")
+            } footer: {
+                FooterNote("一旦打开蓝牙耳机的麦克风，耳机会切到通话模式，所有声音都会变差。打开这一项后，Updraft 改用 Mac 自带的（或 USB）麦克风收音，耳机只用来听，音质不受影响。连上或拔掉耳机时会自动重新选择")
             }
             RestartFooter()
         }

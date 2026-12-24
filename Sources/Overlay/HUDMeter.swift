@@ -147,7 +147,7 @@ final class HUDIndicator: NSView {
         case .standby: DS.Color.Status.standby
         case .thinking: DS.Color.Status.thinking
         case .acting: DS.Color.Status.acting
-        case .listening: DS.Color.Status.listening
+        case .listening, .typing: DS.Color.Status.listening
         case .speaking: DS.Color.Status.speaking
         }
         color.setFill()

@@ -33,6 +33,10 @@ public enum DS {
         public static var callout: NSFont { NSFont.systemFont(ofSize: 12, weight: .regular) }
         public static var caption: NSFont { NSFont.systemFont(ofSize: 11, weight: .regular) }
         public static var mono: NSFont { NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium) }
+        /// Commands and paths on the text board.
+        public static var code: NSFont { NSFont.monospacedSystemFont(ofSize: 12, weight: .regular) }
+        /// Live captions of what the assistant says.
+        public static var subtitle: NSFont { NSFont.systemFont(ofSize: 15, weight: .medium) }
     }
 
     // MARK: Color (semantic, light/dark aware)
@@ -192,6 +196,39 @@ public enum DS {
         public static let topInset: CGFloat = 8
         public static let dot: CGFloat = 8
         public static let stopButton: CGFloat = 24
+        /// The Updraft mark at the start of the pill (alone when collapsed).
+        public static let glyph: CGFloat = 16
+    }
+
+    /// Text board: what the assistant writes on screen (steps, commands, numbers) instead of reading it out.
+    public enum Board {
+        public static let width: CGFloat = 340
+        public static let maxLines = 18
+        public static let maxBoards = 3
+        public static let maxCharacters = 1500
+        /// Default time on screen; hovering pauses it.
+        public static let duration: TimeInterval = 90
+        public static let minDuration: TimeInterval = 5
+        public static let maxDuration: TimeInterval = 600
+        public static let margin: CGFloat = 16
+        public static let button: CGFloat = 20
+    }
+
+    /// Typing instead of talking: the box under the HUD.
+    public enum Composer {
+        public static let width: CGFloat = 420
+        /// The editor grows with the text up to this many lines, then scrolls.
+        public static let maxLines = 6
+        public static let maxCharacters = 4000
+    }
+
+    /// Live captions at the bottom of the screen.
+    public enum Caption {
+        public static let maxWidth: CGFloat = 640
+        public static let lines = 2
+        /// After the assistant finishes: 2 s + 1 s per 15 characters, capped at 6 s.
+        public static func linger(for text: String) -> TimeInterval { min(6, 2 + Double(text.count) / 15) }
+        public static let bottomInset: CGFloat = 72
     }
 
     public enum Approval {

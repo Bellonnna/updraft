@@ -31,6 +31,11 @@ final class FakeExecutor: Executor, @unchecked Sendable {
     }
     func steer(_ taskID: TaskID, _ message: String) async throws { steered.append(message) }
     func cancel(_ taskID: TaskID) async { cancelled.append(taskID) }
+    private(set) var decisions: [ConfirmDecision] = []
+    func resolveConfirmation(_ taskID: TaskID, decision: ConfirmDecision) async throws {
+        decisions.append(decision)
+        try await resolveConfirmation(taskID, approved: decision != .deny)
+    }
 }
 
 func waitFor(_ timeout: TimeInterval = 2, _ cond: @escaping () async -> Bool) async -> Bool {
@@ -75,6 +80,23 @@ final class TaskHubTests: XCTestCase {
         a.available = false
         do { _ = try await hub.delegate(TaskSpec(goal: "y")); XCTFail("expected throw") }
         catch { XCTAssertEqual(error as? TaskHubError, .noExecutorAvailable("any")) }
+    }
+
+    func testAlwaysReachesTheExecutorOnlyWhenOffered() async throws {
+        let hub = TaskHub()
+        let ex = FakeExecutor(id: "f", script: [.needsConfirmation(prompt: "用 Chrome？", allowAlways: true),
+                                               .needsConfirmation(prompt: "发送吗？"), .done(summary: "ok")])
+        await hub.register(ex)
+        let id = try await hub.delegate(TaskSpec(goal: "go"))
+        var ok = await waitFor { await hub.snapshot(id)?.state == .waitingConfirmation(prompt: "用 Chrome？") }
+        XCTAssertTrue(ok)
+        try await hub.confirm(id, decision: .always)
+        ok = await waitFor { await hub.snapshot(id)?.state == .waitingConfirmation(prompt: "发送吗？") }
+        XCTAssertTrue(ok)
+        try await hub.confirm(id, decision: .always)   // not offered → downgraded to once
+        ok = await waitFor { await hub.snapshot(id)?.state == .succeeded(summary: "ok") }
+        XCTAssertTrue(ok)
+        XCTAssertEqual(ex.decisions, [.always, .once])
     }
 
     func testConfirmationApproveAndReject() async throws {

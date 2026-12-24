@@ -7,12 +7,21 @@ import UpdraftCore
 import XCTest
 @testable import Capture
 
-private final class TestDisplays: Sendable {
+final class TestDisplays: DisplayCaptureSource {
     let pointer = Mutex(CGPoint(x: 20, y: 30))
+    let snapshots = Mutex([UInt32: RawFrame]())
+    let requests = Mutex([[UInt32]]())
     let fence = DisplayFrameFence()
     let left = CGRect(x: -640, y: -80, width: 640, height: 360)
     let main = CGRect(x: 0, y: 0, width: 640, height: 400)
     let below = CGRect(x: 0, y: 400, width: 200, height: 400)
+
+    func capture(_ displays: [DisplayInfo], excluding: Set<String>) async throws -> [UInt32: RawFrame] {
+        XCTAssertEqual(excluding, ["private"])
+        let ids = displays.map(\.displayID)
+        requests.withLock { $0.append(ids) }
+        return snapshots.withLock { $0.filter { ids.contains($0.key) } }
+    }
 
     func layout() throws -> DisplayLayout {
         try DisplayLayout(primaryID: 1, screens: [(1, main, 2), (2, left, 1), (3, below, 1)],
@@ -61,7 +70,7 @@ final class VisionShotTests: XCTestCase {
                                 axSizes: [CGWindowID: CGSize] = [:]) async throws -> PreRollRecorder {
         let source = FakeWindowSource(candidates: windows, preferred: preferred, axSizes: axSizes)
         let recorder = PreRollRecorder(excluding: ["private"], audio: RecorderAudio(), screen: screen,
-                                       monitor: RecorderTimeline(), windowSource: source,
+                                       monitor: RecorderTimeline(), windowSource: source, displaySource: displays,
                                        layout: { [displays] in try displays.layout() })
         try await recorder.start(mode: .standby)
         return recorder
@@ -86,6 +95,7 @@ final class VisionShotTests: XCTestCase {
         defer { recorder.pause() }
         for id: CGWindowID in 1...5 {
             let shot = try await recorder.shot(.window(pid: pid, windowID: id))
+            XCTAssertEqual(shot.gray.count, 32 * 32)
             XCTAssertEqual(shot.axSize, sizes[id])
             XCTAssertEqual(shot.scSize, sc)
             XCTAssertEqual(shot.pixelSize, CGSize(width: 106, height: 216))
@@ -187,11 +197,45 @@ final class VisionShotTests: XCTestCase {
 
     private func start() async throws -> PreRollRecorder {
         let frames = try displays.frames()
-        screen.state.withLock { $0.frames = frames }
-        let recorder = PreRollRecorder(audio: RecorderAudio(), screen: screen, monitor: RecorderTimeline(),
+        displays.snapshots.withLock { $0 = frames }
+        let recorder = PreRollRecorder(excluding: ["private"], audio: RecorderAudio(), screen: screen,
+                                       monitor: RecorderTimeline(), displaySource: displays,
                                        layout: { [displays] in try displays.layout() })
         try await recorder.start(mode: .standby)
         return recorder
+    }
+
+    func testDisplayWithoutStreamCapturesOnlyRequestedDisplayAndSamplesRenderedPixels() async throws {
+        let recorder = try await start()
+        let shot = try await recorder.shot(.display(containing: CGPoint(x: -60, y: 0)))
+        XCTAssertEqual(displays.requests.withLock { $0 }, [[2]])
+        XCTAssertTrue(screen.state.withLock { $0.starts.isEmpty })
+        let raw = try XCTUnwrap(displays.snapshots.withLock { $0[2] })
+        XCTAssertEqual(shot.gray, GraySample.make(raw, rect: displays.left))
+        XCTAssertEqual(shot.gray.count, 32 * 32)
+        XCTAssertNotEqual(shot.gray.first, shot.gray.last)
+        await recorder.stop()
+    }
+
+    func testCompositeReusesFreshTileAndFillsExpiredAndMissingTiles() async throws {
+        let layout = try displays.layout()
+        let frames = try displays.frames()
+        displays.snapshots.withLock { $0 = frames }
+        let main = try XCTUnwrap(frames[1])
+        let left = try XCTUnwrap(frames[2])
+        let renderer = VisionRenderer()
+        let streamFrames: [UInt32: RawFrame] = [
+            1: RawFrame(buffer: main.buffer, meta: main.meta, capturedAt: .now),
+            2: RawFrame(buffer: left.buffer, meta: left.meta, capturedAt: Date(timeIntervalSinceNow: -1))
+        ]
+        let shot = try await renderer.render(.composite, maxLongEdge: 640, quality: 0.7,
+                                              layout: layout, frames: streamFrames,
+                                              currentLayout: { [displays] in try displays.layout() },
+                                              windowSource: FakeWindowSource(candidates: []),
+                                              excluding: ["private"], displaySource: displays)
+        XCTAssertEqual(displays.requests.withLock { $0 }, [[2, 3]])
+        XCTAssertEqual(shot.regions.map(\.displayID), [1, 2, 3])
+        XCTAssertEqual(shot.gray.count, 32 * 32)
     }
 
     private func decoded(_ shot: VisionShot) throws -> CGImage {
@@ -204,6 +248,8 @@ final class VisionShotTests: XCTestCase {
     func testStandbyCornerClipsAndUsesTopLeftPixels() async throws {
         let recorder = try await start()
         let shot = try await recorder.shot(.aroundPoint(.zero))
+        XCTAssertEqual(displays.requests.withLock { $0 }, [[1]])
+        XCTAssertEqual(Set(shot.gray).count, 1)
         XCTAssertEqual(shot.regions.first?.quartzRegion, CGRect(x: 0, y: 0, width: 320, height: 200))
         XCTAssertEqual(shot.pixelSize, CGSize(width: 640, height: 400))
         XCTAssertEqual(try shot.toGlobal(CGPoint(x: 60, y: 20)), CGPoint(x: 30, y: 10))
@@ -218,6 +264,7 @@ final class VisionShotTests: XCTestCase {
         XCTAssertEqual(recorder.mode, .standby)
         try await recorder.start(mode: .active)
         let edge = try await recorder.shot(.rect(CGRect(x: -48, y: 250, width: 40, height: 40), padding: 12))
+        XCTAssertEqual(displays.requests.withLock { $0 }, [[1], [2]])
         XCTAssertEqual(edge.regions.first?.quartzRegion, CGRect(x: -60, y: 238, width: 60, height: 42))
         await recorder.stop()
         do {
@@ -258,7 +305,7 @@ final class VisionShotTests: XCTestCase {
 
     func testMissingAndInvalidRequestsFailClosed() async throws {
         let recorder = try await start()
-        screen.state.withLock { $0.frames[2] = nil }
+        displays.snapshots.withLock { $0[2] = nil }
         do {
             _ = try await recorder.shot(.composite)
             XCTFail("Missing display silently dropped")
@@ -274,7 +321,7 @@ final class VisionShotTests: XCTestCase {
         await recorder.stop()
     }
 
-    func testRepeatedShotsReuseStandbyFrames() async throws {
+    func testRepeatedOnDemandShotsKeepGeometry() async throws {
         let recorder = try await start()
         for request in [VisionRequest.aroundPoint(.zero), .display(), .composite] {
             let first = try await recorder.shot(request)

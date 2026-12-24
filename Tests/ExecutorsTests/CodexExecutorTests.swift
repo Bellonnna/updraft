@@ -10,6 +10,8 @@ final class FakeAppServer: LineTransport, @unchecked Sendable {
     private(set) var received: [JSONValue] = []
     /// When true, the first turn asks for command approval before finishing.
     var askApproval = false
+    /// When true, the first turn asks for a per-app approval (elicitation offering persist "always").
+    var askAppApproval = false
     var turnSucceeds = true
 
     init() { (incoming, cont) = AsyncStream.makeStream(of: String.self) }
@@ -31,7 +33,12 @@ final class FakeAppServer: LineTransport, @unchecked Sendable {
             emit(["method": "turn/started", "params": ["threadId": "th_1", "turn": ["id": "tu_1"]]])
             emit(["method": "item/started", "params": ["threadId": "th_1", "turnId": "tu_1",
                                                        "item": ["type": "commandExecution", "id": "i1", "command": "ls"]]])
-            if askApproval {
+            if askAppApproval {
+                emit(["id": 901, "method": "mcpServer/elicitation/request",
+                      "params": ["threadId": "th_1", "turnId": "tu_1", "serverName": "computer-use", "mode": "form",
+                                 "message": "Allow ChatGPT to use Google Chrome?", "requestedSchema": [:],
+                                 "_meta": ["persist": ["always"]]]])
+            } else if askApproval {
                 emit(["id": 900, "method": "item/commandExecution/requestApproval",
                       "params": ["threadId": "th_1", "turnId": "tu_1", "itemId": "i2", "command": "rm -rf build", "reason": "清理"]])
             } else {
@@ -47,6 +54,7 @@ final class FakeAppServer: LineTransport, @unchecked Sendable {
             if msg["id"] == .number(900) {
                 if msg["result"]?["decision"]?.string == "accept" { finishTurn() }
             }
+            if msg["id"] == .number(901), msg["result"]?["action"]?.string == "accept" { finishTurn() }
         default:
             emit(["id": id, "error": ["code": -32601, "message": "nope"]])
         }
@@ -108,6 +116,45 @@ final class CodexExecutorTests: XCTestCase {
         XCTAssertTrue(done)
         let answered = fake.received.contains { $0["id"] == .number(900) && $0["result"]?["decision"]?.string == "accept" }
         XCTAssertTrue(answered)
+    }
+
+    func testAlwaysAnswerOnlyForElicitationsThatOfferIt() {
+        let el = "mcpServer/elicitation/request"
+        XCTAssertTrue(CodexAppServerExecutor.offersAlways(el, ["_meta": ["persist": ["always"]]]))
+        XCTAssertFalse(CodexAppServerExecutor.offersAlways(el, ["_meta": .null]))
+        XCTAssertFalse(CodexAppServerExecutor.offersAlways("item/commandExecution/requestApproval", ["_meta": ["persist": ["always"]]]))
+        let always = CodexAppServerExecutor.answer(method: el, decision: .always)
+        XCTAssertEqual(always["action"]?.string, "accept")
+        XCTAssertEqual(always["_meta"]?["persist"]?.string, "always")
+        XCTAssertEqual(CodexAppServerExecutor.answer(method: el, decision: .once)["_meta"], .null)
+        XCTAssertEqual(CodexAppServerExecutor.answer(method: el, decision: .deny)["action"]?.string, "decline")
+        // Commands never get a remembered approval.
+        XCTAssertEqual(CodexAppServerExecutor.answer(method: "item/commandExecution/requestApproval", decision: .always)["decision"]?.string, "accept")
+    }
+
+    func testAppApprovalCanBeRememberedByCodex() async throws {
+        let fake = FakeAppServer(); fake.askAppApproval = true
+        let hub = TaskHub()
+        let events = hub.events.subscribe()
+        await hub.register(CodexAppServerExecutor(transportFactory: { fake }))
+        let offered = Task { () -> Bool in
+            for await e in events { if case .needsConfirmation(_, _, let a) = e { return a } }
+            return false
+        }
+        let id = try await hub.delegate(TaskSpec(goal: "打开 Chrome"))
+        let allowAlways = await offered.value
+        XCTAssertTrue(allowAlways)
+        try await hub.confirm(id, decision: .always)
+        var done = false
+        for _ in 0..<200 {
+            if case .succeeded = await hub.snapshot(id)?.state { done = true; break }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        XCTAssertTrue(done)
+        let remembered = fake.received.contains {
+            $0["id"] == .number(901) && $0["result"]?["action"]?.string == "accept" && $0["result"]?["_meta"]?["persist"]?.string == "always"
+        }
+        XCTAssertTrue(remembered)
     }
 
     func testRejectDeclinesAndInterrupts() async throws {

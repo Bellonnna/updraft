@@ -15,11 +15,17 @@ public final class MossLiveProvider: RealtimeProvider, @unchecked Sendable {
         /// eager | normal | cautious — turn-taking eagerness.
         public var scenarioPreset: String = "normal"
         public var serverWakePolicy: String = "none"
+        /// Server frame sampling (200–5000 ms). The server default is 1000 ms, i.e. 1 fps whatever we upload.
+        public var videoIntervalMs: Int = 200
+        /// Long side of the frames the server samples for the model (128–1920, server default 512: too small for UI text).
+        public var videoFrameLongSide: Int = 960
         public init(apiKey: String) { self.apiKey = apiKey }
     }
 
     public let id = "moss-live"
     public let acceptsFasterThanRealtimeAudio = false
+    /// Billed per minute of session.
+    public let allowsSpeculativeConnect = false
     public let events: AsyncStream<RealtimeEvent>
     private let cont: AsyncStream<RealtimeEvent>.Continuation
     private let options: Options
@@ -94,6 +100,8 @@ public final class MossLiveProvider: RealtimeProvider, @unchecked Sendable {
             ["action": "media.configure",
              "output_audio": ["format": "pcm16", "sample_rate": options.outputSampleRate],
              "input_audio": ["format": "pcm16"],
+             "video": ["interval_ms": options.videoIntervalMs, "max_long_side": options.videoFrameLongSide,
+                       "stream": ["codecs": ["h264"]]],
              "playback": "server"],
             ["action": "client_context.update", "context": ["time_zone": TimeZone.current.identifier]],
         ]

@@ -31,6 +31,23 @@ final class OutlineTests: XCTestCase {
         """)
     }
 
+    func testUntitledRowShowsAllItsCaptions() {
+        let items: [UIElementInfo] = [
+            .init(index: 0, role: "AXRow"),
+            .init(index: 1, role: "AXGroup", identifier: "HistoryRecordCell", actions: ["AXPress"], depth: 1),
+            .init(index: -1, role: "AXStaticText", value: "\u{200E}12\u{200E}×\u{200E}34", depth: 2),
+            .init(index: -1, role: "AXStaticText", value: "\u{200E}408", depth: 2),
+            .init(index: 2, role: "AXButton", title: "Keep", depth: 1),
+        ]
+        XCTAssertEqual(Outline.joinedSources(items), [1: [2, 3]])
+        XCTAssertEqual(Outline.describe(state(items), since: nil), """
+        Editor pid=9 v=2 Doc
+        [0] AXRow
+          [1] AXGroup "12×34 408" "HistoryRecordCell"
+          [2] AXButton "Keep"
+        """)
+    }
+
     func testSelectorUsesSameDescriptionFallbackAsOutline() {
         let selector = UISelector(role: "AXCheckBox", titleContains: "粗体", valueContains: "1")
         for title: String? in [nil, "", "  \n"] {

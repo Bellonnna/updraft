@@ -8,6 +8,7 @@ public enum HUDStatus: String, Sendable, CaseIterable {
     case thinking = "思考中"
     case speaking = "说话中"
     case acting = "正在操作"
+    case typing = "等你输入"
 
     var showsMeter: Bool { self == .listening || self == .speaking }
 }
@@ -17,16 +18,30 @@ struct HUDState {
     var hovering = false
     var collapsed: Bool { status == .standby && !hovering }
 
+    /// `detail`: what the assistant is doing right now (acting), or what the background is doing (standby).
     func title(detail: String?) -> String {
-        guard status == .acting, let app = detail?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !app.isEmpty else { return status.rawValue }
-        return "\(status.rawValue) \(app)"
+        guard status == .acting || status == .standby,
+              let text = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return status.rawValue }
+        return text
+    }
+
+    /// A press that moved less than this is a click (wake / stand by), not a drag.
+    static let clickSlop: CGFloat = 3
+    static func isClick(from start: CGPoint, to end: CGPoint) -> Bool {
+        hypot(end.x - start.x, end.y - start.y) <= clickSlop
     }
 
     func size(contentWidth: CGFloat) -> CGSize {
         if collapsed { return CGSize(width: DS.HUD.collapsed, height: DS.HUD.collapsed) }
         let width = ceil((contentWidth + 2 * DS.Space.m) / DS.Space.xs) * DS.Space.xs
         return CGSize(width: min(DS.HUD.maxWidth, max(DS.HUD.minWidth, width)), height: DS.HUD.height)
+    }
+
+    /// Enter/exit events are unreliable while the window springs between the dot and the pill: the tracking
+    /// area is rebuilt mid-animation and reports an exit with the pointer still on the HUD, which collapsed it,
+    /// which re-entered it… (the hover flicker). Hover ends only when the pointer is outside the settled frame.
+    static func pointerStillOver(_ mouse: CGPoint, settled frame: CGRect) -> Bool {
+        frame.insetBy(dx: -1, dy: -1).contains(mouse)
     }
 
     static func frame(size: CGSize, anchor: CGPoint, in visibleArea: CGRect) -> CGRect {
@@ -38,6 +53,8 @@ struct HUDState {
 
 @MainActor
 final class StopButton: HoverButton {
+    /// Red for stop; the keyboard button uses the primary text colour.
+    var hoverTint: NSColor = DS.Color.danger
     // Remove the bezel's optical insets so the 24 pt constraint describes the circle.
     override var alignmentRectInsets: NSEdgeInsets { .init() }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -51,15 +68,23 @@ final class StopButton: HoverButton {
             fade.duration = DS.Motion.hover
             layer?.add(fade, forKey: "stopTint")
         }
-        contentTintColor = inside ? DS.Color.danger : DS.Color.textSecondary
+        contentTintColor = inside ? hoverTint : DS.Color.textSecondary
     }
 }
 
 @MainActor
 final class HUDView: MaterialCard {
     var stop: (() -> Void)?
-    var onDrag: ((CGPoint, Bool) -> Void)?
+    /// Screen-space movement since the press, and whether the drag just ended.
+    var onDrag: ((CGVector, Bool) -> Void)?
+    var onDragBegan: (() -> Void)?
+    var onClick: (() -> Void)?
+    var onCompose: (() -> Void)?
     private var dragOffset: CGPoint?
+    private var pressStart: CGPoint?
+    private let glyph = NSImageView()
+    private let textOnly = NSImageView()
+    var isTextOnly = false { didSet { if oldValue != isTextOnly { refresh() } } }
     private var didDrag = false
     private var state = HUDState()
     private let indicator = HUDIndicator(frame: .zero)
@@ -68,10 +93,12 @@ final class HUDView: MaterialCard {
     private let icon = NSImageView()
     private let tasks = NSStackView()
     let button = StopButton(frame: .zero)
+    let keyboard = StopButton(frame: .zero)
     private weak var fadingTitle: NSTextField?
     private let stack = NSStackView()
     private var availableWidth: NSLayoutConstraint!
     var statusText: String { title.stringValue }
+    var isHovering: Bool { state.hovering }
 
     init() {
         super.init(material: DS.Material.hud, radius: DS.HUD.collapsed / 2)
@@ -92,6 +119,12 @@ final class HUDView: MaterialCard {
         tasks.spacing = DS.Space.xs
         tasks.addArrangedSubview(icon)
         tasks.addArrangedSubview(counter)
+        glyph.image = UpdraftGlyph.appIcon(size: DS.HUD.glyph)   // the real app icon, in colour
+        glyph.setAccessibilityElement(false)
+        textOnly.image = NSImage(systemSymbolName: "captions.bubble", accessibilityDescription: "只显示文字")?
+            .withSymbolConfiguration(.init(pointSize: DS.Font.caption.pointSize, weight: .medium))
+        textOnly.contentTintColor = DS.Color.textSecondary
+        textOnly.toolTip = "只显示文字，不出声"
         button.title = ""
         button.isBordered = false
         button.setAccessibilityLabel("停止")
@@ -105,13 +138,31 @@ final class HUDView: MaterialCard {
         button.updateHover(false)
         button.target = self
         button.action = #selector(stopClicked)
+        keyboard.title = ""
+        keyboard.isBordered = false
+        keyboard.hoverTint = DS.Color.textPrimary
+        keyboard.setAccessibilityLabel("打字提问")
+        keyboard.toolTip = "打字提问（⌃⌥↩）"
+        keyboard.image = NSImage(systemSymbolName: "keyboard", accessibilityDescription: "打字提问")?
+            .withSymbolConfiguration(.init(pointSize: DS.Font.callout.pointSize, weight: .medium))
+        keyboard.imagePosition = .imageOnly
+        keyboard.wantsLayer = true
+        keyboard.layer?.cornerCurve = .circular
+        keyboard.layer?.cornerRadius = DS.HUD.stopButton / 2
+        keyboard.updateHover(false)
+        keyboard.target = self
+        keyboard.action = #selector(composeClicked)
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.orientation = .horizontal
         stack.distribution = .fill
         stack.alignment = .centerY
         stack.spacing = DS.Space.s
         stack.detachesHiddenViews = true
-        for item in [indicator, title, tasks, button] as [NSView] { stack.addArrangedSubview(item) }
+        for item in [glyph, indicator, title, textOnly, tasks, keyboard, button] as [NSView] { stack.addArrangedSubview(item) }
+        for view in [glyph, textOnly] {
+            view.setContentHuggingPriority(.required, for: .horizontal)
+            view.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
         indicator.setContentHuggingPriority(.required, for: .horizontal)
         indicator.setContentCompressionResistancePriority(.required, for: .horizontal)
         content.addSubview(stack)
@@ -119,8 +170,12 @@ final class HUDView: MaterialCard {
         // The window is briefly narrower than its contents while springing open.
         availableWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
+            glyph.widthAnchor.constraint(equalToConstant: DS.HUD.glyph),
+            glyph.heightAnchor.constraint(equalToConstant: DS.HUD.glyph),
             button.widthAnchor.constraint(equalToConstant: DS.HUD.stopButton),
             button.heightAnchor.constraint(equalToConstant: DS.HUD.stopButton),
+            keyboard.widthAnchor.constraint(equalToConstant: DS.HUD.stopButton),
+            keyboard.heightAnchor.constraint(equalToConstant: DS.HUD.stopButton),
             stack.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             stack.centerYAnchor.constraint(equalTo: content.centerYAnchor),
             availableWidth
@@ -138,10 +193,13 @@ final class HUDView: MaterialCard {
     func stopMotion() { indicator.stop() }
 
     var cardSize: CGSize {
-        var width = indicator.intrinsicContentSize.width + DS.Space.s + title.intrinsicContentSize.width
+        var width = DS.HUD.glyph + DS.Space.s + title.intrinsicContentSize.width
+        if !indicator.isHidden { width += indicator.intrinsicContentSize.width + DS.Space.s }
+        if !textOnly.isHidden { width += DS.Space.s + textOnly.intrinsicContentSize.width }
         if !tasks.isHidden {
             width += DS.Space.s + icon.intrinsicContentSize.width + DS.Space.xs + counter.intrinsicContentSize.width
         }
+        if !keyboard.isHidden { width += DS.Space.s + DS.HUD.stopButton }
         if !button.isHidden { width += DS.Space.s + DS.HUD.stopButton }
         return state.size(contentWidth: width)
     }
@@ -214,7 +272,12 @@ final class HUDView: MaterialCard {
         title.isHidden = collapsed
         tasks.isHidden = collapsed || counter.stringValue == "0"
         button.isHidden = state.status == .standby
-        availableWidth.constant = collapsed ? DS.HUD.dot - DS.HUD.collapsed : -2 * DS.Space.m
+        keyboard.isHidden = collapsed
+        // The mark is always there; the dot/meter only says something while a session is live.
+        indicator.isHidden = state.status == .standby
+        textOnly.isHidden = collapsed || !isTextOnly
+        toolTip = state.status == .standby ? "点按唤醒" : "点按结束对话"
+        availableWidth.constant = collapsed ? DS.HUD.glyph - DS.HUD.collapsed : -2 * DS.Space.m
         radius = (collapsed ? DS.HUD.collapsed : DS.HUD.height) / 2
     }
 
@@ -223,31 +286,39 @@ final class HUDView: MaterialCard {
     }
 
     @objc private func stopClicked() { stop?() }
+    @objc private func composeClicked() { onCompose?() }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
-        return hit == button || hit.isDescendant(of: button) ? button : self
+        for control in [button, keyboard] where hit == control || hit.isDescendant(of: control) { return control }
+        return self
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func mouseDown(with event: NSEvent) { dragOffset = event.locationInWindow }
+    override func mouseDown(with event: NSEvent) {
+        dragOffset = event.locationInWindow
+        pressStart = NSEvent.mouseLocation
+    }
 
     override func mouseDragged(with event: NSEvent) {
+        if !didDrag, let pressStart, HUDState.isClick(from: pressStart, to: NSEvent.mouseLocation) { return }
+        if !didDrag { onDragBegan?() }
         didDrag = true
         drag(finished: false)
     }
 
     override func mouseUp(with event: NSEvent) {
-        if didDrag { drag(finished: true) }
+        if didDrag { drag(finished: true) } else if pressStart != nil { onClick?() }
         didDrag = false
         dragOffset = nil
+        pressStart = nil
     }
 
     private func drag(finished: Bool) {
-        guard let dragOffset else { return }
+        guard let pressStart else { return }
         let mouse = NSEvent.mouseLocation
-        onDrag?(CGPoint(x: mouse.x - dragOffset.x, y: mouse.y - dragOffset.y), finished)
+        onDrag?(CGVector(dx: mouse.x - pressStart.x, dy: mouse.y - pressStart.y), finished)
     }
 }
 
@@ -256,10 +327,19 @@ final class HUDPanel: FloatingPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
     var stop: (() -> Void)?
+    var onCompose: (() -> Void)?
+    var onClick: (() -> Void)?
     var onMove: (() -> Void)?
+    var isTextOnly: Bool {
+        get { hud.isTextOnly }
+        set { hud.isTextOnly = newValue; resize() }
+    }
     private let hud = HUDView()
     private var anchor: CGPoint?
     private var visibleArea = CGRect.zero
+    /// While dragging, the pill follows the pointer 1:1: no hover collapse, no resize animation, no snapping.
+    private var dragStart: CGPoint?
+    private var dragging: Bool { dragStart != nil }
     private let originKey = "hudOrigin"
 
     init() {
@@ -267,22 +347,31 @@ final class HUDPanel: FloatingPanel {
         contentView = hud
         hasShadow = false
         hud.stop = { [weak self] in self?.stop?() }
-        hud.onHover = { [weak self] inside in
+        hud.onClick = { [weak self] in self?.onClick?() }
+        hud.onCompose = { [weak self] in self?.onCompose?() }
+        hud.onHover = { [weak self] inside in self?.hoverChanged(inside) }
+        hud.onDragBegan = { [weak self] in
             guard let self else { return }
-            hud.hover(inside)
-            resize()
+            hoverWatch?.cancel()
+            // Stop any spring in flight: it would keep pulling the window back to where it was.
+            NSAnimationContext.runAnimationGroup { $0.duration = 0; self.animator().setFrame(self.frame, display: false) }
+            animations = [:]
+            dragStart = frame.origin
         }
-        hud.onDrag = { [weak self] origin, finished in
-            guard let self else { return }
-            let desired = CGPoint(x: origin.x + frame.width / 2, y: origin.y + frame.height)
+        hud.onDrag = { [weak self] delta, finished in
+            guard let self, let start = dragStart else { return }
+            let origin = CGPoint(x: (start.x + delta.dx).rounded(), y: (start.y + delta.dy).rounded())
+            setFrameOrigin(origin)
+            anchor = CGPoint(x: frame.midX, y: frame.maxY)
+            guard finished else { return }
+            dragStart = nil
             visibleArea = screenArea(for: NSEvent.mouseLocation) ?? visibleArea
-            let corrected = HUDState.frame(size: frame.size, anchor: desired, in: visibleArea)
-            setFrameOrigin(finished ? corrected.origin : origin)
-            if finished {
-                anchor = CGPoint(x: corrected.midX, y: corrected.maxY)
-                saveOrigin()
-            }
+            let corrected = HUDState.frame(size: frame.size, anchor: anchor!, in: visibleArea)
+            anchor = CGPoint(x: corrected.midX, y: corrected.maxY)
+            saveOrigin()
+            if corrected != frame { resize() }   // a short snap back inside the screen, only if it went past the edge
             onMove?()
+            watchHover()
         }
     }
 
@@ -341,8 +430,43 @@ final class HUDPanel: FloatingPanel {
 
     func setAudioLevel(_ level: Float) { hud.setAudioLevel(level) }
 
+    private var hoverWatch: Task<Void, Never>?
+
+    private func hoverChanged(_ inside: Bool) {
+        guard inside, !dragging else { return }   // exits are checked against the real pointer position below
+        guard !hud.isHovering else { return }
+        hud.hover(true)
+        resize()
+        watchHover()
+    }
+
+    /// Poll while hovered (cheap, and only then): collapse once the pointer is really off the settled pill.
+    private func watchHover() {
+        hoverWatch?.cancel()
+        guard hud.isHovering else { return }
+        hoverWatch = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(120))
+                guard let self, let anchor = self.anchor else { return }
+                if self.dragging { continue }
+                let settled = HUDState.frame(size: self.hud.cardSize, anchor: anchor, in: self.visibleArea)
+                if HUDState.pointerStillOver(NSEvent.mouseLocation, settled: settled) { continue }
+                self.hud.hover(false)
+                self.resize()
+                return
+            }
+        }
+    }
+
     private func resize(animated: Bool = true) {
         guard let anchor else { return }
+        if dragging {
+            // Content changed mid-drag (status, task count): keep the centre under the pointer, no spring.
+            let size = hud.cardSize
+            setFrame(CGRect(x: (anchor.x - size.width / 2).rounded(), y: anchor.y - size.height,
+                            width: size.width, height: size.height), display: true)
+            return
+        }
         let target = HUDState.frame(size: hud.cardSize, anchor: anchor, in: visibleArea)
         guard target != frame else { return }
         if !animated || !isVisible {

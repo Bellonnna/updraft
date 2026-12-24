@@ -73,10 +73,15 @@ extension DuplexAudioDevice {
 }
 
 final class EngineInput: DuplexAudioDevice, @unchecked Sendable {
+    /// The capture graph (and the playback graph too when they share one device).
     private var engine: AVAudioEngine?
     private var tapped: AVAudioInputNode?
     private var player: AVAudioPlayerNode?
+    /// The engine the player lives on: `engine` when shared, else an output-only graph on the default output.
+    private var playEngine: AVAudioEngine?
     private var playerFormat: AVAudioFormat?
+    /// Capture from a non-default microphone (instead of `engine`'s input node).
+    private var sessionMic: SessionMicrophone?
     var playbackFormat: AVAudioFormat { playerFormat ?? PlaybackConverter.format }
 
     func start(voiceProcessing: Bool, receive: @escaping @Sendable (AVAudioPCMBuffer) -> Void) throws -> Double {
@@ -94,6 +99,27 @@ final class EngineInput: DuplexAudioDevice, @unchecked Sendable {
         // output-only graph, including its outstanding scheduled speech.
         stop()
         try checkCancellation()
+        // Bluetooth headset as default input: record from the Mac's mic instead (MicrophoneChoice), without ever
+        // opening the headset's. Playback then gets an output-only graph on the default output (`schedule`). Echo
+        // cancellation needs input and output on one unit, so it keeps the default devices. If the switch fails,
+        // fall back to the default input: call-quality audio beats no microphone.
+        if route == nil, let mic = MicrophoneChoice.preferredInput() {
+            do {
+                let session = try SessionMicrophone(mic, receive: receive)
+                sessionMic = session
+                try session.start(timeout: 1.2)
+                try checkCancellation()
+                MicrophoneChoice.noteFailure(nil)
+                return session.sampleRate
+            } catch is CancellationError {
+                stop()
+                throw CancellationError()
+            } catch {
+                MicrophoneChoice.noteFailure("\(error)")
+                stop()
+                try checkCancellation()
+            }
+        }
         let engine = AVAudioEngine()
         self.engine = engine
         try checkCancellation()
@@ -127,32 +153,38 @@ final class EngineInput: DuplexAudioDevice, @unchecked Sendable {
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
         self.player = player
+        playEngine = engine
     }
 
     func schedule(_ buffer: AVAudioPCMBuffer) throws {
-        if engine == nil {
-            // Off mode must never access inputNode, even during teardown.
-            let outputOnly = AVAudioEngine()
-            attachPlayer(to: outputOnly)
-            engine = outputOnly
+        if playEngine == nil {
+            // Output-only graph on the default output. It must never access inputNode, even during teardown.
+            attachPlayer(to: AVAudioEngine())
         }
-        guard let engine, let player else { throw AudioCaptureError.format }
-        if !engine.isRunning { try engine.start() }
+        guard let playEngine, let player else { throw AudioCaptureError.format }
+        if !playEngine.isRunning { try playEngine.start() }
         player.scheduleBuffer(buffer)
         if !player.isPlaying { player.play() }
     }
 
     func flush() {
         player?.stop()
+        if let own = playEngine, own !== engine || tapped == nil {
+            // An output-only graph is released when speech stops, so the output device can go idle.
+            own.stop()
+            playEngine = nil
+            player = nil
+        }
         if tapped == nil {
             engine?.stop()
-            player = nil
             engine = nil
             playerFormat = nil
         }
     }
 
     func stop() {
+        sessionMic?.stop()
+        sessionMic = nil
         tapped?.removeTap(onBus: 0)
         tapped = nil
         flush()

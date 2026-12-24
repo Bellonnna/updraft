@@ -93,8 +93,8 @@ final class GalleryTests: XCTestCase {
             FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { if export == nil { try? FileManager.default.removeItem(at: dir) } }
         let files = try OverlayGallery.render(to: dir)
-        XCTAssertEqual(files.count, 28)
-        XCTAssertEqual(Set(files).count, 28)
+        XCTAssertEqual(files.count, 44)
+        XCTAssertEqual(Set(files).count, 44)
         for file in files {
             let rep = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: file)))
             XCTAssertGreaterThan(rep.pixelsWide, 0)

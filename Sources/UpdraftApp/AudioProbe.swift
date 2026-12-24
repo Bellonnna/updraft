@@ -17,6 +17,7 @@ enum AudioProbe {
             print("未获麦克风授权，跳过静音探测")
             return
         }
+        MicrophoneProbe.run(print)
         let devices = AVAudioEngine()
         let hw = devices.outputNode.outputFormat(forBus: 0), mic = devices.inputNode.outputFormat(forBus: 0)
         print("输出设备 \(hw.sampleRate) Hz × \(hw.channelCount)，麦克风 \(mic.sampleRate) Hz × \(mic.channelCount)")

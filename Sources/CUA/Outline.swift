@@ -46,7 +46,41 @@ enum Outline {
 
     static func staticLabel(_ e: UIElementInfo) -> String? {
         guard e.role == "AXStaticText" else { return nil }
-        return nonblank(e.title) ?? (e.isSecure ? nil : nonblank(e.value))
+        return nonblank(e.title.map(visible)) ?? (e.isSecure ? nil : nonblank(e.value.map(visible)))
+    }
+
+    /// Drop invisible bidi marks (Calculator wraps every operand in U+200E).
+    static func visible(_ text: String) -> String {
+        String(String.UnicodeScalarView(text.unicodeScalars.filter {
+            !(0x200E...0x200F).contains($0.value) && !(0x202A...0x202E).contains($0.value)
+                && !(0x2066...0x2069).contains($0.value)
+        }))
+    }
+
+    /// Untitled containers whose only text is several captions, e.g. a history
+    /// row holding "12×34" and "408": show the captions joined.
+    static func joinedSources(_ elements: [UIElementInfo]) -> [Int: [Int]] {
+        joinedSources(elements, nodes(elements))
+    }
+
+    static func joinedLabel(_ captions: [UIElementInfo]) -> String? {
+        let labels = captions.compactMap(staticLabel)
+        return labels.count > 1 ? String(labels.joined(separator: " ").prefix(200)) : nil
+    }
+
+    private static func joinedSources(_ elements: [UIElementInfo], _ nodes: [Node]) -> [Int: [Int]] {
+        let sources = labelSources(elements, nodes)
+        let claimed = Set(sources.values)
+        var result = [Int: [Int]]()
+        for (parent, children) in Dictionary(grouping: nodes, by: \.parent) {
+            guard let parent, elements[parent].role != "AXStaticText", nonblank(elements[parent].title) == nil,
+                  sources[parent] == nil else { continue }
+            let captions = children.map(\.offset).filter {
+                !claimed.contains($0) && staticLabel(elements[$0]) != nil
+            }
+            if captions.count > 1 { result[parent] = captions }
+        }
+        return result
     }
 
     private static let layout: Set<String> = [
@@ -143,10 +177,12 @@ enum Outline {
     private static func rows(_ elements: [UIElementInfo]) -> [Row] {
         let tree = nodes(elements)
         let sources = labelSources(elements, tree)
+        let joined = joinedSources(elements, tree).mapValues { joinedLabel($0.map { elements[$0] }) }
         return tree.compactMap { node in
             let e = elements[node.offset]
             guard e.role != "AXStaticText" else { return nil }
-            let title = displayLabel(e, adjacent: sources[node.offset].flatMap { staticLabel(elements[$0]) })
+            let adjacent = sources[node.offset].flatMap { staticLabel(elements[$0]) } ?? joined[node.offset] ?? nil
+            let title = displayLabel(e, adjacent: adjacent)
             let value = e.isSecure ? nil : e.value
             let url = e.role == "AXLink" ? nonblank(e.url) ?? nonblank(value) : nil
             return Row(element: e, depth: node.depth, title: title, value: value, url: url)

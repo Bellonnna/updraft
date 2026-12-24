@@ -223,13 +223,19 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
     }
 
     public func resolveConfirmation(_ taskID: TaskID, approved: Bool) async throws {
+        try await resolveConfirmation(taskID, decision: approved ? .once : .deny)
+    }
+
+    /// `.always` is honoured only for an elicitation whose own `_meta.persist` offered "always" — Codex then
+    /// remembers that app approval itself. Anything else downgrades to once.
+    public func resolveConfirmation(_ taskID: TaskID, decision: ConfirmDecision) async throws {
         guard let (p, c) = lock.withLock({ () -> ((id: JSONValue, method: String), JSONRPCLineClient)? in
             guard let c = client, let p = tasks[taskID]?.pending.first else { return nil }
             tasks[taskID]?.pending.removeFirst()
             return (p, c)
         }) else { throw ExecutorError("任务 \(taskID) 没有待确认的请求") }
-        try c.respond(to: p.id, result: Self.answer(method: p.method, approved: approved))
-        if !approved { await cancel(taskID) }
+        try c.respond(to: p.id, result: Self.answer(method: p.method, decision: decision))
+        if decision == .deny { await cancel(taskID) }
     }
 
     // MARK: Inbound
@@ -254,7 +260,7 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
                 tasks[taskID]?.pending.append((id, method))
                 return tasks[taskID]?.cont
             }
-            cont?.yield(.needsConfirmation(prompt: prompt))
+            cont?.yield(.needsConfirmation(prompt: prompt, allowAlways: Self.offersAlways(method, params)))
         }
     }
 
@@ -336,6 +342,20 @@ public final class CodexAppServerExecutor: Executor, @unchecked Sendable {
         default:
             return nil
         }
+    }
+
+    /// Codex per-app approvals ("Allow … to use Chrome?") carry `_meta.persist: ["always"]`.
+    static func offersAlways(_ method: String, _ p: JSONValue) -> Bool {
+        guard method == "mcpServer/elicitation/request" else { return false }
+        if let list = p["_meta"]?["persist"]?.array { return list.contains { $0.string == "always" } }
+        return p["_meta"]?["persist"]?.string == "always"
+    }
+
+    public static func answer(method: String, decision: ConfirmDecision) -> JSONValue {
+        if decision == .always, method == "mcpServer/elicitation/request" {
+            return ["action": "accept", "content": .null, "_meta": ["persist": "always"]]
+        }
+        return answer(method: method, approved: decision != .deny)
     }
 
     public static func answer(method: String, approved: Bool) -> JSONValue {

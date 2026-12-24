@@ -461,19 +461,46 @@ enum InputEvents {
         "n": 45, "m": 46, ".": 47, "tab": 48, "space": 49, "`": 50, "delete": 51, "esc": 53,
         "home": 115, "pageup": 116, "forwarddelete": 117, "end": 119, "pagedown": 121,
         "left": 123, "right": 124, "down": 125, "up": 126,
+        "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100,
+        "f9": 101, "f10": 109, "f11": 103, "f12": 111,
     ]
+
+    /// Names other harnesses and models use (xdotool, DOM key names, macOS symbols).
+    private static let aliases = [
+        "command": "cmd", "super": "cmd", "meta": "cmd", "control": "ctrl", "alt": "option", "opt": "option",
+        "escape": "esc", "enter": "return", "backspace": "delete",
+        "arrowup": "up", "arrowdown": "down", "arrowleft": "left", "arrowright": "right",
+        "pgup": "pageup", "pgdn": "pagedown", "page_up": "pageup", "page_down": "pagedown",
+        "prior": "pageup", "next": "pagedown", "spacebar": "space",
+    ]
+    private static let symbols: [Character: String] = ["⌘": "cmd", "⌥": "option", "⌃": "ctrl", "⇧": "shift"]
+
+    /// Split a shortcut into tokens. "+" is the documented separator; "-" is accepted when there is
+    /// no "+" ("cmd-c", "cmd--" for minus). Leading ⌘⌥⌃⇧ symbols become modifiers. Anything
+    /// malformed (empty parts such as "cmd++a") yields an empty token and fails closed.
+    static func tokens(_ combo: String) -> [String] {
+        var rest = Substring(combo.trimmingCharacters(in: .whitespacesAndNewlines))
+        var mods: [String] = []
+        while let c = rest.first, let m = symbols[c] {
+            mods.append(m); rest = rest.dropFirst()
+            if rest.count > 1, rest.first == "+" || rest.first == "-" { rest = rest.dropFirst() }
+        }
+        let s = String(rest)
+        let sep: Character = s.contains("+") || s.count <= 1 || !s.contains("-") ? "+" : "-"
+        var parts = s.split(separator: sep, omittingEmptySubsequences: false).map(String.init)
+        if sep == "-", parts.count >= 3, parts.suffix(2).allSatisfy(\.isEmpty) { parts.removeLast(2); parts.append("-") }
+        return (mods + parts).map {
+            let t = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return aliases[t] ?? t
+        }
+    }
 
     static func canonicalCombo(_ combo: String) throws -> String {
         try parse(combo).canonical
     }
 
     private static func parse(_ combo: String) throws -> (canonical: String, code: CGKeyCode, flags: CGEventFlags) {
-        let aliases = ["command": "cmd", "control": "ctrl", "alt": "option",
-                       "escape": "esc", "enter": "return", "backspace": "delete"]
-        let tokens = combo.lowercased().components(separatedBy: "+").map {
-            let token = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-            return aliases[token] ?? token
-        }
+        let tokens = tokens(combo)
         guard let key = tokens.last, let code = codes[key] else { throw Failure.unsupportedKey }
         var modifiers = Set(tokens.dropLast())
         let order: [(String, CGEventFlags)] = [

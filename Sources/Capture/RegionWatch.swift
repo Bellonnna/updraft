@@ -30,12 +30,24 @@ enum GraySample {
         let stride = CVPixelBufferGetBytesPerRow(buffer)
         let a = raw.meta.quartzToPixel(clipped.origin)
         let b = raw.meta.quartzToPixel(CGPoint(x: clipped.maxX, y: clipped.maxY))
+        return sample(base, width: width, height: height, stride: stride, a: a, b: b)
+    }
+
+    /// VisionRenderer draws crops, composites and windows into BGRA canvases.
+    static func make(bgra context: CGContext) throws -> [UInt8] {
+        guard let base = context.data?.assumingMemoryBound(to: UInt8.self) else { throw VisionError.encodingFailed }
+        return sample(base, width: context.width, height: context.height, stride: context.bytesPerRow,
+                      a: .zero, b: CGPoint(x: context.width, y: context.height))
+    }
+
+    private static func sample(_ base: UnsafePointer<UInt8>, width: Int, height: Int, stride: Int,
+                               a: CGPoint, b: CGPoint) -> [UInt8] {
         let xs = (0..<64).map { min(width - 1, max(0, Int(a.x + (CGFloat($0) + 0.5) * (b.x - a.x) / 64))) * 4 }
         var gray = [UInt8](repeating: 0, count: 32 * 32)
         for y in 0..<32 {
             func row(_ n: Int) -> UnsafePointer<UInt8> {
                 let v = a.y + (CGFloat(n) + 0.5) * (b.y - a.y) / 64
-                return UnsafePointer(base.advanced(by: min(height - 1, max(0, Int(v))) * stride))
+                return base.advanced(by: min(height - 1, max(0, Int(v))) * stride)
             }
             let top = row(2 * y), bottom = row(2 * y + 1)
             func luma(_ p: UnsafePointer<UInt8>, _ x: Int) -> Int {
@@ -69,9 +81,15 @@ actor RegionWatch {
         self.initial = initial
     }
 
+    static func isValid(rect: CGRect, threshold: Double, minInterval: Duration) -> Bool {
+        !rect.isEmpty && !rect.isInfinite && rect.maxX.isFinite && rect.maxY.isFinite &&
+        (0...1).contains(threshold) && minInterval >= .zero
+    }
+
     static func stream(rect: CGRect, threshold: Double, minInterval: Duration, frames: AsyncStream<RawFrame>,
-                       initial: [UInt32: RawFrame] = [:]) -> AsyncStream<RegionChange> {
-        guard !rect.isEmpty, !rect.isInfinite, (0...1).contains(threshold), minInterval >= .zero else {
+                       initial: [UInt32: RawFrame] = [:],
+                       onEnd: @escaping @Sendable () -> Void = {}) -> AsyncStream<RegionChange> {
+        guard isValid(rect: rect, threshold: threshold, minInterval: minInterval) else {
             return AsyncStream { $0.finish() }
         }
         let watch = RegionWatch(rect: rect, threshold: threshold, minInterval: minInterval, initial: initial)
@@ -79,7 +97,10 @@ actor RegionWatch {
             let work = Task(priority: .utility) {
                 await watch.run(frames: frames, sink: sink)
             }
-            sink.onTermination = { _ in work.cancel() }
+            sink.onTermination = { _ in
+                work.cancel()
+                onEnd()
+            }
         }
     }
 

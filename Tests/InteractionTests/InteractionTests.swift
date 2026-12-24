@@ -5,6 +5,10 @@ import UpdraftCore
 final class FakeProvider: RealtimeProvider, @unchecked Sendable {
     let id = "fake"
     let acceptsFasterThanRealtimeAudio = true
+    var maxFPS = 5
+    var speculative = true
+    var maxVideoFPS: Int { maxFPS }
+    var allowsSpeculativeConnect: Bool { speculative }
     let events: AsyncStream<RealtimeEvent>
     let cont: AsyncStream<RealtimeEvent>.Continuation
     private let lock = NSLock()
@@ -18,6 +22,7 @@ final class FakeProvider: RealtimeProvider, @unchecked Sendable {
     func injectContext(_ pack: ContextPack) async { record("context:\(pack.preRollTranscript ?? "")") }
     func injectNotice(_ text: String, priority: NoticePriority) async { record("notice:\(priority.rawValue):\(text)") }
     func sendToolResult(callID: String, outputJSON: String) async { record("result:\(callID):\(outputJSON)") }
+    func sendUserText(_ text: String) async { record("text:\(text)") }
     func interrupt() {}
     func close() async { record("close") }
 }
@@ -56,7 +61,7 @@ final class InteractionTests: XCTestCase {
         try await ic.wake(.hotkey)
         let mode = await ic.mode
         XCTAssertEqual(mode, .active)
-        XCTAssertEqual(Array(p.log.prefix(3)), ["connect:10", "audio:32", "context:把这个表格"])
+        XCTAssertEqual(Array(p.log.prefix(3)), ["connect:14", "audio:32", "context:把这个表格"])
 
         // model delegates
         p.cont.yield(.toolCall(callID: "c1", name: "delegate_task", argumentsJSON: #"{"goal":"汇总表格"}"#))

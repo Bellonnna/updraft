@@ -8,15 +8,44 @@ public enum Annotation: Sendable, Equatable {
     case point(x: Double, y: Double, label: String?)          // Quartz global points
     case circle(x: Double, y: Double, radius: Double, label: String?)
     case arrow(fromX: Double, fromY: Double, toX: Double, toY: Double, label: String?)
+    case box(x: Double, y: Double, width: Double, height: Double, label: String?)   // top-left origin
     case caption(String)
+}
+
+/// How the assistant answers: out loud, out loud with captions, or captions only (nothing plays).
+public enum ReplyStyle: String, Sendable, CaseIterable {
+    case voice, captions, text
+    public var label: String {
+        switch self {
+        case .voice: "只说话"
+        case .captions: "说话＋字幕"
+        case .text: "只显示文字"
+        }
+    }
 }
 
 public protocol OverlaySink: Sendable {
     func show(_ a: Annotation) async
+    /// Annotations and captions; text boards stay (they are meant to be read after the turn).
     func clear() async
+    /// Write on screen. Same `id` updates in place; `anchor` is a Quartz point the board sits under.
+    func board(id: String, title: String?, text: String, anchor: (x: Double, y: Double)?, seconds: Double) async
+    /// One board, or all of them with nil.
+    func removeBoards(id: String?) async
+    func caption(_ text: String, final: Bool) async
 }
 
-public enum HUDState: String, Sendable { case off, standby, listening, thinking, speaking, acting }
+public extension OverlaySink {
+    func board(id: String, title: String?, text: String, anchor: (x: Double, y: Double)?, seconds: Double) async {}
+    func removeBoards(id: String?) async {}
+    func caption(_ text: String, final: Bool) async {}
+}
+
+public enum HUDState: String, Sendable {
+    case off, standby, listening, thinking, speaking, acting
+    /// A typed session waiting for the next message (the microphone isn't sent).
+    case typing
+}
 
 public protocol HUDSink: Sendable {
     func setState(_ s: HUDState) async
@@ -27,9 +56,12 @@ public protocol HUDSink: Sendable {
     func notice(_ text: String, sound: Bool, onClick: @escaping @Sendable () -> Void) async
     /// Remove the notice (it was said or is out of date).
     func clearNotice() async
+    /// What the assistant is doing with the computer right now ("打开 www.google.com"); nil when done.
+    func setActivity(_ text: String?) async
 }
 
 public extension HUDSink {
+    func setActivity(_ text: String?) async {}
     func notice(_ text: String, sound: Bool, onClick: @escaping @Sendable () -> Void) async { await toast(text) }
     func clearNotice() async {}
 }
@@ -48,7 +80,11 @@ public struct LookShot: Sendable {
     public let frame: EncodedFrame
     /// Human/model-readable note on what the image covers.
     public let note: String
-    public init(id: String, frame: EncodedFrame, note: String) { self.id = id; self.frame = frame; self.note = note }
+    /// 32×32 luminance of this shot, for "did anything change" checks. nil if unknown.
+    public let signature: [UInt8]?
+    public init(id: String, frame: EncodedFrame, note: String, signature: [UInt8]? = nil) {
+        self.id = id; self.frame = frame; self.note = note; self.signature = signature
+    }
 }
 
 public protocol VisionSource: Sendable {
@@ -127,4 +163,12 @@ public protocol AudioIO: Sendable {
 /// anything it "hears" or "sees" could be prompt injection.
 public protocol ConfirmationUI: Sendable {
     func requestApproval(taskID: TaskID, prompt: String) async -> Bool
+    /// With `allowAlways` the card also offers 始终允许 (the executor's tool remembers it, not Updraft).
+    func requestDecision(taskID: TaskID, prompt: String, allowAlways: Bool) async -> ConfirmDecision
+}
+
+public extension ConfirmationUI {
+    func requestDecision(taskID: TaskID, prompt: String, allowAlways: Bool) async -> ConfirmDecision {
+        await requestApproval(taskID: taskID, prompt: prompt) ? .once : .deny
+    }
 }

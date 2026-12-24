@@ -30,6 +30,8 @@ public struct ShotRegion: Sendable, Equatable {
 
 public struct VisionShot: Sendable {
     public let jpeg: Data
+    /// Row-major 32×32 luminance of the rendered shot, before JPEG compression.
+    public let gray: [UInt8]
     public let generation: UInt64
     public let regions: [ShotRegion]
     public let pixelSize: CGSize
@@ -134,7 +136,8 @@ actor VisionRenderer {
     func render(_ request: VisionRequest, maxLongEdge: Int, quality: Double,
                 layout: DisplayLayout, frames: [UInt32: RawFrame],
                 currentLayout: @escaping @Sendable () throws -> DisplayLayout,
-                windowSource: any WindowCaptureSource, excluding: Set<String>) async throws -> VisionShot {
+                windowSource: any WindowCaptureSource, excluding: Set<String>,
+                displaySource: any DisplayCaptureSource) async throws -> VisionShot {
         try Task.checkCancellation()
         guard maxLongEdge > 0, (0...1).contains(quality) else { throw VisionError.invalidRequest }
         let selected: DisplayInfo
@@ -142,9 +145,7 @@ actor VisionRenderer {
         switch request {
         case .window(let pid, let windowID):
             guard pid > 0 else { throw VisionError.invalidRequest }
-            var excluded = excluding
-            if let ownBundle = Bundle.main.bundleIdentifier { excluded.insert(ownBundle) }
-            let policy = ScreenPolicy(excluded: excluded, ownPID: getpid())
+            let policy = ScreenPolicy(excluding: excluding)
             let windows = try await windowSource.windows(pid: pid)
             let candidates = windows.filter {
                 $0.pid == pid && $0.layer == 0 && !$0.frame.isEmpty && !$0.frame.isInfinite &&
@@ -160,7 +161,9 @@ actor VisionRenderer {
             let axSize = window.windowID.flatMap { windowSource.axSize(pid: pid, windowID: $0) }
             let original = try await window.capture(maxLongEdge)
             try Task.checkCancellation()
-            let image = try Self.resized(original, maxLongEdge: maxLongEdge)
+            let canvas = try Self.windowCanvas(original, maxLongEdge: maxLongEdge)
+            let gray = try GraySample.make(bgra: canvas)
+            guard let image = canvas.makeImage() else { throw VisionError.encodingFailed }
             let size = CGSize(width: image.width, height: image.height)
             func overlap(_ display: DisplayInfo) -> CGFloat {
                 let rect = window.frame.intersection(display.frame)
@@ -170,7 +173,7 @@ actor VisionRenderer {
             let region = ShotRegion(displayID: display.displayID, imageRect: CGRect(origin: .zero, size: size),
                                     quartzRegion: window.frame)
             let valid = window.isOnScreen && overlap(display) > 0
-            return VisionShot(jpeg: try Self.jpeg(image, quality: quality), generation: layout.generation,
+            return VisionShot(jpeg: try Self.jpeg(image, quality: quality), gray: gray, generation: layout.generation,
                               regions: [region], pixelSize: size, windowID: window.windowID, windowTitle: window.title,
                               axSize: axSize, scSize: window.frame.size,
                               capturedAt: Date(), currentLayout: currentLayout,
@@ -209,8 +212,22 @@ actor VisionRenderer {
             selected = display
         }
 
+        var available = frames
+        let requested = request == .composite ? layout.displays : [selected]
+        let now = Date()
+        let needed = requested.filter { display in
+            guard let raw = frames[display.displayID] else { return true }
+            return !(0...0.5).contains(now.timeIntervalSince(raw.capturedAt))
+        }
+        if !needed.isEmpty {
+            let fresh = try await displaySource.capture(needed, excluding: excluding)
+            try Task.checkCancellation()
+            // A failed tile must not fall back to a stale frame.
+            for display in needed { available[display.displayID] = fresh[display.displayID] }
+        }
+
         func tile(_ display: DisplayInfo, rect: CGRect, origin: CGPoint, thumbnail: Bool) throws -> Tile {
-            guard let raw = frames[display.displayID] else { throw VisionError.missingFrame }
+            guard let raw = available[display.displayID] else { throw VisionError.missingFrame }
             guard layout.isCurrent(raw.meta), raw.meta.displayID == display.displayID else {
                 throw VisionError.staleDisplay
             }
@@ -253,17 +270,17 @@ actor VisionRenderer {
             try tile.raw.draw(crop: tile.crop, into: target, context: canvas)
             if index > 0 { Self.badge(tile.number, target: target, context: canvas) }
         }
+        let gray = try GraySample.make(bgra: canvas)
         guard let image = canvas.makeImage() else { throw VisionError.encodingFailed }
-        return VisionShot(jpeg: try Self.jpeg(image, quality: quality), generation: layout.generation,
+        return VisionShot(jpeg: try Self.jpeg(image, quality: quality), gray: gray, generation: layout.generation,
                           regions: tiles.map(\.region), pixelSize: bounds.size, windowID: nil, windowTitle: nil,
                           axSize: nil, scSize: nil, capturedAt: main.raw.capturedAt,
                           currentLayout: currentLayout, coordinatesValid: true)
     }
 
-    private static func resized(_ image: CGImage, maxLongEdge: Int) throws -> CGImage {
+    private static func windowCanvas(_ image: CGImage, maxLongEdge: Int) throws -> CGContext {
         let edge = max(image.width, image.height)
-        guard edge > maxLongEdge else { return image }
-        let scale = CGFloat(maxLongEdge) / CGFloat(edge)
+        let scale = min(1, CGFloat(maxLongEdge) / CGFloat(edge))
         let width = max(1, Int((CGFloat(image.width) * scale).rounded()))
         let height = max(1, Int((CGFloat(image.height) * scale).rounded()))
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -271,8 +288,7 @@ actor VisionRenderer {
         else { throw VisionError.encodingFailed }
         context.interpolationQuality = .high
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        guard let resized = context.makeImage() else { throw VisionError.encodingFailed }
-        return resized
+        return context
     }
 
     private static func jpeg(_ image: CGImage, quality: Double) throws -> Data {

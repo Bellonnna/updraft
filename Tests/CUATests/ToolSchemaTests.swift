@@ -160,4 +160,33 @@ import Testing
         let items = ((act?["properties"] as? [String: Any])?["steps"] as? [String: Any])?["items"] as? [String: Any]
         #expect(items?["required"] == nil, "type must not be required")
     }
+
+    @Test func indexMayBeANumericStringOrElementIndex() throws {
+        for step: [String: Any] in [["type": "press", "index": "4", "version": "77"],
+                                    ["type": "press", "element_index": 4, "state_version": 77]] {
+            let a = try CUAToolSchema.action(step)
+            guard case .press(.ref(let r)) = a else { Issue.record("\(a)"); continue }
+            #expect(r.index == 4 && r.stateVersion == 77)
+        }
+        #expect(throws: (any Error).self) { try CUAToolSchema.action(["type": "press", "index": true, "version": 1]) }
+        #expect(throws: (any Error).self) { try CUAToolSchema.action(["type": "press", "index": 4]) }
+    }
+
+    @Test func missingVersionIsFilledFromTheLastRead() throws {
+        let raw = #"[{"type":"press","index":3},{"type":"drag","from":{"element_index":"5"},"x":1,"y":2},{"type":"press","index":2,"version":9}]"#
+        let filled = CUAToolSchema.fillVersion(raw, version: 41) as? [[String: Any]]
+        #expect(CUAToolSchema.integer(filled?[0]["version"]) == 41)
+        #expect(CUAToolSchema.integer((filled?[1]["from"] as? [String: Any])?["version"]) == 41)
+        #expect(CUAToolSchema.integer(filled?[2]["version"]) == 9)
+        // Without a prior read nothing is invented and the step still fails closed.
+        #expect(CUAToolSchema.fillVersion(raw, version: nil) as? String == raw)
+        let steps = try CUAToolSchema.steps(CUAToolSchema.fillVersion(["type": "press", "index": 3], version: 41))
+        guard case .press(.ref(let r)) = steps[0].action else { Issue.record("\(steps[0].action)"); return }
+        #expect(r.stateVersion == 41)
+    }
+
+    @Test func keyPartsJoin() throws {
+        let a = try CUAToolSchema.action(["type": "press_key", "keys": ["cmd", "shift", "z"]])
+        guard case .pressKey("cmd+shift+z") = a else { Issue.record("\(a)"); return }
+    }
 }

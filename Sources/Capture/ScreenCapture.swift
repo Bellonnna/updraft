@@ -34,6 +34,11 @@ public struct RawFrame: @unchecked Sendable {
     }
 }
 
+/// One snapshot per requested display, without a persistent stream.
+public protocol DisplayCaptureSource: Sendable {
+    func capture(_ displays: [DisplayInfo], excluding: Set<String>) async throws -> [UInt32: RawFrame]
+}
+
 public protocol ScreenCapturing: Sendable {
     func setFailureHandler(_ handler: (@Sendable (Error) -> Void)?)
     func start(active: Bool, excluding: Set<String>, onFrame: @escaping @Sendable (CapturedFrame) -> Void) async throws
@@ -77,7 +82,7 @@ protocol ScreenEncoding: Sendable {
 public final class ScreenCapture: ScreenCapturing {
     private let displayID: UInt32?
     private let source: DisplayStreams
-    private let encoder: any ScreenEncoding
+    private let encoder: (any ScreenEncoding)?
     private let rawFeed = MediaStream<RawFrame>(capacity: 2)
     private let worker = DispatchQueue(label: "updraft.screen.jpeg", qos: .utility)
 
@@ -95,7 +100,12 @@ public final class ScreenCapture: ScreenCapturing {
 
     public convenience init(displayID: UInt32? = nil,
                             layout: @escaping @Sendable () throws -> DisplayLayout = { try DisplayLayout.current() }) {
-        self.init(displayID: displayID, layout: layout, factory: { _ in KitScreenSource() }, encoder: JPEGEncoder())
+        self.init(displayID: displayID, layout: layout, rawOnly: false)
+    }
+
+    convenience init(displayID: UInt32? = nil, layout: @escaping @Sendable () throws -> DisplayLayout, rawOnly: Bool) {
+        self.init(displayID: displayID, layout: layout, factory: { _ in KitScreenSource() },
+                  encoder: rawOnly ? nil : JPEGEncoder())
     }
 
     convenience init(displayID: UInt32? = nil, source: any ScreenSource, encoder: any ScreenEncoding) {
@@ -103,7 +113,7 @@ public final class ScreenCapture: ScreenCapturing {
     }
 
     init(displayID: UInt32? = nil, layout: (@Sendable () throws -> DisplayLayout)?,
-         factory: @escaping @Sendable (UInt32?) -> any ScreenSource, encoder: any ScreenEncoding) {
+         factory: @escaping @Sendable (UInt32?) -> any ScreenSource, encoder: (any ScreenEncoding)?) {
         self.displayID = displayID
         self.source = DisplayStreams(layout: layout, factory: factory)
         self.encoder = encoder
@@ -167,6 +177,7 @@ public final class ScreenCapture: ScreenCapturing {
             s.layoutVersion = version
             s.selected = display
             s.encoded = nil
+            guard encoder != nil else { return false }
             // Static screens may only produce idle samples after the pointer crosses.
             s.pending = display.flatMap { s.latest[$0] }
             guard s.pending != nil, !s.busy else { return false }
@@ -186,7 +197,7 @@ public final class ScreenCapture: ScreenCapturing {
             s.latest[display] = raw
             rawFeed.yield(raw)
             if s.selected == nil { s.selected = display }
-            guard s.selected == display else { return false }
+            guard encoder != nil, s.selected == display else { return false }
             s.pending = raw
             guard !s.busy else { return false }
             s.busy = true
@@ -197,7 +208,7 @@ public final class ScreenCapture: ScreenCapturing {
 
     private func encodePending(session: UUID, onFrame: @escaping @Sendable (CapturedFrame) -> Void) {
         worker.async { [weak self] in
-            guard let self else { return }
+            guard let self, let encoder else { return }
             while let raw = state.withLock({ s -> RawFrame? in
                 guard s.session == session else { return nil }
                 guard let next = s.pending else { s.busy = false; return nil }
@@ -307,6 +318,59 @@ private final class ScreenOutput: NSObject, SCStreamOutput, SCStreamDelegate, Se
     }
 }
 
+extension ScreenPolicy {
+    init(excluding: Set<String>) {
+        var blocked = excluding
+        if let bundle = Bundle.main.bundleIdentifier { blocked.insert(bundle) }
+        self.init(excluded: blocked, ownPID: getpid())
+    }
+
+    func filter(for displayID: UInt32, in content: SCShareableContent) throws -> SCContentFilter {
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+            throw ScreenError.missingDisplay
+        }
+        // Include only already checked processes. New sensitive apps cannot appear between refreshes.
+        let allowed = content.applications.filter { allows(pid: $0.processID, bundle: $0.bundleIdentifier) }
+        guard !allowed.isEmpty else { throw ScreenError.noAllowedApplications }
+        return SCContentFilter(display: display, including: allowed, exceptingWindows: [])
+    }
+
+    static func config(display: DisplayInfo, fps: Int? = nil) -> SCStreamConfiguration {
+        let size = ScreenPolicy.size(for: display)
+        let config = SCStreamConfiguration()
+        config.width = Int(size.width)
+        config.height = Int(size.height)
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        if let fps {
+            config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+            config.queueDepth = 5
+        }
+        config.showsCursor = false
+        config.capturesAudio = false
+        return config
+    }
+}
+
+struct KitDisplaySource: DisplayCaptureSource {
+    func capture(_ displays: [DisplayInfo], excluding: Set<String>) async throws -> [UInt32: RawFrame] {
+        let policy = ScreenPolicy(excluding: excluding)
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        var frames = [UInt32: RawFrame]()
+        for display in displays {
+            try Task.checkCancellation()
+            let filter = try policy.filter(for: display.displayID, in: content)
+            let sample = try await SCScreenshotManager.captureSampleBuffer(
+                contentFilter: filter, configuration: ScreenPolicy.config(display: display))
+            guard sample.isValid, let image = sample.imageBuffer else { throw VisionError.missingFrame }
+            let size = CGSize(width: CVPixelBufferGetWidth(image), height: CVPixelBufferGetHeight(image))
+            let meta = try FrameMeta(pixelSize: size, quartzRegion: display.frame, displayID: display.displayID,
+                                     layoutVersion: display.layoutVersion)
+            frames[display.displayID] = RawFrame(buffer: image, meta: meta, capturedAt: Date())
+        }
+        return frames
+    }
+}
+
 private actor KitScreenSource: ScreenSource {
     private var stream: SCStream?
     private var output: ScreenOutput?
@@ -315,26 +379,7 @@ private actor KitScreenSource: ScreenSource {
 
     private static func filter(for displayID: UInt32, policy: ScreenPolicy) async throws -> SCContentFilter {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-            throw ScreenError.missingDisplay
-        }
-        // Include only already checked processes. New sensitive apps cannot appear between refreshes.
-        let allowed = content.applications.filter { policy.allows(pid: $0.processID, bundle: $0.bundleIdentifier) }
-        guard !allowed.isEmpty else { throw ScreenError.noAllowedApplications }
-        return SCContentFilter(display: display, including: allowed, exceptingWindows: [])
-    }
-
-    private static func config(display: DisplayInfo, fps: Int) -> SCStreamConfiguration {
-        let size = ScreenPolicy.size(for: display)
-        let config = SCStreamConfiguration()
-        config.width = Int(size.width)
-        config.height = Int(size.height)
-        config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        config.queueDepth = 5
-        config.showsCursor = false
-        config.capturesAudio = false
-        return config
+        return try policy.filter(for: displayID, in: content)
     }
 
     private static func runningPIDs() -> Set<pid_t> {
@@ -349,9 +394,7 @@ private actor KitScreenSource: ScreenSource {
         let id = UUID()
         session = id
         let target = displayID ?? CGMainDisplayID()
-        var blocked = excluding
-        if let bundle = Bundle.main.bundleIdentifier { blocked.insert(bundle) }
-        let policy = ScreenPolicy(excluded: blocked, ownPID: getpid())
+        let policy = ScreenPolicy(excluding: excluding)
         do {
             let pids = Self.runningPIDs()
             let filter = try await Self.filter(for: target, policy: policy)
@@ -359,7 +402,8 @@ private actor KitScreenSource: ScreenSource {
             guard let display = try DisplayLayout.current().displays.first(where: { $0.displayID == target })
             else { throw ScreenError.missingDisplay }
             let output = ScreenOutput(screen: display, failure: failure, idle: idle, deliver: deliver)
-            let stream = SCStream(filter: filter, configuration: Self.config(display: display, fps: fps), delegate: output)
+            let config = ScreenPolicy.config(display: display, fps: fps)
+            let stream = SCStream(filter: filter, configuration: config, delegate: output)
             try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: DispatchQueue(label: "updraft.screen"))
             self.stream = stream
             self.output = output
@@ -387,7 +431,7 @@ private actor KitScreenSource: ScreenSource {
 
     func setFPS(_ fps: Int) async throws {
         guard let stream, let output else { throw ScreenError.notRunning }
-        try await stream.updateConfiguration(Self.config(display: output.screen, fps: fps))
+        try await stream.updateConfiguration(ScreenPolicy.config(display: output.screen, fps: fps))
     }
 
     func stop() async {

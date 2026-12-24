@@ -126,7 +126,7 @@ class MaterialCard: NSView {
 }
 
 @MainActor
-final class CardPanel: FloatingPanel {
+class CardPanel: FloatingPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
     private var dismissal: Task<Void, Never>?

@@ -24,7 +24,7 @@ enum ExecSmoke {
                 let t = String(format: "%6.2fs", Date().timeIntervalSince(start))
                 switch e {
                 case .progress(_, let p): print(t, "progress:", p)
-                case .needsConfirmation(let tid, let p):
+                case .needsConfirmation(let tid, let p, _):
                     print(t, "needsConfirmation:", p, "→ auto-reject in smoke test")
                     try? await hub.confirm(tid, approved: false)
                 case .taskChanged(let s):

@@ -12,6 +12,7 @@ public actor LiveAXBackend: AXBackend {
         let window: AXUIElement?
         let handles: [AXUIElement]
         let labels: [Int: AXUIElement]
+        var joined: [Int: [AXUIElement]] = [:]
     }
     private var snapshot: Snapshot?
     private var history = ElementHistory<AXUIElement>()
@@ -395,6 +396,14 @@ public actor LiveAXBackend: AXBackend {
             elements[index].title = label
             labels[index] = sources[source]
         }
+        var joined = [Int: [AXUIElement]]()
+        for (target, captions) in Outline.joinedSources(outline) {
+            let index = outline[target].index
+            guard elements.indices.contains(index), labels[index] == nil,
+                  let label = Outline.joinedLabel(captions.map { outline[$0] }) else { continue }
+            elements[index].title = label
+            joined[index] = captions.map { sources[$0] }
+        }
         let process = writer.identity(pid: app.pid)
         let version = history.update(pid: app.pid, process: process, window: root,
                                      handles: handles, elements: elements)
@@ -405,7 +414,7 @@ public actor LiveAXBackend: AXBackend {
                              windowID: windowID, windowNumber: number, windowFrame: windowFrame,
                              windowVisible: windowFrame != nil,
                              displayFrames: displays.map(\.frame))
-        snapshot = Snapshot(state: state, process: process, window: root, handles: handles, labels: labels)
+        snapshot = Snapshot(state: state, process: process, window: root, handles: handles, labels: labels, joined: joined)
         return (state, populated ? true : (incomplete ? nil : false))
     }
 
@@ -427,6 +436,9 @@ public actor LiveAXBackend: AXBackend {
         if let label = snapshot?.labels[prior.index],
            current.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
             current.title = try Outline.staticLabel(info(attributes(label, Self.fields), at: -1, actions: []))
+        } else if let captions = snapshot?.joined[prior.index],
+                  current.title?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            current.title = try Outline.joinedLabel(captions.map { try info(attributes($0, Self.fields), at: -1, actions: []) })
         }
         return current
     }
@@ -679,11 +691,17 @@ public actor LiveAXBackend: AXBackend {
             try InputEvents.checkKeyboardSafety(action, secure: IsSecureEventInputEnabled())
             let control: (node: AXUIElement, prior: UIElementInfo)?
             var remoteFocus: AXUIElement?
+            // The app's own focused element wins over per-node AXFocused flags: some apps
+            // (Calculator's history cells) report AXFocused=true on several rows at once, and
+            // picking the first of those made every untargeted key press fail as "focus changed".
+            let appFocus = action.keyboardTarget == nil ? try focused(kAXFocusedUIElementAttribute, pid: pid) : nil
             if case .ref(let ref) = action.keyboardTarget {
                 control = try lookup(ref, pid: pid)
-            } else if let row = snapshot.state.elements.first(where: \.focused) {
+            } else if let node = appFocus, let i = snapshot.handles.firstIndex(where: { CFEqual($0, node) }) {
+                control = try lookup(snapshot.state.ref(i), pid: pid)
+            } else if appFocus == nil, let row = snapshot.state.elements.first(where: \.focused) {
                 control = try lookup(snapshot.state.ref(row.index), pid: pid)
-            } else if let node = try focused(kAXFocusedUIElementAttribute, pid: pid) {
+            } else if let node = appFocus {
                 // The focused node can lie beyond the capped outline.
                 var owner: pid_t = 0
                 guard AXUIElementGetPid(node, &owner) == .success else { throw CUAError.stale("process") }

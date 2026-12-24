@@ -321,6 +321,12 @@ public final class CascadeProvider: RealtimeProvider, @unchecked Sendable {
         emit(.assistantTurnDone)
     }
 
+    /// Same path as a recognized utterance (the screen is attached the same way), without speech recognition.
+    public func sendUserText(_ text: String) async {
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        startTurn(userText: text)
+    }
+
     public func sendToolResult(callID: String, outputJSON: String) async {
         await brain.submitToolResult(callID: callID, outputJSON: outputJSON)
     }

@@ -40,6 +40,8 @@ public final class GPTLiveProvider: RealtimeProvider, @unchecked Sendable {
     public let acceptsFasterThanRealtimeAudio = false
     /// Video needs WebRTC; over WebSocket we only send explicit looks.
     public let wantsLiveVideo = false
+    /// Billed per minute of session.
+    public let allowsSpeculativeConnect = false
     public let events: AsyncStream<RealtimeEvent>
     private let cont: AsyncStream<RealtimeEvent>.Continuation
     private let options: Options

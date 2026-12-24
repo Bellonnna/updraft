@@ -12,6 +12,9 @@ public protocol Executor: Sendable {
     func cancel(_ taskID: TaskID) async
     /// Answer the most recent `.needsConfirmation` for this task.
     func resolveConfirmation(_ taskID: TaskID, approved: Bool) async throws
+    /// Same, with the user's full choice. `.always` only arrives for a confirmation the executor offered with
+    /// `allowAlways`; the executor's own tool then remembers it (Updraft never does).
+    func resolveConfirmation(_ taskID: TaskID, decision: ConfirmDecision) async throws
     /// Start the expensive part (process spawn, handshake, session) ahead of a likely task, e.g. while the user is
     /// still talking. Must be cheap to call repeatedly and must not spend model tokens.
     func prewarm() async
@@ -23,6 +26,10 @@ public extension Executor {
     /// Default: treat approval as a steering message; rejection cancels the task.
     func resolveConfirmation(_ taskID: TaskID, approved: Bool) async throws {
         if approved { try await steer(taskID, "用户已确认，继续执行。") } else { await cancel(taskID) }
+    }
+
+    func resolveConfirmation(_ taskID: TaskID, decision: ConfirmDecision) async throws {
+        try await resolveConfirmation(taskID, approved: decision != .deny)
     }
 }
 
@@ -88,6 +95,11 @@ public protocol RealtimeProvider: AnyObject, Sendable {
     var acceptsFasterThanRealtimeAudio: Bool { get }
     /// Requirement (not just an extension member) so calls on `any RealtimeProvider` dispatch dynamically.
     var wantsLiveVideo: Bool { get }
+    /// The most frames per second the model actually takes (Gemini Live keeps 1 and drops the rest silently).
+    var maxVideoFPS: Int { get }
+    /// Whether connecting ahead of a wake (on any speech heard in standby) is free. Providers that bill or count
+    /// sessions say no, or every overheard conversation would open one.
+    var allowsSpeculativeConnect: Bool { get }
     var events: AsyncStream<RealtimeEvent> { get }
     func connect(_ config: RealtimeSessionConfig) async throws
     func sendAudio(_ pcm16k: Data)
@@ -95,6 +107,8 @@ public protocol RealtimeProvider: AnyObject, Sendable {
     func injectContext(_ pack: ContextPack) async
     func injectNotice(_ text: String, priority: NoticePriority) async
     func sendToolResult(callID: String, outputJSON: String) async
+    /// A user turn the user typed instead of said. The model answers it like speech.
+    func sendUserText(_ text: String) async
     /// Stop the assistant's current speech (barge-in from app side).
     func interrupt()
     func close() async
@@ -106,6 +120,12 @@ public extension RealtimeProvider {
     /// Whether the provider wants the continuous live screen stream while active. Providers that pay
     /// per image (text models behind a cascade) say no and only get frames from explicit looks.
     var wantsLiveVideo: Bool { true }
+    var maxVideoFPS: Int { 5 }
+    var allowsSpeculativeConnect: Bool { true }
+    /// Fallback for providers without a user-text input: an urgent notice that says what it is.
+    func sendUserText(_ text: String) async {
+        await injectNotice("【用户打字输入的话（不是后台任务）】\(text)", priority: .urgent)
+    }
     /// Live-video providers already see the screen; they ignore turn frames.
     func setTurnFrameSource(_ source: TurnFrameSource?) {}
 }

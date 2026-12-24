@@ -156,6 +156,12 @@ public final class OpenAIRealtimeProvider: RealtimeProvider, @unchecked Sendable
         }
     }
 
+    public func sendUserText(_ text: String) async {
+        enqueue(["type": "conversation.item.create", "item": ["type": "message", "role": "user",
+                                                                "content": [["type": "input_text", "text": text]]]])
+        requestResponse(["type": "response.create"], userTurn: true)
+    }
+
     public func sendToolResult(callID: String, outputJSON: String) async {
         enqueue(["type": "conversation.item.create", "item": ["type": "function_call_output", "call_id": callID, "output": outputJSON]])
         requestResponse(["type": "response.create"])

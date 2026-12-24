@@ -17,6 +17,8 @@ public enum InteractionMode: String, Sendable, Codable {
 
 public enum WakeSource: String, Sendable, Codable {
     case hotkey, wakeWord, click, taskEvent, providerStandby
+    /// The user typed instead of talking (meetings, quiet places): no microphone uplink, no pre-roll audio.
+    case typed
 }
 
 // MARK: - Context captured around a wake
@@ -116,12 +118,16 @@ public struct TaskSnapshot: Sendable, Codable {
     public var updatedAt: Date
 }
 
+/// The user's answer to a confirmation, from a physical click on the local approval card.
+public enum ConfirmDecision: Sendable, Equatable { case deny, once, always }
+
 /// Events an executor emits while working.
 public enum ExecEvent: Sendable, Equatable {
     case started(sessionRef: String?)
     case progress(String)
-    /// Executor wants a human decision before a consequential step.
-    case needsConfirmation(prompt: String)
+    /// Executor wants a human decision before a consequential step. `allowAlways`: the executor's tool can
+    /// remember an approval itself (Codex per-app approvals), so the user may also choose 始终允许.
+    case needsConfirmation(prompt: String, allowAlways: Bool = false)
     case artifact(name: String, path: String)
     case done(summary: String)
 }
@@ -147,5 +153,5 @@ public enum NoticePriority: Int, Sendable, Codable, Comparable {
 public enum HubEvent: Sendable {
     case taskChanged(TaskSnapshot)
     case progress(TaskID, String)
-    case needsConfirmation(TaskID, prompt: String)
+    case needsConfirmation(TaskID, prompt: String, allowAlways: Bool = false)
 }

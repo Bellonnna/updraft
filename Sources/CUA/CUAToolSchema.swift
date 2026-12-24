@@ -96,10 +96,17 @@ public enum CUAToolSchema {
                           descriptionContains: d["description_contains"] as? String)
     }
 
+    /// Integers sent as numbers or numeric strings ("12"); booleans never count.
+    public static func integer(_ v: Any?) -> Int64? {
+        if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return n.int64Value }
+        if let s = v as? String { return Int64(s.trimmingCharacters(in: .whitespaces)) }
+        return nil
+    }
+
     public static func target(_ a: [String: Any]) throws -> ElementTarget {
-        if let i = (a["index"] as? NSNumber)?.intValue {
-            guard let v = (a["version"] as? NSNumber)?.uint64Value else { throw BadArgs(description: "index 需要同时给 version") }
-            return .ref(ElementRef(index: i, stateVersion: v))
+        if let i = integer(a["index"] ?? a["element_index"]), i >= 0 {
+            guard let v = integer(a["version"] ?? a["state_version"]), v >= 0 else { throw BadArgs(description: "index 需要同时给 version") }
+            return .ref(ElementRef(index: Int(i), stateVersion: UInt64(v)))
         }
         if let s = selector(a["selector"]) ?? selector(a) { return .selector(s) }   // selector keys may sit on the step itself
         throw BadArgs(description: "需要 index+version 或 selector")
@@ -114,9 +121,11 @@ public enum CUAToolSchema {
 
     public static func action(_ a: [String: Any]) throws -> CUAAction {
         // Models often name the payload after the action; accept the common aliases.
-        let value = (a["value"] ?? a["text"] ?? a["key"] ?? a["keys"]) as? String
+        let raw = a["value"] ?? a["text"] ?? a["key"] ?? a["keys"]
+        // A shortcut sent as parts (["cmd", "s"]) is the same as "cmd+s".
+        let value = (raw as? String) ?? (raw as? [String]).map { $0.joined(separator: "+") }
         func optionalTarget() throws -> ElementTarget? {
-            let explicit = (selectorKeys + ["index", "selector"]).contains { a[$0] != nil }
+            let explicit = (selectorKeys + ["index", "element_index", "selector"]).contains { a[$0] != nil }
             return explicit ? try target(a) : nil
         }
         switch a["type"] as? String {
@@ -214,7 +223,28 @@ public enum CUAToolSchema {
         }
     }
 
+    /// Steps that name an element by index but leave out the version get the version of the last
+    /// state this client read for the app. Staleness is still checked against that version.
+    public static func fillVersion(_ o: Any?, version: UInt64?) -> Any? {
+        guard let version else { return o }
+        var o = o
+        if let s = o as? String, let d = s.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: d) { o = parsed }
+        if let one = o as? [String: Any] { o = [one] }
+        guard let arr = o as? [[String: Any]] else { return o }
+        func fill(_ d: [String: Any]) -> [String: Any] {
+            var d = d
+            if (d["index"] ?? d["element_index"]) != nil, (d["version"] ?? d["state_version"]) == nil { d["version"] = NSNumber(value: version) }
+            for k in ["from", "action"] { if let inner = d[k] as? [String: Any] { d[k] = fill(inner) } }
+            return d
+        }
+        return arr.map(fill)
+    }
+
     public static func steps(_ o: Any?) throws -> [ActStep] {
+        // Some models send the array as a JSON string, or a single step object.
+        var o = o
+        if let s = o as? String, let d = s.data(using: .utf8) { o = try? JSONSerialization.jsonObject(with: d) }
+        if let one = o as? [String: Any] { o = [one] }
         guard let arr = o as? [[String: Any]], !arr.isEmpty else { throw BadArgs(description: "steps 不能为空") }
         var out: [ActStep] = []
         for s in arr {

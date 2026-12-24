@@ -5,6 +5,16 @@ import DesignSystem
 
 @MainActor
 class FloatingPanel: NSPanel {
+    /// Whether screenshots and screen recordings (the user's, or another app's) include Updraft's overlays.
+    /// Updraft's own captures never see them either way: they exclude this process by pid and bundle.
+    static var capturable: Bool {
+        get { UserDefaults.standard.object(forKey: "overlayInScreenshots") as? Bool ?? true }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "overlayInScreenshots")
+            for window in NSApp.windows where window is FloatingPanel { window.sharingType = newValue ? .readOnly : .none }
+        }
+    }
+
     init(rect: CGRect, interactive: Bool) {
         super.init(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
@@ -14,7 +24,7 @@ class FloatingPanel: NSPanel {
         hasShadow = interactive
         hidesOnDeactivate = false
         ignoresMouseEvents = !interactive
-        sharingType = .none
+        sharingType = Self.capturable ? .readOnly : .none
         level = interactive ? NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1) : .statusBar
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         animationBehavior = .none

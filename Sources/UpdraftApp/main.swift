@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import UpdraftCore
 import Interaction
 import Overlay
+import DesignSystem
 import Capture
 import Executors
 import Realtime
@@ -25,13 +26,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let leases = InputLeaseManager()
     private var controller: InteractionController?
     private var presenceTask: Task<Void, Never>?
+    /// Default input/output device listener (headphones on/off).
+    private var audioDevices: AnyObject?
     private let agentInputWindows = AgentInputWindows(listen: true)
     private var powerKeeper: PowerKeeper?
     private var hotkey: HotKey?
+    private var composeHotkey: HotKey?
     private var toggleItem: NSMenuItem!
     private var statusLine: NSMenuItem!
     private var pauseItem: NSMenuItem!
     private var tasksMenu = NSMenu()
+    private var replyMenu = NSMenu()
+    static let replyStyleChanged = Notification.Name("dev.updraft.replyStyleChanged")
     private var modelLabel = "未连接模型"
     private var paused = false
     private var onboarding: OnboardingWindowController?
@@ -107,6 +113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Echo cancellation: default `auto` = on for the built-in speakers, off for headphones (see EchoMode).
         echoOn = EchoMode.current.resolved
         recorder = PreRollRecorder(wakeWords: .init(), voiceProcessing: echoOn)
+        audioDevices = MicrophoneChoice.observeDefaultDevices { [weak self] in self?.audioRouteChanged() }
         adapter.onStandby = { [weak self] in
             guard let self, ProcessInfo.processInfo.environment["UPDRAFT_NO_CAPTURE"] != "1" else { return }
             Task { try? await self.startStandby(); self.active = false }
@@ -121,9 +128,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         overlay.onStop = { [weak self] in self?.emergencyStop() }
         overlay.onEmergencyStop = { [weak self] in self?.emergencyStop() }
+        overlay.onToggle = { [weak self] in self?.toggle() }
+        overlay.onCompose = { [weak self] in self?.compose() }
+        overlay.setTextOnly(Self.storedReplyStyle == .text)
 
-        hotkey = HotKey(keyCode: kVK_Space, modifiers: controlKey | optionKey, id: 1) { [weak self] in self?.toggle() }
+        hotkey = HotKey(keyCode: kVK_Space, modifiers: controlKey | optionKey, id: 1) { [weak self] in self?.hotkeyPressed() }
         if hotkey == nil { overlay.toast("⌃⌥Space 被其他应用占用了。可以从菜单栏唤醒", kind: .warning) }
+        composeHotkey = HotKey(keyCode: kVK_Return, modifiers: controlKey | optionKey, id: 2) { [weak self] in self?.compose() }
+        if composeHotkey == nil { appLog.write("⌃⌥Return 被其他应用占用了，打字提问只能从悬浮条或菜单打开") }
 
         if OnboardingWindowController.needed && !selftest {
             onboarding = OnboardingWindowController(settings: SettingsWindowController.shared.model)
@@ -163,7 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
                 _ = await withCheckedContinuation { c in SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0) } }
             }
-            do { try await startStandby(); reportAudio(); appLog.write("待机缓冲已启动，mode=\(recorder.mode) 屏幕=\(recorder.screenError.map { "不可用(\($0))" } ?? "正常") 唤醒词错误=\(String(describing: recorder.wakeWordError)) 麦克风=\(recorder.audioError.map { "不可用(\($0))" } ?? "正常") 回声消除=\(EchoMode.current.rawValue)→\(!echoOn ? "关" : recorder.voiceProcessingError.map { "失败(\($0))" } ?? "开") 输出=\(AudioRoute.outputDescription())") }
+            do { try await startStandby(); reportAudio(); appLog.write("待机缓冲已启动，mode=\(recorder.mode) 屏幕=\(recorder.screenError.map { "不可用(\($0))" } ?? "正常") 唤醒词错误=\(String(describing: recorder.wakeWordError)) 麦克风=\(recorder.audioError.map { "不可用(\($0))" } ?? "正常") 回声消除=\(EchoMode.current.rawValue)→\(!echoOn ? "关" : recorder.voiceProcessingError.map { "失败(\($0))" } ?? "开") 输出=\(AudioRoute.outputDescription()) 录音=\(MicrophoneChoice.describe())") }
             catch { appLog.write("待机缓冲启动失败：\(error)"); overlay.toast("聆听没有启动：\(error.localizedDescription)。请在设置 → 权限里检查屏幕录制和麦克风", kind: .error) }
         }
 
@@ -173,13 +185,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if selftest {
             let log = AppLog(name: "selftest", truncate: true)
             let model = UserDefaults.standard.string(forKey: "subscriptionModel") ?? "gpt-6-luna"
-            let base = CascadeProvider(brain: CodexSubscriptionBrain(config: .init(model: model)),
-                                       stt: AppleSpeechToText(), tts: AppleTextToSpeech())
+            // `--provider <id> --selftest`: run the script against that provider instead of the cascade.
+            let base: any RealtimeProvider = (Self.argValue("--provider") != nil ? makeProvider() : nil)
+                ?? CascadeProvider(brain: CodexSubscriptionBrain(config: .init(model: model)),
+                                   stt: AppleSpeechToText(), tts: AppleTextToSpeech())
             let logged = LoggingProvider(base: base, log: log)
             selfTestLog = log
             // `--selftest "句子1" "句子2"` replaces the default script.
-            let custom = CommandLine.arguments.drop { $0 != "--selftest" }.dropFirst().filter { !$0.hasPrefix("-") }
-            selfTestMic = SyntheticMic(phrases: !custom.isEmpty ? Array(custom) : [
+            let custom = CommandLine.arguments.drop { $0 != "--selftest" }.dropFirst().filter { !$0.hasPrefix("-") && $0 != Self.argValue("--provider") }
+            // `--typed`: the phrases are typed (sendTyped) instead of spoken; the mic carries room tone only.
+            selfTestMic = SyntheticMic(phrases: typedSelfTest ? [] : !custom.isEmpty ? Array(custom) : [
                 "你好，能听到我说话吗？",
                 "看一下我屏幕上现在是什么",
                 "帮我记住，我写代码的时候不喜欢被打扰",
@@ -204,6 +219,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        grounder: makeGrounder(), settings: interactionSettings())
         let timingLog = selfTestLog ?? appLog
         await ic.setTurnTimingSink { timingLog.write($0.description) }
+        // The model switched the reply style on request ("别出声"): keep it for next time and tick the menu.
+        await ic.setOnReplyStyle { style in
+            UserDefaults.standard.set(style.rawValue, forKey: "replyStyle")
+            Task { @MainActor in NSApp.delegate.flatMap { $0 as? AppDelegate }?.refreshReplyMenu() }
+        }
+        // The effective style (typed sessions have their own): the HUD marks text-only.
+        await ic.setOnStyle { style in
+            Task { @MainActor in NSApp.delegate.flatMap { $0 as? AppDelegate }?.overlay.setTextOnly(style == .text) }
+        }
         await ic.start()
         // Where the user's attention is: decides how finished work is reported (voice / quiet card / later).
         // Our own real-pointer input (CUA hover/drag) must not look like the user coming back.
@@ -227,7 +251,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshStatus()
         overlay.toast("Updraft 已就绪 · \(modelLabel)", kind: .success)
         controller = ic
-        if let log = selfTestLog, let mic = selfTestMic { await runSelfTest(log: log, mic: mic) }
+        if let log = selfTestLog, let mic = selfTestMic {
+            if typedSelfTest {
+                let custom = CommandLine.arguments.drop { $0 != "--selftest" }.dropFirst()
+                    .filter { !$0.hasPrefix("-") && $0 != Self.argValue("--provider") }
+                await runTypedSelfTest(log: log, mic: mic, provider: provider as? LoggingProvider, phrases: Array(custom))
+            } else {
+                await runSelfTest(log: log, mic: mic)
+            }
+        }
     }
 
     /// The menu choice if it is usable, otherwise the first usable one. Without any key this is the
@@ -240,6 +272,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let argv = CommandLine.arguments
         // Automated runs never chime on the user's speakers.
         if UserDefaults.standard.object(forKey: "noticeSound") as? Bool == false || argv.contains("--selftest") { s.noticeSound = false }
+        if let raw = UserDefaults.standard.string(forKey: "replyStyle"), let style = ReplyStyle(rawValue: raw) { s.replyStyle = style }
+        s.typedReplyStyle = Self.storedTypedReplyStyle
         if let i = argv.firstIndex(of: "--rotate-turns"), i + 1 < argv.count, let n = Int(argv[i + 1]) {
             s.rotateAfterTurns = n
             s.rotateQuietGap = 1
@@ -264,14 +298,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func makeProvider() -> (any RealtimeProvider)? {
         let d = UserDefaults.standard
-        let preferred = d.string(forKey: "realtimeProvider")
+        // `--provider <id>` (testing) overrides the menu choice for this launch only.
+        let preferred = Self.argValue("--provider") ?? d.string(forKey: "realtimeProvider")
         // Full-duplex first: Apple's on-device recognition and speech (the cascade) is the weakest experience.
-        let fallback = ["gptlive", "moss", "openai", "api", "subscription"]
+        let fallback = ["gptlive", "gemini", "moss", "openai", "api", "subscription"]
         let order = (preferred.map { [$0] } ?? []) + fallback.filter { $0 != preferred }
         for id in order {
             switch id {
             case "moss":
                 if let key = Keychain.secret("moss-live", env: "MOSS_API_KEY") { return MossLiveProvider(options: .init(apiKey: key)) }
+            case "gemini":
+                if let key = Keychain.secret("gemini", env: "GEMINI_API_KEY") {
+                    var o = GeminiLiveProvider.Options(apiKey: key)
+                    if let m = d.string(forKey: "geminiLiveModel"), !m.isEmpty { o.model = m }
+                    if let t = d.string(forKey: "geminiThinking"), !t.isEmpty { o.thinkingLevel = t }
+                    return GeminiLiveProvider(options: o)
+                }
             case "gptlive":
                 if let key = Keychain.secret("openai", env: "OPENAI_API_KEY") {
                     var o = GPTLiveProvider.Options(apiKey: key)
@@ -305,13 +347,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return nil
     }
 
+    static func argValue(_ flag: String) -> String? {
+        let a = CommandLine.arguments
+        guard let i = a.firstIndex(of: flag), i + 1 < a.count else { return nil }
+        return a[i + 1]
+    }
+
     static func label(_ id: String) -> String {
         if id.contains("codex-subscription") { return "ChatGPT 订阅（\(id.split(separator: ":").last ?? "")）" }
         if id.contains("openai-compat") { return "自定义 API（\(id.split(separator: ":").last ?? "")）" }
         if id.hasPrefix("gpt-live") { return "GPT-Live" }
         if id.contains("moss") { return "MOSS-Live" }
+        if id.hasPrefix("gemini-live") { return "Gemini Live" }
         if id.contains("openai") { return "OpenAI Realtime" }
         return id
+    }
+
+    private let typedSelfTest = CommandLine.arguments.contains("--typed")
+
+    /// `--selftest --typed "问题" "~念出来的问题"`: each phrase goes through the real typed path (a leading "~"
+    /// asks for voice + text). Checks that no microphone audio reaches the model and that text-only plays nothing.
+    private func runTypedSelfTest(log: AppLog, mic: SyntheticMic, provider: LoggingProvider?, phrases: [String]) async {
+        log.write("打字自检开始，\(phrases.count) 句")
+        let script = phrases.isEmpty ? ["用一句话介绍你自己"] : phrases
+        for raw in script {
+            let voice = raw.hasPrefix("~")
+            let text = voice ? String(raw.dropFirst()) : raw
+            let before = provider?.turns.value ?? 0
+            let played = mic.playedChunks.withLock { $0 }
+            let started = Date()
+            log.write("——— 打字（\(voice ? "说话＋文字" : "只显示文字")）：「\(text)」")
+            await sendTyped(text, style: voice ? .captions : .text)
+            while (provider?.turns.value ?? 0) == before, Date().timeIntervalSince(started) < 40 {
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            let took = Int(Date().timeIntervalSince(started) * 1000)
+            if (provider?.turns.value ?? 0) == before { log.write("（40 秒内没有回答完）") }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)   // a tool call may land right after the turn
+            let chunks = mic.playedChunks.withLock { $0 } - played
+            log.write("结果：\(took)ms 回答完，播放 \(chunks) 段，typing=\(await controller?.typing ?? false) 回答方式=\(await controller?.style.label ?? "?")")
+        }
+        log.write("麦克风上行：\(provider?.uplink.withLock { $0 } ?? -1) 字节（应为 0）")
+        await controller?.goStandby()
+        log.write("待机后 typing=\(await controller?.typing ?? false)")
+        log.write("打字自检结束")
+        await controller?.stop()
+        NSApp.terminate(nil)
     }
 
     private func runSelfTest(log: AppLog, mic: SyntheticMic) async {
@@ -389,6 +470,50 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Actions
 
+    /// ⌃⌥Space: wake, or end the conversation — but in a typed session it means "I can talk now".
+    func hotkeyPressed() {
+        Task {
+            if let c = controller, await c.mode == .active, await c.typing {
+                await wake(.hotkey)
+                overlay.toast("改成语音了，直接说")
+            } else {
+                toggle()
+            }
+        }
+    }
+
+    /// Typing instead of talking. Opens the box under the HUD; sending wakes into a typed session (no microphone
+    /// uplink) or adds a turn to the current one.
+    @objc func compose() {
+        guard controller != nil else { overlay.toast("还没有可用的模型。在设置里选一个", kind: .warning); return }
+        if overlay.isComposing { overlay.hideComposer(); return }
+        overlay.showComposer(speaks: Self.storedTypedReplyStyle != .text) { [weak self] text, speaks in
+            let style: ReplyStyle = speaks ? .captions : .text
+            UserDefaults.standard.set(style.rawValue, forKey: Self.typedReplyStyleKey)
+            Task { await self?.sendTyped(text, style: style) }
+        }
+    }
+
+    private func sendTyped(_ text: String, style: ReplyStyle) async {
+        guard let c = controller else { return }
+        if await c.mode != .active {
+            wakeListener?.cancel()
+            voiceListener?.cancel()
+            do { try await recorder.start(mode: .active) } catch { appLog.write("录制切到 active 失败：\(error)") }
+            appLog.write("唤醒(typed)：recorder.mode=\(recorder.mode)")
+        }
+        appLog.write("打字输入：\(text.count) 字，回答=\(style.label)")
+        do { try await c.sendTyped(text, replyStyle: style) }
+        catch { appLog.write("打字唤醒失败：\(error)"); overlay.toast("连不上模型：\(error.localizedDescription)", kind: .error) }
+        active = await c.mode == .active
+    }
+
+    static let typedReplyStyleKey = "typedReplyStyle"
+    static var storedTypedReplyStyle: ReplyStyle {
+        UserDefaults.standard.string(forKey: typedReplyStyleKey).flatMap(ReplyStyle.init(rawValue:))
+            ?? InteractionController.Settings().typedReplyStyle
+    }
+
     @objc func toggle() {
         Task {
             guard let c = controller else { overlay.toast("还没有可用的模型。在设置里选一个", kind: .warning); return }
@@ -405,12 +530,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func emergencyStop() {
         Task {
             await leases.emergencyStop()
+            let tasks = await hub.list().count
             await hub.cancelAll()
-            await controller?.goStandby()
+            let watches = await controller?.emergencyStop() ?? 0
             try? await startStandby()
             overlay.clear()
-            overlay.toast("已停止所有操作和后台任务", kind: .success)
+            overlay.clearBoards()
+            appLog.write("停止：取消后台任务 \(tasks) 个，哨兵 \(watches) 个")
+            var parts: [String] = []
+            if tasks > 0 { parts.append("\(tasks) 个后台任务") }
+            if watches > 0 { parts.append("\(watches) 个屏幕哨兵") }
+            overlay.toast(parts.isEmpty
+                ? "已停止。没有在跑的任务；网页自己在运行的内容（比如自动播放）需要你手动关掉"
+                : "已停止\(parts.joined(separator: "、"))", kind: .success)
         }
+    }
+
+    /// Headphones connected or removed: decide echo cancellation and the microphone again, then reopen the mic.
+    /// Without this a session that started on the speakers would keep echo cancellation (which forces the Bluetooth
+    /// headset's own mic) after AirPods connect.
+    func audioRouteChanged() {
+        let echo = EchoMode.current.resolved
+        echoOn = echo
+        appLog.write("音频设备变化：输出=\(AudioRoute.outputDescription()) 录音=\(MicrophoneChoice.describe()) 回声消除=\(echo ? "开" : "关")")
+        recorder.restartAudio(voiceProcessing: echo)
     }
 
     /// The recorder keeps running without a microphone (screen only) and retries; tell the user once.
@@ -433,6 +576,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func openSettings() { SettingsWindowController.shared.show() }
+
+    static var storedReplyStyle: ReplyStyle {
+        UserDefaults.standard.string(forKey: "replyStyle").flatMap(ReplyStyle.init(rawValue:)) ?? InteractionController.Settings().replyStyle
+    }
+
+    @objc func chooseReplyStyle(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, ReplyStyle(rawValue: raw) != nil else { return }
+        UserDefaults.standard.set(raw, forKey: "replyStyle")
+        applyStoredReplyStyle()
+    }
+
+    /// The menu or the settings window changed the stored style: apply it to the running session.
+    func applyStoredReplyStyle() {
+        let style = Self.storedReplyStyle
+        refreshReplyMenu()
+        Task { await controller?.setReplyStyle(style) }
+    }
+
+    func refreshReplyMenu() {
+        // The HUD's text-only mark follows the controller's effective style (onStyle): typed sessions differ.
+        if controller == nil { overlay.setTextOnly(Self.storedReplyStyle == .text) }
+        let current = Self.storedReplyStyle.rawValue
+        for item in replyMenu.items { item.state = (item.representedObject as? String) == current ? .on : .off }
+    }
 
     @objc func showAbout() {
         NSApp.activate()
@@ -520,12 +687,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggleItem = NSMenuItem(title: "唤醒", action: #selector(toggle), keyEquivalent: " ")
         toggleItem.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(toggleItem)
+        let typeItem = NSMenuItem(title: "打字提问…", action: #selector(compose), keyEquivalent: "\r")
+        typeItem.keyEquivalentModifierMask = [.control, .option]
+        menu.addItem(typeItem)
         menu.addItem(.separator())
         let tasks = NSMenuItem(title: "后台任务", action: nil, keyEquivalent: "")
         tasks.submenu = tasksMenu
         menu.addItem(tasks)
         pauseItem = NSMenuItem(title: "暂停聆听", action: #selector(togglePause), keyEquivalent: "")
         menu.addItem(pauseItem)
+        let reply = NSMenuItem(title: "回答方式", action: nil, keyEquivalent: "")
+        for style in ReplyStyle.allCases {
+            let item = NSMenuItem(title: style.label, action: #selector(chooseReplyStyle(_:)), keyEquivalent: "")
+            item.representedObject = style.rawValue
+            item.target = self
+            replyMenu.addItem(item)
+        }
+        reply.submenu = replyMenu
+        menu.addItem(reply)
+        refreshReplyMenu()
+        NotificationCenter.default.addObserver(forName: Self.replyStyleChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyStoredReplyStyle() }
+        }
         menu.addItem(.separator())
         menu.addItem(NSMenuItem(title: "设置…", action: #selector(openSettings), keyEquivalent: ","))
         menu.addItem(NSMenuItem(title: "关于 Updraft", action: #selector(showAbout), keyEquivalent: ""))
@@ -539,11 +722,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Menu bar icon, status line and toggle title follow the session state (spec §3.6).
     private func refreshStatus() {
         guard statusItem != nil else { return }
-        let symbol = paused ? "wind.circle.badge.xmark" : active ? "wind.circle.fill" : "wind.circle"
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Updraft")
-            ?? NSImage(systemSymbolName: "wind", accessibilityDescription: "Updraft")
-        image?.isTemplate = true
-        statusItem.button?.image = image
+        // The app icon itself in one colour (template, so it follows the menu bar's light/dark); faded when paused.
+        statusItem.button?.image = UpdraftGlyph.image(size: 16, style: paused ? .paused : active ? .active : .standby)
         statusItem.button?.title = ""
         let state = paused ? "已暂停聆听" : active ? "对话中" : "待机中"
         statusLine.title = "\(state) · \(modelLabel)"

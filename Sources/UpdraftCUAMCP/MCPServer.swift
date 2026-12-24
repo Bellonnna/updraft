@@ -17,6 +17,28 @@ final class MCPServer: @unchecked Sendable {
     private var stopping = false
     private var clientSupportsElicitation = false
     private let gate = SafetyGate()
+    /// Last state version this client was shown, per app spelling (as given, bundle id, pid).
+    private var lastVersions: [String: UInt64] = [:]
+    private func remember(_ app: String, _ s: AppState) {
+        lock.withLock { for k in [app, s.bundleID, String(s.pid)].compactMap({ $0 }) { lastVersions[k] = s.stateVersion } }
+    }
+    private func lastVersion(_ app: String) -> UInt64? { lock.withLock { lastVersions[app] } }
+    /// Every read also captures the window into memory; the image goes to the model only on request.
+    private let shots = ScreenshotCache<WindowSnapshot>()
+    private let cacheShots = ProcessInfo.processInfo.environment["UPDRAFT_CUA_SCREENSHOT_CACHE"] != "0"
+    struct Image { let jpeg: Data; let label: String }
+
+    /// Start the background capture and return the line that tells the model it can ask for it.
+    private func cacheShot(_ app: String, _ s: AppState) -> String {
+        guard cacheShots, s.windowNumber != nil, !s.isWindowThumbnail else { return "" }
+        let keys = Set([app, s.bundleID, String(s.pid)].compactMap { $0 })
+        let frames = Dictionary(s.elements.map { ($0.index, $0.frame) }, uniquingKeysWith: { a, _ in a })
+        let engine = engine, pid = s.pid, window = s.windowNumber
+        shots.store(id: s.stateVersion, keys: keys, windowFrame: s.windowFrame, frames: frames) {
+            try await engine.windowSnapshotWithMetadata(pid: pid, windowID: window)
+        }
+        return "\n画面截图已缓存在内存 screenshot_id=\(s.stateVersion)，元素树看不出时用 get_screenshot 补要（可只要某个 index 或区域）。"
+    }
     // Keep an idle baseline across separate act calls (including hover → screenshot → drag).
     private let monitor = PresenceMonitor(probe: LivePresenceProbe(frontPID: { MCPServer.focusedPID() }),
                                           ownPIDs: { MCPServer.updraftPIDs() },
@@ -58,6 +80,7 @@ final class MCPServer: @unchecked Sendable {
         for task in requests { task.cancel() }
         // Allow canceled drags to release and borrowed screens to restore before exit.
         for task in requests { await task.value }
+        shots.clear()
         await engine.close()
     }
 
@@ -167,8 +190,7 @@ final class MCPServer: @unchecked Sendable {
             let (text, isError, shot) = await call(name, args)
             var content: [[String: Any]] = [["type": "text", "text": text]]
             if let shot {
-                let label = "截图窗口：\(shot.windowTitle ?? "（无标题）")" + (shot.windowID.map { " #\($0)" } ?? "")
-                content.append(["type": "text", "text": label])
+                content.append(["type": "text", "text": shot.label])
                 content.append(["type": "image", "mimeType": "image/jpeg", "data": shot.jpeg.base64EncodedString()])
             }
             reply(id, result: ["content": content, "isError": isError])
@@ -177,11 +199,19 @@ final class MCPServer: @unchecked Sendable {
         }
     }
 
-    func call(_ name: String, _ a: [String: Any]) async -> (String, Bool, WindowSnapshot?) {
+    static func image(_ shot: WindowSnapshot, jpeg: Data? = nil, note: String = "") -> Image {
+        Image(jpeg: jpeg ?? shot.jpeg,
+              label: "截图窗口：\(shot.windowTitle ?? "（无标题）")" + (shot.windowID.map { " #\($0)" } ?? "") + note)
+    }
+
+    func call(_ name: String, _ a: [String: Any]) async -> (String, Bool, Image?) {
         guard AXIsProcessTrusted() else {
             return ("updraft-cua-mcp 没有辅助功能权限：请在 系统设置 → 隐私与安全性 → 辅助功能 中允许启动它的程序。", true, nil)
         }
-        if name != "list_apps", SessionState.screenLocked { return (SessionState.lockedMessage, true, nil) }
+        if name != "list_apps", SessionState.screenLocked {
+            shots.clear()
+            return (SessionState.lockedMessage, true, nil)
+        }
         do {
             switch name {
             case "list_apps":
@@ -193,28 +223,54 @@ final class MCPServer: @unchecked Sendable {
                 let max = (a["max_elements"] as? NSNumber)?.intValue ?? 300
                 let s = try await engine.state(of: CUAToolSchema.app(app), maxElements: max)
                 if let b = s.bundleID, gate.deniedApps.contains(b) { return ("\(b) 在敏感应用名单中", true, nil) }
+                remember(app, s)
                 let text = "version=\(s.stateVersion) readMs=\(Int(s.readMs))\n" + engine.describe(s)
-                guard a["screenshot"] as? Bool == true else { return (text, false, nil) }
+                guard a["screenshot"] as? Bool == true else { return (text + cacheShot(app, s), false, nil) }
                 do {
                     // Pin to the AX read even if another request has since selected a different window.
                     let shot = try await engine.windowSnapshotWithMetadata(pid: s.pid, windowID: s.windowNumber)
-                    return (text, false, shot)
+                    return (text, false, Self.image(shot))
                 } catch {
                     return (text + "\n截图失败：\(error)", true, nil)
                 }
             case "act":
                 guard let app = a["app"] as? String else { return ("缺少 app", true, nil) }
                 if let why = deniedReason(CUAToolSchema.app(app)) { return (why, true, nil) }
-                let steps = try CUAToolSchema.steps(a["steps"])
+                let steps = try CUAToolSchema.steps(CUAToolSchema.fillVersion(a["steps"], version: lastVersion(app)))
                 let r = await engine.act(steps, in: CUAToolSchema.app(app), gate: screenBorrow())
                 var text = CUAToolSchema.reportText(r, total: steps.count)
                 let decision = r.timings.last?.decision
                 if decision != "waitForUser", decision != "pause",
                    !Task.isCancelled, !SessionState.screenLocked, CUAToolSchema.returnState(a),
                    let s = try? await engine.state(of: CUAToolSchema.app(app), maxElements: 200) {
-                    text += "\n\n当前状态 version=\(s.stateVersion)\n" + engine.describe(s)
+                    remember(app, s)
+                    text += "\n\n当前状态 version=\(s.stateVersion)\n" + engine.describe(s) + cacheShot(app, s)
                 }
                 return (text, r.failedIndex != nil, nil)
+            case "get_screenshot":
+                guard let app = a["app"] as? String else { return ("缺少 app", true, nil) }
+                if let why = deniedReason(CUAToolSchema.app(app)) { return (why, true, nil) }
+                let id = CUAToolSchema.integer(a["screenshot_id"] ?? a["version"]).flatMap { $0 >= 0 ? UInt64($0) : nil }
+                let hit = try await shots.shot(app: app, id: id)
+                var region: CGRect?
+                if let i = CUAToolSchema.integer(a["index"] ?? a["element_index"]) {
+                    guard let f = hit.frames[Int(i)], !f.isEmpty else {
+                        return ("screenshot_id=\(hit.id) 的状态里没有 index \(i)", true, nil)
+                    }
+                    region = f.insetBy(dx: -8, dy: -8)
+                } else if let r = a["region"] as? [String: Any] {
+                    let v = ["x", "y", "width", "height"].map { (r[$0] as? NSNumber)?.doubleValue }
+                    guard let x = v[0], let y = v[1], let w = v[2], let h = v[3], w > 0, h > 0 else {
+                        return ("region 需要 x/y/width/height", true, nil)
+                    }
+                    region = CGRect(x: x, y: y, width: w, height: h)
+                }
+                let note = " screenshot_id=\(hit.id)" + (id == nil ? "（最新）" : "")
+                guard let region else { return ("", false, Self.image(hit.shot, note: note)) }
+                guard let frame = hit.windowFrame else { return ("该截图没有窗口坐标，无法裁剪", true, nil) }
+                let jpeg = try JPEGCrop.crop(hit.shot.jpeg, windowFrame: frame, region: region)
+                let area = " 区域 \(Int(region.minX)),\(Int(region.minY)) \(Int(region.width))×\(Int(region.height))"
+                return ("", false, Self.image(hit.shot, jpeg: jpeg, note: note + area))
             default:
                 return ("未知工具 \(name)", true, nil)
             }

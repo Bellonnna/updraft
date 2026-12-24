@@ -65,6 +65,11 @@ final class MossLiveProviderTests: XCTestCase {
         XCTAssertEqual(tools?.first?["name"] as? String, "delegate_task")
         XCTAssertEqual((tools?.first?["parameters"] as? [String: Any])?["type"] as? String, "object")
         XCTAssertEqual((update?["wake_policy"] as? [String: Any])?["type"] as? String, "none")
+        // Without an explicit interval the server samples 1 fps at 512 px, whatever we upload.
+        let video = ws.sentJSON[3]["video"] as? [String: Any]
+        XCTAssertEqual(video?["interval_ms"] as? Int, 200)
+        XCTAssertEqual(video?["max_long_side"] as? Int, 960)
+        XCTAssertEqual((video?["stream"] as? [String: Any])?["codecs"] as? [String], ["h264"])
     }
 
     func testAudioFramingAndVideoPacket() async throws {

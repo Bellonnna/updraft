@@ -133,6 +133,42 @@ final class ScreenCaptureTests: XCTestCase {
         await capture.stop()
     }
 
+    func testRegionWatchReceivesRawChangesAcrossScreenRecovery() async throws {
+        let source = FakeScreen(), encoder = SlowJPEG()
+        let recorder = PreRollRecorder(audio: RecorderAudio(), screen: ScreenCapture(source: source, encoder: encoder),
+                                       monitor: RecorderTimeline(), frontmostPID: { nil })
+        let center = NotificationCenter()
+        recorder.screenRecovery = ScreenRecoveryMonitor(workspace: center, displays: center,
+                                                        interval: .milliseconds(30))
+        try await recorder.start(mode: .active)
+        let dark = try frame(1), light = try frame(2)
+        for (raw, byte) in [(dark, Int32(0)), (light, Int32(255))] {
+            XCTAssertEqual(CVPixelBufferLockBaseAddress(raw.buffer, []), kCVReturnSuccess)
+            defer { CVPixelBufferUnlockBaseAddress(raw.buffer, []) }
+            memset(try XCTUnwrap(CVPixelBufferGetBaseAddress(raw.buffer)), byte,
+                   CVPixelBufferGetBytesPerRow(raw.buffer) * CVPixelBufferGetHeight(raw.buffer))
+        }
+        let changes = recorder.watchRegion(dark.meta.quartzRegion, minInterval: .zero)
+        let timeout = Task { try await Task.sleep(for: .seconds(2)); recorder.pause() }
+        defer { encoder.resume.signal(); timeout.cancel(); recorder.pause() }
+        var events = changes.makeAsyncIterator()
+        for attempt in 0...1 {
+            try await waitUntil { source.state.withLock { $0.callbacks.count > attempt } }
+            let push = try XCTUnwrap(source.state.withLock { $0.callbacks.last })
+            push(dark)
+            push(light)
+            let change = await events.next()
+            XCTAssertEqual(change?.score, 1)
+            if attempt == 0 {
+                let fail = try XCTUnwrap(source.state.withLock { $0.failures.first })
+                fail(ScreenError.missingDisplay)
+            }
+        }
+        XCTAssertTrue(recorder.recentFrames().isEmpty)
+        await recorder.stop()
+        XCTAssertEqual(source.state.withLock { $0.stops }, 2)
+    }
+
     func testQueueKeepsNewestAndRawBypassesBlockedJPEG() async throws {
         let source = FakeScreen(), encoder = SlowJPEG()
         let capture = ScreenCapture(source: source, encoder: encoder)

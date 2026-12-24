@@ -91,11 +91,11 @@ final class WakeWordDetectorTests: XCTestCase {
         let mic = TestMicrophone()
         let audio = AudioCapture(input: mic)
         let screen = RecorderScreen()
-        screen.state.withLock { $0.fail = true }
         let recorder = PreRollRecorder(audio: audio, screen: screen, monitor: RecorderTimeline(),
-                                       wakeWords: .init(transcriber: fake))
+                                       wakeWords: .init(transcriber: fake),
+                                       layout: { throw VisionError.screenUnavailable })
         try await recorder.start(mode: .standby)
-        XCTAssertNotNil(recorder.screenError)
+        XCTAssertNil(recorder.screenError)
         let timeout = Task {
             try await Task.sleep(for: .seconds(3))
             recorder.pause()

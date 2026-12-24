@@ -53,6 +53,12 @@ public enum OverlayGallery {
             hud.setAudioLevel(status == .speaking ? 0.9 : 0.5)
             return Sample("hud-\(status)", size: hud.cardSize, card: hud)
         }
+        let hovered = HUDView()
+        hovered.update(.standby, count: 0)
+        hovered.hover(true)   // the pointer over the dot: the pill with the keyboard button
+        let composerEmpty = ComposerCard(speaks: false)
+        let composerDraft = ComposerCard(speaks: true)
+        composerDraft.text = "会议里不方便说话：帮我看一下这个报错是什么意思？\n截图里第二行那个"
         let examples: [(ToastKind, String)] = [
             (.info, "已切换到本地待机"),
             (.success, "会议纪要已保存到备忘录"),
@@ -72,11 +78,37 @@ public enum OverlayGallery {
             if high { card.countdown(DS.Approval.countdown) }
             return Sample("approval-\(risk)", size: card.cardSize, card: card)
         }
+        let always = ApprovalCard(ApprovalRequest(title: "请求确认", detail: "computer-use 请求确认：Allow ChatGPT to use Google Chrome?",
+                                                  source: "后台任务", offersAlways: true))
+        let boardSteps = BoardCard(title: "今日金价", text: """
+            - 国内金价：**约 1,020 元/克**
+            - 国际现货：约 4,350 美元/盎司
+            - 来源：Google 搜索结果页，数据有延迟
+            """)
+        let boardCode = BoardCard(title: "清理构建目录", text: """
+            1. 先退出 Xcode
+            2. 在终端里运行：
+            ```
+            rm -rf ~/Library/Developer/Xcode/DerivedData
+            ```
+            3. 重新打开项目，`⌘B` 编译
+            """)
+        let caption = CaptionCard()
+        caption.update("金价我写在右上角了，国内大概一千零二十块一克，国际现货在四千三百五十美元左右，数据有几分钟延迟。")
+        let text = [
+            Sample("approval-always", size: always.cardSize, card: always),
+            Sample("board-list", size: boardSteps.cardSize, card: boardSteps),
+            Sample("board-code", size: boardCode.cardSize, card: boardCode),
+            Sample("caption", size: caption.cardSize, card: caption),
+            Sample("hud-standby-hover", size: hovered.cardSize, card: hovered),
+            Sample("composer-empty", size: composerEmpty.cardSize, card: composerEmpty),
+            Sample("composer-draft", size: composerDraft.cardSize, card: composerDraft)
+        ]
         let cursors = [AgentCursor.Style.dot, .press, .typing].map { style in
             let side = DS.Overlay.galleryCursor
             return Sample("cursor-\(style)", size: CGSize(width: side, height: side), cursor: style)
         }
-        return [huds, toasts, approvals, cursors]
+        return [huds, toasts, approvals, text, cursors]
     }
 
     /// Preview only. No event monitors, approval queue, timers or live actions.
