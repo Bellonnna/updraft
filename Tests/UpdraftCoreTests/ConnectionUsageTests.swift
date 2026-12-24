@@ -30,3 +30,27 @@ final class ConnectionUsageTests: XCTestCase {
         XCTAssertEqual(ConnectionUsage.describe(Other()), "连不上模型：网络断开")
     }
 }
+
+final class HistoryBoardTests: XCTestCase {
+    func testRecentExchangesReadOldestFirstWithoutInternalTags() {
+        let t0 = Date()
+        let newestFirst: [ContextLedger.Turn] = [
+            .init(role: "assistant", text: "是权限问题，第二行说没有写入权限。", at: t0.addingTimeInterval(3)),
+            .init(role: "user", text: "【打字输入，回答会显示成文字，不会出声】【用户在 终端 里选中的文字】\nPermission denied\n【问题】这是什么意思", at: t0.addingTimeInterval(2)),
+            .init(role: "task", text: "内部记录", at: t0.addingTimeInterval(1)),
+            .init(role: "user", text: "你好", at: t0),
+        ]
+        let board = ContextLedger.historyBoard(newestFirst)
+        XCTAssertEqual(board, """
+            - **你**：你好
+            - **你**：这是什么意思（附了选中的文字：用户在 终端 里选中的文字）
+            - **Updraft**：是权限问题，第二行说没有写入权限。
+            """)
+        XCTAssertEqual(ContextLedger.historyBoard([]), "还没有对话。")
+        let many = (0..<50).map { ContextLedger.Turn(role: "user", text: "第 \($0) 句" + String(repeating: "长", count: 60), at: t0) }
+        let cut = ContextLedger.historyBoard(many, maxChars: 400)
+        XCTAssertLessThanOrEqual(cut.count, 400)
+        XCTAssertTrue(cut.hasSuffix("长"), "the newest line survives the cut")
+        XCTAssertTrue(cut.contains("第 0 句"))
+    }
+}

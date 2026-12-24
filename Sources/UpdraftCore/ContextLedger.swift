@@ -126,6 +126,29 @@ public actor ContextLedger {
 
     public var turnCount: Int { turns.count }
 
+    /// The last exchanges as a text board ("最近的对话"), oldest first, newest kept when it must be cut.
+    /// Typed questions lose their 【打字输入…】 tag; quoted selections are shortened to their first line.
+    public static func historyBoard(_ newestFirst: [Turn], maxChars: Int = 1400) -> String {
+        func clean(_ t: Turn) -> String {
+            var text = t.text
+            if let r = text.range(of: #"^【打字输入[^】]*】"#, options: .regularExpression) { text.removeSubrange(r) }
+            if let q = text.range(of: "【问题】") {
+                let head = text[..<q.lowerBound].split(separator: "\n").first.map(String.init) ?? ""
+                text = String(text[q.upperBound...]) + "（附了选中的文字：\(head.replacingOccurrences(of: "【", with: "").replacingOccurrences(of: "】", with: ""))）"
+            }
+            text = text.replacingOccurrences(of: "\n", with: " ")
+            if text.count > 240 { text = String(text.prefix(240)) + "…" }
+            return (t.role == "user" ? "**你**：" : "**Updraft**：") + text
+        }
+        var lines: [String] = [], used = 0
+        for t in newestFirst where t.role == "user" || t.role == "assistant" {
+            let line = "- " + clean(t)
+            guard used + line.count + 1 <= maxChars else { break }
+            lines.append(line); used += line.count + 1
+        }
+        return lines.isEmpty ? "还没有对话。" : lines.reversed().joined(separator: "\n")
+    }
+
     public enum LedgerError: Error, CustomStringConvertible {
         case badKey, tooManyNotes
         public var description: String {

@@ -539,6 +539,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ?? InteractionController.Settings().typedReplyStyle
     }
 
+    /// Captions fade and boards time out: bring back the last few exchanges as a board.
+    @objc func showHistory() {
+        Task {
+            let recent = await ledger.history(pageSize: 16).items
+            overlay.showBoard(id: "history", title: "最近的对话", text: ContextLedger.historyBoard(recent), duration: 120)
+        }
+    }
+
     @objc func toggle() {
         Task {
             guard let c = controller else { overlay.toast("还没有可用的模型。在设置里选一个", kind: .warning); return }
@@ -715,6 +723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let typeItem = NSMenuItem(title: "打字提问…", action: #selector(compose), keyEquivalent: "\r")
         typeItem.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(typeItem)
+        menu.addItem(NSMenuItem(title: "最近的对话", action: #selector(showHistory), keyEquivalent: ""))
         menu.addItem(.separator())
         let tasks = NSMenuItem(title: "后台任务", action: nil, keyEquivalent: "")
         tasks.submenu = tasksMenu
