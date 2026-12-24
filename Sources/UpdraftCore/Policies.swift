@@ -97,7 +97,15 @@ public struct SafetyGate: Sendable {
         "发送", "删除", "移除", "支付", "付款", "购买", "下单", "提交", "发布", "转账", "退出", "清空", "卸载", "确认订单",
     ]
 
-    public init(deniedApps: Set<String> = ["com.1password.1password", "com.apple.keychainaccess", "com.bitwarden.desktop"],
+    /// Always blocked: password managers.
+    public static let builtInDeniedApps: Set<String> = ["com.1password.1password", "com.apple.keychainaccess", "com.bitwarden.desktop"]
+    /// The user's own list (Settings → 隐私): never captured, never read, never driven.
+    public static let userDeniedKey = "deniedApps"
+    public static var userDeniedApps: Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: userDeniedKey) ?? [])
+    }
+
+    public init(deniedApps: Set<String> = SafetyGate.builtInDeniedApps.union(SafetyGate.userDeniedApps),
                 consequentialWords: [String] = SafetyGate.defaultConsequentialWords) {
         self.deniedApps = deniedApps; self.consequentialWords = consequentialWords
     }

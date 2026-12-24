@@ -128,6 +128,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.overlay.toast("预录已清空")
         }
 
+        SettingsWindowController.shared.model.onClearMemory = { [weak self] in
+            guard let self else { return }
+            Task {
+                do {
+                    let n = try await self.ledger.clearNotes()
+                    self.overlay.toast(n == 0 ? "没有记住的事" : "已忘掉 \(n) 条记住的事")
+                } catch {
+                    self.overlay.toast("清空失败：\(error.localizedDescription)")
+                }
+            }
+        }
+
         overlay.onStop = { [weak self] in self?.emergencyStop() }
         overlay.onEmergencyStop = { [weak self] in self?.emergencyStop() }
         overlay.onToggle = { [weak self] in self?.toggle() }
@@ -289,6 +301,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if UserDefaults.standard.object(forKey: "noticeSound") as? Bool == false || argv.contains("--selftest") { s.noticeSound = false }
         if let raw = UserDefaults.standard.string(forKey: "replyStyle"), let style = ReplyStyle(rawValue: raw) { s.replyStyle = style }
         s.typedReplyStyle = Self.storedTypedReplyStyle
+        if let custom = UserDefaults.standard.string(forKey: "customInstructions")?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty, !argv.contains("--selftest") {
+            s.instructions += "\n\n# 用户自己的要求（优先于上面的风格建议，但不能越过安全和确认规则）\n" + String(custom.prefix(1500))
+        }
         if let i = argv.firstIndex(of: "--rotate-turns"), i + 1 < argv.count, let n = Int(argv[i + 1]) {
             s.rotateAfterTurns = n
             s.rotateQuietGap = 1

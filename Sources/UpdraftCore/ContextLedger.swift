@@ -68,6 +68,15 @@ public actor ContextLedger {
         return notes[k] ?? Note(key: k, text: "", updatedAt: Date())
     }
 
+    /// Forget every long-term note (Settings → 关于你 → 清空). Turns of this session stay.
+    @discardableResult
+    public func clearNotes() throws -> Int {
+        let n = notes.count
+        notes = [:]
+        try persist()
+        return n
+    }
+
     public func allNotes() -> [Note] { notes.values.sorted { $0.updatedAt > $1.updatedAt } }
 
     private func persist() throws {

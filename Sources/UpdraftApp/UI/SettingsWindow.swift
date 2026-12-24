@@ -6,6 +6,8 @@ import DesignSystem
 import Executors
 import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
+import UpdraftCore
 
 /// Settings window: native toolbar tabs (like System Settings panes of the past / Xcode settings), each tab a
 /// grouped SwiftUI Form. Spec: docs/DESIGN-SYSTEM.md §3.7. Changes save immediately.
@@ -14,9 +16,9 @@ final class SettingsWindowController: NSWindowController {
     static let shared = SettingsWindowController()
 
     enum Tab: Int, CaseIterable {
-        case general, model, executors, voice, permissions
-        var title: String { ["通用", "模型", "执行器", "语音", "权限"][rawValue] }
-        var symbol: String { ["gearshape", "cpu", "hammer", "waveform", "lock.shield"][rawValue] }
+        case general, model, executors, voice, privacy, permissions
+        var title: String { ["通用", "模型", "执行器", "语音", "隐私与记忆", "权限"][rawValue] }
+        var symbol: String { ["gearshape", "cpu", "hammer", "waveform", "hand.raised", "lock.shield"][rawValue] }
     }
 
     let model = SettingsModel()
@@ -61,6 +63,7 @@ struct SettingsPane: View {
             case .model: ModelPane()
             case .executors: ExecutorPane()
             case .voice: VoicePane()
+            case .privacy: PrivacyPane()
             case .permissions: PermissionsPane()
             }
         }
@@ -132,6 +135,16 @@ final class SettingsModel {
     /// text / captions: how typed questions are answered (the typing box's switch writes the same key).
     var typedReplyStyle: String { didSet { d.set(typedReplyStyle, forKey: "typedReplyStyle") } }
 
+    /// Bundle ids Updraft never captures, reads or drives (on top of the built-in password managers).
+    var deniedApps: [String] { didSet { d.set(deniedApps, forKey: SafetyGate.userDeniedKey); markRestart() } }
+    /// Appended to the assistant's instructions on the next launch.
+    var customInstructions: String {
+        didSet { d.set(String(customInstructions.prefix(Self.maxInstructions)), forKey: "customInstructions"); markRestart() }
+    }
+    static let maxInstructions = 1500
+    /// Installed by the app delegate: forgets the notes the assistant kept across sessions.
+    var onClearMemory: (() -> Void)?
+
     // Permissions
     private(set) var permissions: [Permissions.Item] = []
 
@@ -162,6 +175,8 @@ final class SettingsModel {
         replyStyle = d.string(forKey: "replyStyle") ?? "captions"
         typedReplyStyle = d.string(forKey: "typedReplyStyle") ?? "text"
         overlayInScreenshots = d.object(forKey: "overlayInScreenshots") as? Bool ?? true
+        deniedApps = d.stringArray(forKey: SafetyGate.userDeniedKey) ?? []
+        customInstructions = d.string(forKey: "customInstructions") ?? ""
         // Nothing chosen yet: show what the app will actually use (first ready, full duplex first).
         if provider.isEmpty { provider = providerChoices.first(where: \.ready)?.id ?? "subscription" }
         refresh()
@@ -393,6 +408,42 @@ private struct GeneralPane: View {
             } header: {
                 Text("后台任务")
             }
+            RestartFooter()
+        }
+    }
+
+    static var workspace: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Updraft/workspace") }
+}
+
+/// What Updraft knows about you, and what it must never see.
+private struct PrivacyPane: View {
+    @Environment(SettingsModel.self) private var model
+    @State private var confirmingClear = false
+    var body: some View {
+        @Bindable var model = model
+        Form {
+            Section {
+                TextEditor(text: $model.customInstructions)
+                    .font(.dsBody)
+                    .frame(minHeight: 64, maxHeight: 120)
+                    .scrollContentBackground(.hidden)
+                    .accessibilityLabel("自定义指令")
+                Text("比如「叫我小林」「回答尽量短」「我主要用 Figma 和飞书」。重启后生效，最多 \(String(SettingsModel.maxInstructions)) 字。")
+                    .font(.dsCaption).foregroundStyle(.secondary)
+                LabeledContent {
+                    Button("清空") { confirmingClear = true }
+                        .confirmationDialog("忘掉所有记住的事？", isPresented: $confirmingClear) {
+                            Button("全部忘掉", role: .destructive) { model.onClearMemory?() }
+                        } message: {
+                            Text("这一步不能撤销。")
+                        }
+                } label: {
+                    Text("记住的事")
+                    Text("你让它记住的偏好和事项，跨会话保存在本机。清空后无法恢复")
+                }
+            } header: {
+                Text("关于你")
+            }
             Section {
                 LabeledContent {
                     Button("清空") { model.onClearBuffer?() }
@@ -401,13 +452,84 @@ private struct GeneralPane: View {
                     Text("待机时只在内存里保留最近几秒的声音和画面，用来理解你唤醒前说的话。不会写到磁盘")
                 }
             } header: {
-                Text("隐私")
+                Text("待机预录")
             }
+            DeniedAppsSection()
             RestartFooter()
         }
     }
+}
 
-    static var workspace: URL { FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Updraft/workspace") }
+/// Apps Updraft must not see or touch: never in its screen frames, never read, never clicked.
+private struct DeniedAppsSection: View {
+    @Environment(SettingsModel.self) private var model
+    var body: some View {
+        Section {
+            ForEach(model.deniedApps, id: \.self) { id in
+                LabeledContent {
+                    Button("移除") { model.deniedApps.removeAll { $0 == id } }
+                } label: {
+                    Label { Text(Self.name(of: id)) } icon: { AppIcon(bundleID: id) }
+                }
+            }
+            LabeledContent {
+                Menu("添加") {
+                    ForEach(Self.candidates(excluding: Set(model.deniedApps)), id: \.id) { app in
+                        Button(app.name) { model.deniedApps.append(app.id) }
+                    }
+                    Divider()
+                    Button("从应用程序文件夹选择…") { pick() }
+                }
+                .fixedSize()
+            } label: {
+                Text(model.deniedApps.isEmpty ? "还没有添加" : "添加更多")
+                Text("密码管理器（1Password、钥匙串访问、Bitwarden）始终排除")
+            }
+        } header: {
+            Text("不让 Updraft 看和操作的应用")
+        } footer: {
+            FooterNote("这些应用的窗口不会进入 Updraft 看到的画面和预录，它也不会读取或点击里面的内容。重启后生效。")
+        }
+    }
+
+    private func pick() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.application]
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK else { return }
+        for url in panel.urls {
+            if let id = Bundle(url: url)?.bundleIdentifier, !model.deniedApps.contains(id),
+               !SafetyGate.builtInDeniedApps.contains(id) { model.deniedApps.append(id) }
+        }
+    }
+
+    static func name(of bundleID: String) -> String {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return bundleID }
+        return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+    }
+
+    /// Regular running apps, minus Updraft, the built-ins and what is already listed.
+    static func candidates(excluding listed: Set<String>) -> [(id: String, name: String)] {
+        let own = Bundle.main.bundleIdentifier
+        var seen = Set<String>()
+        return NSWorkspace.shared.runningApplications.compactMap { app in
+            guard app.activationPolicy == .regular, let id = app.bundleIdentifier, id != own,
+                  !listed.contains(id), !SafetyGate.builtInDeniedApps.contains(id), seen.insert(id).inserted else { return nil }
+            return (id, app.localizedName ?? id)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+}
+
+private struct AppIcon: View {
+    let bundleID: String
+    var body: some View {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 16, height: 16)
+        } else {
+            Image(systemName: "app.dashed")
+        }
+    }
 }
 
 struct KeyCap: View {
