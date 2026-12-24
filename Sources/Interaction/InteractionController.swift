@@ -802,6 +802,10 @@ public actor InteractionController {
                 await hud?.setState(.acting)
                 await boostVideo()
                 let r = await quick.perform(name: name, argumentsJSON: argumentsJSON)
+                if name != "quick_state" {
+                    let (line, ok) = Self.actionRecord(name, a, result: r)
+                    await ledger?.recordAction(line, ok: ok)
+                }
                 await hud?.setActivity(nil)
                 await hud?.setState(listening)
                 await boostVideo()   // watch the reaction to the action at full rate
@@ -826,6 +830,43 @@ public actor InteractionController {
         case "quick_state": return "查看 \(app ?? "窗口")"
         default: return "操作 \(app ?? "界面")"
         }
+    }
+
+    /// One readable line for the action log ("最近的操作"), and whether it worked.
+    static func actionRecord(_ tool: String, _ a: [String: Any], result: String) -> (String, Bool) {
+        func clip(_ s: String, _ n: Int = 20) -> String { s.count > n ? String(s.prefix(n)) + "…" : s }
+        let r = (try? JSONSerialization.jsonObject(with: Data(result.utf8))) as? [String: Any] ?? [:]
+        let failure = (r["error"] as? String).map { e in
+            let lines = e.split(separator: "\n").map(String.init)
+            return lines.first { $0.contains("失败") } ?? lines.first ?? e
+        }
+        var what = activity(tool, a)
+        if tool == "quick_act" {
+            var steps = a["steps"]
+            if let s = steps as? String, let d = s.data(using: .utf8) { steps = try? JSONSerialization.jsonObject(with: d) }
+            if let one = steps as? [String: Any] { steps = [one] }
+            let parts = ((steps as? [[String: Any]]) ?? []).prefix(5).compactMap { s -> String? in
+                let step = s["action"] as? [String: Any] ?? s
+                let type = step["type"] as? String ?? s["action"] as? String ?? ""
+                let v = (step["value"] as? String ?? step["text"] as? String).map { clip($0) } ?? ""
+                switch type {
+                case "click", "press": return "点击"
+                case "type_text": return "输入「\(v)」"
+                case "set_value": return "填入「\(v)」"
+                case "select_text": return "选中「\(v)」"
+                case "press_key": return "按 \(v)"
+                case "scroll": return "滚动"
+                case "hover": return "悬停"
+                case "drag": return "拖动"
+                case "focus": return "聚焦输入框"
+                case "ax_action": return "执行动作"
+                default: return nil
+                }
+            }
+            if !parts.isEmpty { what += "：" + parts.joined(separator: "、") }
+        }
+        if let failure { return (what + "（\(clip(failure, 40))）", false) }
+        return (what, true)
     }
 
     /// Parse the model's flat trigger arguments. Paths are expanded; times must be in the future-ish.

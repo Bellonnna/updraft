@@ -135,6 +135,42 @@ public actor ContextLedger {
 
     public var turnCount: Int { turns.count }
 
+    // MARK: Actions
+
+    /// One thing the assistant did on screen itself (quick_open / quick_act), kept in memory for "最近的操作".
+    public struct Action: Sendable, Equatable {
+        public var text: String
+        public var ok: Bool
+        public var at: Date
+    }
+
+    private var actions: [Action] = []
+    static let maxActions = 100
+
+    public func recordAction(_ text: String, ok: Bool, at: Date = Date()) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return }
+        actions.append(Action(text: String(t.prefix(200)), ok: ok, at: at))
+        if actions.count > Self.maxActions { actions.removeFirst(actions.count - Self.maxActions) }
+    }
+
+    /// Newest first.
+    public func recentActions(limit: Int = 20) -> [Action] { Array(actions.suffix(max(0, limit)).reversed()) }
+
+    /// "最近的操作" board: oldest first, times in the local zone, failures marked.
+    public static func actionsBoard(_ newestFirst: [Action], maxChars: Int = 1400, timeZone: TimeZone = .current) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        f.timeZone = timeZone
+        var lines: [String] = [], used = 0
+        for a in newestFirst {
+            let line = "- \(f.string(from: a.at)) " + (a.ok ? "" : "**没成功** ") + a.text
+            guard used + line.count + 1 <= maxChars else { break }
+            lines.append(line); used += line.count + 1
+        }
+        return lines.isEmpty ? "这次还没有替你操作过界面。" : lines.reversed().joined(separator: "\n")
+    }
+
     /// The last exchanges as a text board ("最近的对话"), oldest first, newest kept when it must be cut.
     /// Typed questions lose their 【打字输入…】 tag; quoted selections are shortened to their first line.
     public static func historyBoard(_ newestFirst: [Turn], maxChars: Int = 1400) -> String {

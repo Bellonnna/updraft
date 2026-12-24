@@ -564,6 +564,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc func showActions() {
+        Task {
+            let recent = await ledger.recentActions(limit: 20)
+            overlay.showBoard(id: "actions", title: "最近的操作", text: ContextLedger.actionsBoard(recent), duration: 120)
+        }
+    }
+
     @objc func toggle() {
         Task {
             guard let c = controller else { overlay.toast("还没有可用的模型。在设置里选一个", kind: .warning); return }
@@ -741,6 +748,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         typeItem.keyEquivalentModifierMask = [.control, .option]
         menu.addItem(typeItem)
         menu.addItem(NSMenuItem(title: "最近的对话", action: #selector(showHistory), keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "最近的操作", action: #selector(showActions), keyEquivalent: ""))
         menu.addItem(.separator())
         let tasks = NSMenuItem(title: "后台任务", action: nil, keyEquivalent: "")
         tasks.submenu = tasksMenu
