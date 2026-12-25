@@ -15,6 +15,8 @@ final class TestDisplays: DisplayCaptureSource {
     let left = CGRect(x: -640, y: -80, width: 640, height: 360)
     let main = CGRect(x: 0, y: 0, width: 640, height: 400)
     let below = CGRect(x: 0, y: 400, width: 200, height: 400)
+    /// Changing it is a real geometry change (a display switched resolution).
+    let mainScale = Mutex<CGFloat>(2)
 
     func capture(_ displays: [DisplayInfo], excluding: Set<String>) async throws -> [UInt32: RawFrame] {
         XCTAssertEqual(excluding, ["private"])
@@ -24,7 +26,7 @@ final class TestDisplays: DisplayCaptureSource {
     }
 
     func layout() throws -> DisplayLayout {
-        try DisplayLayout(primaryID: 1, screens: [(1, main, 2), (2, left, 1), (3, below, 1)],
+        try DisplayLayout(primaryID: 1, screens: [(1, main, mainScale.withLock { $0 }), (2, left, 1), (3, below, 1)],
                           pointer: pointer.withLock { $0 }, fence: fence)
     }
 
@@ -292,10 +294,17 @@ final class VisionShotTests: XCTestCase {
         XCTAssertThrowsError(try shot.toGlobal(CGPoint(x: 700, y: 300))) {
             XCTAssertEqual($0 as? VisionError, .outsideImage)
         }
+        // The user moving the mouse to another display doesn't move any pixel: coordinates stay valid
+        // (this used to fail every overlay on a two-display Mac while the user kept working).
+        let before = try shot.toGlobal(.zero)
         displays.pointer.withLock { $0 = CGPoint(x: 100, y: 50) }
-        XCTAssertThrowsError(try shot.toGlobal(.zero)) { XCTAssertEqual($0 as? VisionError, .staleDisplay) }
+        XCTAssertEqual(try shot.toGlobal(.zero), before)
         displays.pointer.withLock { $0 = CGPoint(x: -50, y: 0) }
+        XCTAssertEqual(try shot.toGlobal(.zero), before)
+        // A real geometry change does invalidate them.
+        displays.mainScale.withLock { $0 = 1 }
         XCTAssertThrowsError(try shot.toGlobal(.zero)) { XCTAssertEqual($0 as? VisionError, .staleDisplay) }
+        displays.mainScale.withLock { $0 = 2 }
         let current = try await recorder.shot(.display())
         XCTAssertEqual(current.regions.first?.displayID, 2)
         let explicit = try await recorder.shot(.display(containing: .zero))

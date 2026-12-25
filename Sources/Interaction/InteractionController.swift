@@ -683,12 +683,18 @@ public actor InteractionController {
                     return ["error": "缺少 text"]
                 }
                 var anchor: (x: Double, y: Double)?
-                if let x = num("x"), let y = num("y") { anchor = try await global(x, y) }
+                var note: String?
+                if let x = num("x"), let y = num("y") {
+                    // A board doesn't need its anchor: if the shot went stale, show it in the usual place.
+                    do { anchor = try await global(x, y) }
+                    catch { note = "锚点坐标失效，卡片放在了默认位置" }
+                }
                 boardCount += 1
                 let id = (a["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "b\(boardCount)"
                 await overlay?.board(id: id, title: a["title"] as? String, text: text, anchor: anchor,
                                      seconds: num("seconds") ?? 90)
                 await ledger?.record(role: "assistant", text: "（屏幕卡片）\(text.prefix(400))")
+                if let note { return ["status": "shown", "id": id, "note": note] }
                 return ["status": "shown", "id": id]
             }
         } catch {

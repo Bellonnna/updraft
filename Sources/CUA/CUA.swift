@@ -268,7 +268,11 @@ public enum CUAError: Error, CustomStringConvertible, Sendable {
 /// Versions must identify a particular mapping of indices to live elements.
 /// dispatch receives resolved references only and must reject invalidated targets.
 public protocol AXBackend: Sendable {
+    /// Final teardown: every later call fails.
     func close() async
+    /// Give back what other apps were asked for (AX enablement) and drop caches, but stay usable:
+    /// the assistant stands by and may act again after the next wake.
+    func release() async
     func secureInputEnabled() async -> Bool
     func isFrontmost(pid: pid_t) async -> Bool
     func isFocused(_ ref: ElementRef, pid: pid_t) async throws -> Bool
@@ -306,6 +310,7 @@ public extension AXBackend {
     }
     func revalidatedIndex(_ ref: ElementRef, in state: AppState) async throws -> Int { throw CUAError.stale }
     func close() async {}
+    func release() async {}
     func secureInputEnabled() async -> Bool { false }
     func isFrontmost(pid: pid_t) async -> Bool { true }
     func isFocused(_ ref: ElementRef, pid: pid_t) async throws -> Bool {

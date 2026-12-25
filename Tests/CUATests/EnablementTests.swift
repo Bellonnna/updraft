@@ -203,6 +203,34 @@ final class EnablementTests: XCTestCase {
         XCTAssertTrue(WebWindow.isBackground(hidden, active: false, window: nil))
     }
 
+    /// Regression: standby used close(), so after the next wake every quick_act failed with "CUA 已关闭".
+    func testReleaseGivesBackEnablementButStaysUsable() async throws {
+        let writer = FakeWriter("com.google.Chrome")
+        let backend = LiveAXBackend(attributeWriter: writer, warmupTimeout: .zero,
+                                    webWindow: { _, _ in WebWindow(onScreen: true, bounds: nil) },
+                                    isActive: { _ in true }) { app, _ in
+            AppState(app: app, windowTitle: nil, stateVersion: 1,
+                     elements: [.init(index: 0, role: "AXWebArea")], windowNumber: 77, windowVisible: true)
+        }
+        let active = AppSummary(pid: app.pid, bundleID: app.bundleID, name: app.name, isActive: true)
+        _ = try await backend.read(active, maxElements: 300)
+        XCTAssertEqual(writer.writes, enabled)
+
+        await backend.release()
+        XCTAssertEqual(Array(writer.writes.suffix(restored.count)), restored, "standby hands the app back")
+        // Next wake: reads (and re-enables) again instead of failing with "CUA 已关闭".
+        _ = try await backend.read(active, maxElements: 300)
+        XCTAssertEqual(Array(writer.writes.suffix(enabled.count)), enabled)
+
+        await backend.close()
+        do {
+            _ = try await backend.read(active, maxElements: 300)
+            XCTFail("close() is final")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("已关闭"))
+        }
+    }
+
     func testMinimizedEmptyWebAreaDefersEscalationUntilVisible() async throws {
         let writer = FakeWriter("com.google.Chrome")
         let backend = LiveAXBackend(attributeWriter: writer, warmupTimeout: .zero,

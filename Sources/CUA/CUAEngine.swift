@@ -96,6 +96,13 @@ public actor CUAEngine {
         return app.isActive != false
     }
 
+    /// Stand-by: release other apps and caches, keep the engine (and the agent cursor's step stream) alive.
+    public func release() async {
+        stage = nil
+        lastRead = nil
+        await backend.release()
+    }
+
     public func close() async {
         stepPipe.continuation.finish()
         stage = nil

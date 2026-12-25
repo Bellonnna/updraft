@@ -56,6 +56,12 @@ public actor LiveAXBackend: AXBackend {
         self.isActive = isActive
     }
 
+    public func release() async {
+        snapshot = nil
+        history = ElementHistory()
+        assertions.removeAll()   // ends AX enablement in other apps; re-asserted on the next read
+    }
+
     public func close() async {
         closed = true
         snapshot = nil

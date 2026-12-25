@@ -432,7 +432,7 @@ public final class PreRollRecorder {
                                              windowSource: windowSource, excluding: excluding, displaySource: displaySource)
         try Task.checkCancellation()
         guard id == session else { throw CancellationError() }
-        guard try shotLayout().generation == shot.generation else { throw VisionError.staleDisplay }
+        guard try shotLayout().layoutVersion == shot.layoutVersion else { throw VisionError.staleDisplay }
         return (shot, layout.layoutVersion)
     }
 

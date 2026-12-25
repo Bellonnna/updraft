@@ -329,7 +329,9 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
         return nil
     }
 
-    func release() async { await engine.close() }
+    /// Stand-by: never `close()` — that ends the engine for good, and every quick_act after the next wake
+    /// failed with "CUA 已关闭".
+    func release() async { await engine.release() }
 
     /// Step events for the agent cursor (non-blocking).
     var steps: AsyncStream<CUAStepEvent> { engine.steps }
@@ -621,7 +623,9 @@ final class RecorderVision: VisionSource, @unchecked Sendable {
 
     func lookApp(_ app: String) async throws -> LookShot {
         let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
-        guard let target = apps.first(where: { $0.bundleIdentifier == app })
+        // Same forms quick_act accepts: a pid (two instances of one app), a bundle id, or a name.
+        guard let target = Int32(app).flatMap({ pid in apps.first { $0.processIdentifier == pid } })
+            ?? apps.first(where: { $0.bundleIdentifier == app })
             ?? apps.first(where: { $0.localizedName?.caseInsensitiveCompare(app) == .orderedSame })
             ?? apps.first(where: { $0.localizedName?.localizedCaseInsensitiveContains(app) == true })
         else { throw CUAError.failure("找不到正在运行的应用：\(app)") }

@@ -33,6 +33,9 @@ public struct VisionShot: Sendable {
     /// Row-major 32×32 luminance of the rendered shot, before JPEG compression.
     public let gray: [UInt8]
     public let generation: UInt64
+    /// Display geometry (frames and scales) when captured. Coordinates stay valid while it is unchanged —
+    /// unlike `generation`, which also moves when the pointer crosses to another display.
+    public let layoutVersion: UInt64
     public let regions: [ShotRegion]
     public let pixelSize: CGSize
     public let windowID: CGWindowID?
@@ -49,7 +52,9 @@ public struct VisionShot: Sendable {
     fileprivate let coordinatesValid: Bool
 
     public func toGlobal(_ imagePoint: CGPoint) throws -> CGPoint {
-        guard let layout = try? currentLayout(), layout.generation == generation else {
+        // Only a real geometry change invalidates pixels→points. The user moving the mouse to the other screen
+        // while we annotate must not (two displays: every overlay used to fail with staleDisplay).
+        guard let layout = try? currentLayout(), layout.layoutVersion == layoutVersion else {
             throw VisionError.staleDisplay
         }
         guard coordinatesValid, !isThumbnail,
@@ -173,7 +178,7 @@ actor VisionRenderer {
             let region = ShotRegion(displayID: display.displayID, imageRect: CGRect(origin: .zero, size: size),
                                     quartzRegion: window.frame)
             let valid = window.isOnScreen && overlap(display) > 0
-            return VisionShot(jpeg: try Self.jpeg(image, quality: quality), gray: gray, generation: layout.generation,
+            return VisionShot(jpeg: try Self.jpeg(image, quality: quality), gray: gray, generation: layout.generation, layoutVersion: layout.layoutVersion,
                               regions: [region], pixelSize: size, windowID: window.windowID, windowTitle: window.title,
                               axSize: axSize, scSize: window.frame.size,
                               capturedAt: Date(), currentLayout: currentLayout,
@@ -272,7 +277,7 @@ actor VisionRenderer {
         }
         let gray = try GraySample.make(bgra: canvas)
         guard let image = canvas.makeImage() else { throw VisionError.encodingFailed }
-        return VisionShot(jpeg: try Self.jpeg(image, quality: quality), gray: gray, generation: layout.generation,
+        return VisionShot(jpeg: try Self.jpeg(image, quality: quality), gray: gray, generation: layout.generation, layoutVersion: layout.layoutVersion,
                           regions: tiles.map(\.region), pixelSize: bounds.size, windowID: nil, windowTitle: nil,
                           axSize: nil, scSize: nil, capturedAt: main.raw.capturedAt,
                           currentLayout: currentLayout, coordinatesValid: true)

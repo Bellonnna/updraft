@@ -422,6 +422,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         log.write("打字自检开始，\(phrases.count) 句")
         let script = phrases.isEmpty ? ["用一句话介绍你自己"] : phrases
         for raw in script {
+            // "!standby": stand by between questions (what a real session does), so the next one wakes again.
+            if raw == "!standby" {
+                await controller?.goStandby()
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                log.write("——— 已待机，下一句重新唤醒")
+                continue
+            }
             let voice = raw.hasPrefix("~")
             let text = voice ? String(raw.dropFirst()) : raw
             let before = provider?.turns.value ?? 0
