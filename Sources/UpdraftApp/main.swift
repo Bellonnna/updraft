@@ -16,6 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var overlay: OverlayController!
     private var cursorFollow: Task<Void, Never>?
+    private var consentDesk: ConsentDesk?
     private var relayOverlay: OverlayController?
     private var adapter: OverlayAdapter!
     private var recorder: PreRollRecorder!
@@ -112,6 +113,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         overlay = OverlayController()
         adapter = OverlayAdapter(controller: overlay)
+        if CommandLine.arguments.contains("--consent-selftest") || CommandLine.arguments.contains("--keys-selftest") {
+            Task { @MainActor in
+                await ConsentSelfTest.run(overlay: overlay, leases: leases, keys: CommandLine.arguments.contains("--keys-selftest"))
+                NSApp.terminate(nil)
+            }
+            return
+        }
         // Echo cancellation: default `auto` = on for the built-in speakers, off for headphones (see EchoMode).
         echoOn = EchoMode.current.resolved
         recorder = PreRollRecorder(wakeWords: .init(), voiceProcessing: echoOn)
@@ -233,7 +241,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let confirmUI = OverlayConfirmationUI(controller: overlay)
-        let quick = CUAQuickActions(leases: leases) { step, reason in await confirmUI.confirmStep(step, reason: reason) }
+        // Sensitive quick_act steps park here until the user says 可以 or clicks 允许 (see ConsentDesk).
+        let controllerSlot = Slot<InteractionController>()
+        let deskSlot = Slot<ConsentDesk>()
+        let quick = CUAQuickActions(leases: leases) { parked in
+            await MainActor.run { deskSlot.get()?.park(parked) }
+        }
+        let desk = ConsentDesk(confirmUI: confirmUI, overlay: overlay, quick: quick, ledger: ledger,
+                               log: { [appLog] in appLog.write($0) },
+                               tell: { text in await controllerSlot.get()?.tell(text) })
+        deskSlot.set(desk)
+        consentDesk = desk
         cursorFollow = AgentCursorBridge.follow(quick.steps, overlay: overlay)
         let ic = InteractionController(provider: provider, hub: hub, overlay: adapter, hud: adapter,
                                        quick: quick,
@@ -243,6 +261,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                        ledger: ledger,
                                        vision: RecorderVision(recorder: recorder, includeH264: ((provider as? LoggingProvider)?.base ?? provider) is MossLiveProvider),
                                        grounder: makeGrounder(), settings: interactionSettings())
+        controllerSlot.set(ic)
+        await ic.setConsentListener { text in await MainActor.run { deskSlot.get()?.hear(text) } }
         let timingLog = selfTestLog ?? appLog
         await ic.setTurnTimingSink { timingLog.write($0.description) }
         // The model switched the reply style on request ("别出声"): keep it for next time and tick the menu.
@@ -585,6 +605,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func emergencyStop() {
+        consentDesk?.cancelAll()
         Task {
             await leases.emergencyStop()
             let tasks = await hub.list().count

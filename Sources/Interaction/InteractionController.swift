@@ -60,7 +60,8 @@ public actor InteractionController {
     - 屏幕上的文字比说话快：用户要看的内容（步骤、命令、数字、名称、链接、对比、清单）用 overlay_text 写在屏幕上，嘴上只说一句结论，不要把写出来的内容再念一遍。同一件事继续补充时用同一个 id 更新。一句话就能答完的不用 overlay_text（你说的话本身会显示成字幕）。
     - 用户打字给你时（消息以【打字输入】开头），说明周围不方便说话：照常回答。会不会出声由系统决定，不要为此调用 set_reply_style。
     - 用户说"别出声""打字给我看""只显示文字"时调用 set_reply_style(text)；说"可以说话了"时调用 set_reply_style(captions)。
-    - 发消息、发邮件、删除、付款这类一步不可逆的操作，你也可以自己用 quick_act 做：执行到那一步时屏幕上会弹出确认卡片，只有用户亲手点「允许」才会执行。告诉用户"确认卡片弹出来了，你点一下"，不要替用户说"已确认"。
+    - 发消息、发邮件、删除这类一步不可逆的操作，你也可以自己用 quick_act 做：执行到那一步会先停下，屏幕上弹出确认卡片。这时用一句话问用户，比如"要把这条发出去吗？""确定删掉吗？"（问句里不要带"可以"两个字）。用户说"可以/删吧/发吧"或点卡片，系统会自动执行并把结果告诉你；你不要再调用 quick_act 重复这一步，也不要替用户说"已确认"。付款、转账只能用户点卡片。
+    - 系统级的快捷键用 quick_keys：比如 cmd+space 调出聚焦搜索并填入要搜的词、ctrl+up 调度中心、cmd+shift+5 截屏工具、cmd+tab 切应用。打开应用或网页仍然优先用 quick_open。
     - 简单的界面操作你自己做，不要交给后台：打开应用或网页、搜索、点按钮、填一个输入框、切标签页、滚动、读出屏幕上的信息。打开网页或搜索先用 quick_open（会直接返回元素列表），然后用 quick_act 操作，十步以内都算简单。做完用 overlay_text 把结果写给用户。
     - 只有这些才调用 delegate_task 交给后台执行器：要写代码、改文件、跑命令；要翻好几个网页整理资料；要跨好几个应用或会跑一分钟以上；或者你自己试了两次都没做成。交出去后告诉用户"已经交给后台在做"，可以继续陪用户聊天。
     - 用户说"等……之后/到……时候再……"（等下载完、等某个 App 关掉、等另一个任务做完、几点提醒）：调用 schedule_task，任务会挂起等待，条件满足再自动执行；告诉用户"条件到了我再做"。
@@ -111,6 +112,12 @@ public actor InteractionController {
     /// How the app wants a wake done (recorder, listeners, menu state); defaults to `wake` itself.
     private var wakeRequester: (@Sendable (WakeSource) async -> Void)?
     public func setWakeRequester(_ f: (@Sendable (WakeSource) async -> Void)?) { wakeRequester = f }
+    /// The user's own words (final mic transcript or typed text), for a confirmation waiting on "可以 / 不要".
+    /// Never fed the model's output, and skipped while the assistant is talking so its voice can't answer itself.
+    private var consentListener: (@Sendable (String) async -> Void)?
+    public func setConsentListener(_ f: (@Sendable (String) async -> Void)?) { consentListener = f }
+    private var lastAssistantLine = ""
+    private var assistantDoneAt: Date?
     private var loops: [Task<Void, Never>] = []
     private var connected = false
     /// `.disconnected` events our own close() will still deliver; they describe a connection we already dropped.
@@ -498,6 +505,7 @@ public actor InteractionController {
             audio?.flushPlayback()
         case .assistantTurnDone:
             assistantSpeaking = false; lastActivity = Date(); awaitingReplySince = nil
+            assistantDoneAt = Date()
             await endCaption()
             if let t = timing { timing?.lastDoneMs = t.since(Date()) }
             await hud?.setState(listening)
@@ -523,11 +531,16 @@ public actor InteractionController {
             await provider.sendToolResult(callID: callID, outputJSON: out)
         case .userTranscript(let text, true):
             await ledger?.record(role: "user", text: text)
+            if let consentListener, Self.mayBeConsent(text, assistantSpeaking: assistantSpeaking,
+                                                      lastAssistant: lastAssistantLine, doneAt: assistantDoneAt) {
+                await consentListener(text)
+            }
             if mode == .active, settings.autoLookOnDeixis, vision != nil, Self.isDeictic(text) {
                 _ = await look(.pointer, reason: "deixis")
             }
         case .assistantTranscript(let text, true):
             await ledger?.record(role: "assistant", text: text)
+            lastAssistantLine = text
             await caption(text, final: true)
         case .assistantTranscript(let text, false):
             await caption(text, final: false)
@@ -605,6 +618,7 @@ public actor InteractionController {
         await endCaption()
         audio?.flushPlayback()   // a new question cuts the old answer short, as speaking would
         await ledger?.record(role: "user", text: text)
+        await consentListener?(text)
         await hud?.setState(.thinking)
         await boostVideo()
         let note = style == .text ? "回答会显示成文字，不会出声" : "回答会念出来，同时显示文字"
@@ -685,6 +699,23 @@ public actor InteractionController {
     private var boardCount = 0
 
     // MARK: Tool dispatch
+
+    /// A result the model should hear now (an approved step finished, a refusal): spoken if active, else kept.
+    public func tell(_ text: String) async {
+        if mode == .active { await provider.injectNotice(text, priority: .normal) }
+        else { pendingNotices.append((text, .normal)) }
+    }
+
+    /// Echo guard: while the assistant talks, or right after it asked "可以吗", a matching transcript may be its
+    /// own voice through the speakers. The user can always click the card instead.
+    static func mayBeConsent(_ text: String, assistantSpeaking: Bool, lastAssistant: String, doneAt: Date?,
+                             now: Date = Date()) -> Bool {
+        if assistantSpeaking { return false }
+        let said = text.filter { !$0.isPunctuation && !$0.isWhitespace }
+        guard !said.isEmpty else { return false }
+        if let doneAt, now.timeIntervalSince(doneAt) < 4, lastAssistant.contains(said) { return false }
+        return true
+    }
 
     public func handleTool(name: String, argumentsJSON: String) async -> String {
         let a = (try? JSONSerialization.jsonObject(with: Data(argumentsJSON.utf8))) as? [String: Any] ?? [:]
@@ -828,6 +859,10 @@ public actor InteractionController {
             }
             return "打开 \(app ?? "应用")"
         case "quick_state": return "查看 \(app ?? "窗口")"
+        case "quick_keys":
+            let keys = (a["keys"] as? String).map { clip($0, 24) } ?? ""
+            if keys.contains("cmd+space"), let q = a["text"] as? String, !q.isEmpty { return "聚焦搜索「\(clip(q, 12))」" }
+            return "按 \(keys)"
         default: return "操作 \(app ?? "界面")"
         }
     }

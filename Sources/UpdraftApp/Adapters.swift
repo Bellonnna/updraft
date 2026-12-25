@@ -180,6 +180,40 @@ final class LeaseBox: @unchecked Sendable {
     func get() -> Lease? { lock.withLock { lease } }
 }
 
+/// A small locked slot (the preflight runs on the engine's executor, the tool call on another).
+final class Slot<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T?
+    func set(_ v: T?) { lock.withLock { value = v } }
+    func get() -> T? { lock.withLock { value } }
+    func take() -> T? { lock.withLock { defer { value = nil }; return value } }
+}
+
+/// A sensitive step (and the steps after it) parked until the user says 可以 or clicks 允许.
+struct ParkedSteps: @unchecked Sendable {
+    let id = UUID()
+    let descriptor: ActionDescriptor
+    let reason: String
+    let steps: [ActStep]
+    let target: AppTarget
+    /// Money never moves on a spoken yes.
+    let voiceAllowed: Bool
+
+    /// "在 微信 里点「发送」" — for the card, the model and the action log.
+    var what: String {
+        let app = descriptor.appBundleID.flatMap { id in
+            NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.localizedName ?? id
+        } ?? "前台应用"
+        if descriptor.kind == "press_key", let key = descriptor.text { return "在 \(app) 里按 \(key)" }
+        if let label = descriptor.targetLabel, !label.isEmpty { return "在 \(app) 里点「\(label)」" }
+        return "在 \(app) 里\(descriptor.kind)"
+    }
+
+    static func same(_ a: ActionDescriptor, _ b: ActionDescriptor) -> Bool {
+        a.kind == b.kind && a.appBundleID == b.appBundleID && a.targetLabel == b.targetLabel && a.text == b.text
+    }
+}
+
 /// Single-shot GUI actions the realtime model may run directly. Every write goes through SafetyGate and
 /// requires the quick-path lease to still be valid (user input revokes it); confirm-level actions are refused.
 /// Reads of denylisted apps are refused too, so their AX text never reaches the model.
@@ -188,14 +222,22 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
     private let leases: InputLeaseManager
     private let gate: SafetyGate
     private let box = LeaseBox()
+    /// Set by the preflight when a step needs the user's yes; the tool call then parks the rest.
+    private let needsConsent = Slot<(ActionDescriptor, String)>()
+    /// The one step the user just approved: lets exactly that step through the preflight, once.
+    private let granted = Slot<ActionDescriptor>()
+    private let onPark: (@Sendable (ParkedSteps) async -> Void)?
     let tools: [ToolSpec]
 
-    /// `confirm(step, reason)`: a sensitive step (send, delete, pay…) runs only if the user clicks 允许 on the overlay.
+    /// `onPark`: a sensitive step (send, delete, pay…) stops the run and is handed over; it runs later through
+    /// `runApproved` only after the user's own yes (a click on the card, or their spoken/typed 可以).
     init(leases: InputLeaseManager, gate: SafetyGate = SafetyGate(),
-         confirm: (@Sendable (ActionDescriptor, String) async -> Bool)? = nil) {
+         onPark: (@Sendable (ParkedSteps) async -> Void)? = nil) {
         self.leases = leases
         self.gate = gate
+        self.onPark = onPark
         let box = self.box
+        let needsConsent = self.needsConsent, granted = self.granted
         // Between drag segments too: user input mid-drag revokes the lease, and the engine releases the button.
         let pointerValid: @Sendable () async -> Bool = {
             guard let lease = box.get() else { return false }
@@ -206,9 +248,13 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
             case .deny: return false
             case .allow: break
             case .confirm(let reason):
-                // Never the model's call: only a physical click on the local card approves (Skydive pauses a few
-                // seconds before sending; here an irreversible step waits for the user).
-                guard let confirm, await confirm(d, reason) else { return false }
+                // Never the model's call: the step waits for the user's own yes (Skydive pauses a few seconds
+                // before sending; here an irreversible step waits until the user agrees).
+                guard let ok = granted.get(), ParkedSteps.same(ok, d) else {
+                    needsConsent.set((d, reason))
+                    return false
+                }
+                granted.set(nil)   // one approval, one step
                 if let lease = box.get(), await leases.isValid(lease) { return true }
                 guard let fresh = await leases.acquireAfterGrace(.quickPath) else { return false }
                 box.set(fresh)
@@ -226,8 +272,10 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
         tools = [
             ToolSpec(name: "quick_state", description: "读取某个应用前台窗口的可交互元素（带 index 和 version）。用于快速定位要点击或指向的元素。要看这个应用的画面用 look_screen 并传 app。",
                      parametersJSON: schema("get_app_state")),
-            ToolSpec(name: "quick_act", description: "在一个应用里立即执行 1–5 步操作并本地校验（press/set_value 优先），可以连续调用完成十步以内的简单任务。点发送、删除、付款这类按钮（或在聊天应用里按回车）时，屏幕上会弹出确认卡片，用户亲手点「允许」才会执行：先告诉用户去点，用户拒绝就停下。",
+            ToolSpec(name: "quick_act", description: "在一个应用里立即执行 1–5 步操作并本地校验（press/set_value 优先），可以连续调用完成十步以内的简单任务。点发送、删除、付款这类按钮（或在聊天应用里按回车）时会先停下并弹出确认卡片：结果里会说明，你用一句话问用户；用户说可以或点卡片后，系统自动执行剩下的步骤并告诉你结果，不要重复调用。",
                      parametersJSON: schema("act")),
+            ToolSpec(name: "quick_keys", description: "像在物理键盘上一样按系统级快捷键，作用于当前焦点和系统：cmd+space 聚焦搜索、ctrl+up 调度中心、ctrl+down 应用窗口、cmd+shift+5 截屏工具、cmd+tab 切换应用、锁屏、注销、强制退出的组合键一律不按。可以按完键再往当前焦点里输入 text（比如聚焦搜索的搜索词），submit=true 再按回车。在某个应用里按键请用 quick_act。",
+                     parametersJSON: #"{"type":"object","properties":{"keys":{"type":"string","description":"组合键，多个用逗号分隔按顺序按，如 cmd+space"},"text":{"type":"string","description":"按完键后输入到当前焦点的文字"},"submit":{"type":"boolean","description":"输入后按回车"}},"required":["keys"]}"#),
             ToolSpec(name: "quick_open", description: "打开一个应用，或在浏览器里打开网址/直接搜索。比点 Dock 或在地址栏打字快得多：要打开网页、搜索东西时先用这个。返回打开后那个应用的元素列表，接着用 quick_act 操作。",
                      parametersJSON: #"{"type":"object","properties":{"app":{"type":"string","description":"应用名或 bundle id，如 Google Chrome、Safari、备忘录；只给 app 就是打开这个应用"},"url":{"type":"string","description":"http/https 网址"},"search":{"type":"string","description":"要搜索的内容，会用 engine 打开搜索结果页"},"engine":{"type":"string","enum":["google","bing","baidu"]}}}"#),
         ]
@@ -294,6 +342,7 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
         if SessionState.screenLocked { return out(SessionState.lockedMessage, true) }
         if name == "quick_open" { return await open(a, out) }
         guard AXIsProcessTrusted() else { return out("没有辅助功能权限，无法操作界面", true) }
+        if name == "quick_keys" { return await keys(a, out) }
         guard let app = a["app"] as? String else { return out("缺少 app", true) }
         let target = CUAToolSchema.app(app)
         if let why = deniedReason(target) { return out(why, true) }
@@ -315,7 +364,20 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
                     box.set(nil)
                     Task { await leases.release(held) }
                 }
-                let r = await engine.act(Array(steps.prefix(5)), in: target)
+                let batch = Array(steps.prefix(5))
+                needsConsent.set(nil)
+                let r = await engine.act(batch, in: target)
+                if let (d, reason) = needsConsent.take(), let i = r.failedIndex, i < batch.count {
+                    let voice = SpokenConsent.voiceAllowed(label: d.targetLabel, reason: reason)
+                    let parked = ParkedSteps(descriptor: d, reason: reason, steps: Array(batch[i...]), target: target,
+                                             voiceAllowed: voice)
+                    await onPark?(parked)
+                    var text = "完成 \(i)/\(batch.count) 步。第 \(i + 1) 步要\(parked.what)（\(reason)），已停下等用户确认，屏幕上弹出了确认卡片。"
+                    text += voice
+                        ? "现在用一句话问用户要不要做（问句里不要带「可以」）。用户说可以或点卡片后，系统会自动执行剩下的步骤并告诉你结果；不要再调用 quick_act 重复这一步。"
+                        : "这一步涉及付款，只能用户亲手点卡片上的「允许」，请提醒用户去点。点了之后系统会自动执行并告诉你结果。"
+                    return out(text)
+                }
                 var text = CUAToolSchema.reportText(r, total: min(5, steps.count))
                 if CUAToolSchema.returnState(a), let s = try? await engine.state(of: target, maxElements: 200) {
                     text += "\n\n当前状态 version=\(s.stateVersion)\n" + engine.describe(s)
@@ -328,6 +390,95 @@ final class CUAQuickActions: QuickActions, @unchecked Sendable {
             return out("\(error)", true)
         }
     }
+
+    /// Run a parked step after the user's yes. The approval was a real click or the user's own words, so a fresh
+    /// lease may be taken past the grace period that the click itself started.
+    func runApproved(_ p: ParkedSteps) async -> (text: String, ok: Bool) {
+        if SessionState.screenLocked { return (SessionState.lockedMessage, false) }
+        guard let lease = await leases.acquireAfterGrace(.quickPath) else { return ("用户正在用鼠标键盘，没有执行", false) }
+        box.set(lease)
+        granted.set(p.descriptor)
+        needsConsent.set(nil)
+        defer {
+            granted.set(nil)
+            let held = box.get() ?? lease
+            box.set(nil)
+            Task { await leases.release(held) }
+        }
+        let r = await engine.act(p.steps, in: p.target)
+        if needsConsent.take() != nil {
+            return ("后面还有一步也需要确认，已停下；请让用户再说一次或重新发起", false)
+        }
+        return (CUAToolSchema.reportText(r, total: p.steps.count), r.failedIndex == nil)
+    }
+
+    /// quick_keys: system shortcuts at the HID level, then optional text into the new focus, then optional Return.
+    private func keys(_ a: [String: Any], _ out: (String, Bool) -> String) async -> String {
+        let raw = (a["keys"] as? String ?? "").split(whereSeparator: { $0 == "," || $0 == "，" })
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard !raw.isEmpty, raw.count <= 5 else { return out("keys 要给 1–5 个组合键，如 cmd+space", true) }
+        let combos: [String]
+        do { combos = try raw.map(SystemKeys.canonical) } catch { return out("\(error)", true) }
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        for c in combos {
+            if SystemKeys.isForbidden(c) { return out("\(c) 会锁屏、注销或强制退出，不按", true) }
+            switch gate.check(ActionDescriptor(kind: "press_key", appBundleID: front, text: c)) {
+            case .allow: break
+            case .deny(let why): return out(why, true)
+            case .confirm(let why): return out("\(c)：\(why)。这类按键请用 quick_act 在具体应用里做，会弹确认", true)
+            }
+        }
+        guard let lease = await leases.acquire(.quickPath) else {
+            return out("用户正在使用鼠标键盘（或输入被占用），已让出控制权，稍后再试", true)
+        }
+        defer { Task { await leases.release(lease) } }
+        var done: [String] = []
+        let before = SystemKeys.focus()
+        do {
+            for (i, c) in combos.enumerated() {
+                guard await leases.isValid(lease) else { return out("用户开始操作，已停下（按完了 \(done.joined(separator: "、"))）", true) }
+                try SystemKeys.press(c)
+                done.append(c)
+                if i < combos.count - 1 { try? await Task.sleep(for: .milliseconds(250)) }
+            }
+            var text = "已按 " + done.joined(separator: "、")
+            let typed = (a["text"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+            let submit = a["submit"] as? Bool ?? false
+            guard typed != nil || submit else {
+                try? await Task.sleep(for: .milliseconds(350))
+                let now = NSWorkspace.shared.frontmostApplication?.localizedName ?? "未知"
+                return out(text + "。现在的前台应用：\(now)", false)
+            }
+            guard let focus = await SystemKeys.awaitFocus(changedFrom: before) else { return out(text + "；但没有找到可以输入的地方", true) }
+            if let b = focus.bundleID, gate.deniedApps.contains(b) { return out(text + "；焦点在敏感应用里，不输入", true) }
+            let searchUI: Set<String> = ["com.apple.Spotlight", "com.apple.campo"]
+            let place = focus.bundleID.map(searchUI.contains) == true ? "聚焦搜索" : (focus.appName ?? focus.bundleID ?? "当前焦点")
+            if let typed {
+                guard await leases.isValid(lease) else { return out(text + "；用户开始操作，没有输入", true) }
+                try SystemKeys.type(String(typed.prefix(500)), into: focus)
+                text += "；已在 \(place) 输入「\(typed.prefix(40))」"
+                try? await Task.sleep(for: .milliseconds(150))
+                if let v = SystemKeys.focusedValue(), !v.contains(String(typed.prefix(20))) {
+                    text += "（但输入框里现在是「\(v.prefix(40))」，可能没输进去）"
+                }
+            }
+            if submit {
+                // Return in a chat app sends a message: that needs the user's yes, which quick_act handles.
+                guard case .allow = gate.check(ActionDescriptor(kind: "press_key", appBundleID: focus.bundleID, text: "return")) else {
+                    return out(text + "；焦点在 \(place)，在这里按回车需要用户确认，没有按", true)
+                }
+                try? await Task.sleep(for: .milliseconds(typed == nil ? 0 : 450))   // let a search catch up
+                try SystemKeys.press("return", into: focus)
+                text += "；已按回车"
+            }
+            try? await Task.sleep(for: .milliseconds(400))
+            let now = NSWorkspace.shared.frontmostApplication?.localizedName ?? "未知"
+            return out(text + "。现在的前台应用：\(now)", false)
+        } catch {
+            return out((done.isEmpty ? "" : "已按 \(done.joined(separator: "、"))；") + "\(error)", true)
+        }
+    }
+
 }
 
 // MARK: - Trusted approval
@@ -362,8 +513,8 @@ final class OverlayConfirmationUI: ConfirmationUI {
             NSRunningApplication.runningApplications(withBundleIdentifier: id).first?.localizedName ?? id
         } ?? "前台应用"
         let what: String
-        if let label = step.targetLabel, !label.isEmpty { what = "点「\(label)」" }
-        else if step.kind == "press_key", let key = step.text { what = "按 \(key)" }
+        if step.kind == "press_key", let key = step.text { what = "按 \(key)" }
+        else if let label = step.targetLabel, !label.isEmpty { what = "点「\(label)」" }
         else { what = step.kind }
         let detail = "要在 \(app) 里\(what)。\(reason)。"
         return await controller.requestApproval(ApprovalRequest(

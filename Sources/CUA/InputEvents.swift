@@ -499,7 +499,7 @@ enum InputEvents {
         try parse(combo).canonical
     }
 
-    private static func parse(_ combo: String) throws -> (canonical: String, code: CGKeyCode, flags: CGEventFlags) {
+    static func parse(_ combo: String) throws -> (canonical: String, code: CGKeyCode, flags: CGEventFlags) {
         let tokens = tokens(combo)
         guard let key = tokens.last, let code = codes[key] else { throw Failure.unsupportedKey }
         var modifiers = Set(tokens.dropLast())
