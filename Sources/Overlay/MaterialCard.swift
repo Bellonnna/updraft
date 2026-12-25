@@ -138,21 +138,30 @@ class CardPanel: FloatingPanel {
     }
     required init?(coder: NSCoder) { fatalError("Programmatic panel") }
 
+    /// Fading out: the card is still the content view but invisible and click-through until `hide()` runs.
+    var isDismissing: Bool { dismissal != nil }
+
     func present(_ card: MaterialCard, size: CGSize, below anchor: CGRect, within screen: CGRect) {
+        // Re-presented mid fade-out (e.g. the box closed on the click that reopens it): bring it back properly,
+        // or it stays a faint, click-through ghost — the dismiss animation holds opacity 0 until removed.
+        let reviving = dismissal != nil && contentView === card
         dismissal?.cancel()
         dismissal = nil
-        let replacing = contentView !== card
+        let replacing = contentView !== card || reviving
         let x = min(max(screen.minX, anchor.midX - size.width / 2), screen.maxX - size.width)
         var y = anchor.minY - DS.Space.s - size.height
         if y < screen.minY { y = min(screen.maxY - size.height, anchor.maxY + DS.Space.s) }
         setFrame(CGRect(origin: CGPoint(x: x.rounded(), y: max(screen.minY, y.rounded())), size: size), display: false)
         if replacing {
-            contentView = card
+            if contentView !== card { contentView = card }
+            card.layer?.removeAnimation(forKey: "dismiss")
             ignoresMouseEvents = false
             card.layoutSubtreeIfNeeded()
             orderFrontRegardless()
             showShadow(for: card)
             card.appear()
+        } else if !isVisible || occlusionState.contains(.visible) == false {
+            orderFrontRegardless()   // something ordered it out or above it: stay on top while shown
         }
     }
 

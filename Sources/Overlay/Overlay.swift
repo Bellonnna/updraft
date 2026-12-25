@@ -472,7 +472,12 @@ public final class OverlayController: NSObject {
 
     // MARK: Composer
 
-    public var isComposing: Bool { composerOpen }
+    /// Also true for a moment after the box closed because focus left it: a click on the HUD's keyboard button
+    /// first takes focus (closing the box), then toggles — it must close, not reopen.
+    public var isComposing: Bool {
+        composerOpen || composerResignedAt.map { CACurrentMediaTime() - $0 < 0.4 } == true
+    }
+    private var composerResignedAt: CFTimeInterval?
 
     /// Open the typing box under the HUD and give it the keyboard. `speaks` sets the reply switch (the stored
     /// choice; the draft is kept across openings). `onSubmit(text, speaks)` runs after the box has closed.
@@ -491,7 +496,12 @@ public final class OverlayController: NSObject {
         card.onResize = { [weak self] in self?.placeCards() }
         let panel = windows.composerPanel ?? ComposerPanel()
         windows.composerPanel = panel
-        panel.onResignKey = { [weak self] in self?.hideComposer() }
+        panel.onResignKey = { [weak self] in
+            guard let self, composerOpen else { return }
+            composerResignedAt = CACurrentMediaTime()
+            hideComposer()
+        }
+        composerResignedAt = nil
         composerOpen = true
         placeCards()
         panel.makeKeyAndOrderFront(nil)

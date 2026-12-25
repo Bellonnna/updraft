@@ -61,6 +61,29 @@ final class ComposerTests: XCTestCase {
         XCTAssertEqual(attached, [true, false])
     }
 
+    /// Regression: reopening the box during its fade-out left a faint, click-through ghost.
+    func testReopeningDuringFadeOutBringsTheBoxBack() {
+        let panel = ComposerPanel()
+        let card = ComposerCard(speaks: false)
+        let screen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let anchor = CGRect(x: 620, y: 850, width: 200, height: 40)
+        panel.present(card, size: card.cardSize, below: anchor, within: screen)
+        XCTAssertFalse(panel.ignoresMouseEvents)
+
+        panel.dismiss(animated: true)
+        XCTAssertTrue(panel.isDismissing)
+        XCTAssertTrue(panel.ignoresMouseEvents, "fading out: clicks pass through")
+        XCTAssertNotNil(card.layer?.animation(forKey: "dismiss"))
+
+        panel.present(card, size: card.cardSize, below: anchor, within: screen)   // reopened before hide()
+        XCTAssertFalse(panel.isDismissing)
+        XCTAssertFalse(panel.ignoresMouseEvents, "the box takes clicks again")
+        XCTAssertNil(card.layer?.animation(forKey: "dismiss"), "no leftover fade holding it at opacity 0")
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertTrue(panel.contentView === card)
+        panel.orderOut(nil)
+    }
+
     func testKeyboardButtonShowsWheneverThePillIsOpen() {
         let hud = HUDView()
         hud.update(.standby, count: 0)
